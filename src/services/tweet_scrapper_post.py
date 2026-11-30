@@ -37,9 +37,9 @@ logger.addHandler(stream_log)
 # --- 설정 ---
 # 조회하고 싶은 트위터 사용자 아이디 목록을 리스트로 입력하세요.
 TARGET_USERNAMES = [
-    "rwang07",
+    "semi_journal_jp",
     "Aaronwei3n",
-    # "MooreMorrisSemi",    # 미활동 계정 
+    # "MooreMorrisSemi",    # 미활동 계정     
     "insane_analyst",
     "BenBajarin",
     "OmerCheema",
@@ -57,7 +57,9 @@ TARGET_USERNAMES = [
  ]
 
 TARGET_USERNAMES_2ND = [
+    "rwang07",
     "dnystedt",
+    "mems6934",    # Shuji Tanaka
     "IanCutress",
     "mingchikuo",
     "sean_________",
