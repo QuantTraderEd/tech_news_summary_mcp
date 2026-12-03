@@ -266,3 +266,35 @@ def test_block_count_matches_input_with_many_special_posts():
     soup = parse(posts)
     assert len(soup.select('div.post')) == 6
     assert [h.get_text() for h in soup.select('h3.post-title')] == [f'<h{i}> ({ISO_DATE})' for i in range(6)]
+
+
+# ------------------------------------------------- image_urls 는 메일에 영향 없음
+
+IMAGE_URLS = ['https://pbs.twimg.com/media/AbC123?format=jpg&name=large',
+              'https://pbs.twimg.com/media/XyZ789?format=png&name=large']
+
+
+@pytest.mark.parametrize("overrides", [
+    {},  # 요약이 있는 게시글
+    {'summary': None, 'title': None, 'translated_text': '번역문만 있는 게시글입니다'},  # 번역문만 있는 게시글
+], ids=["with_summary", "translated_only"])
+def test_image_urls_do_not_change_email_html(overrides):
+    """게시글에 image_urls 가 있어도 메일 HTML 은 없을 때와 같고, URL 문자열은 HTML 에 들어가지 않는다."""
+    without_field = [make_post(**overrides)]
+    with_field = [make_post(image_urls=list(IMAGE_URLS), **overrides)]
+
+    html_without = send_mail_tweet.create_email_body(without_field)
+    html_with = send_mail_tweet.create_email_body(with_field)
+
+    assert html_with == html_without
+    assert 'pbs.twimg.com' not in html_with
+    for url in IMAGE_URLS:
+        assert url not in html_with
+        assert url.replace('&', '&amp;') not in html_with
+    assert BeautifulSoup(html_with, 'html.parser').select('img') == []
+
+
+def test_image_urls_empty_list_does_not_change_email_html():
+    """image_urls 가 빈 목록이어도 메일 HTML 은 필드가 없을 때와 같다."""
+    assert (send_mail_tweet.create_email_body([make_post(image_urls=[])])
+            == send_mail_tweet.create_email_body([make_post()]))

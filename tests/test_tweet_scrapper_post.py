@@ -8,7 +8,7 @@ import datetime as dt
 
 from unittest.mock import MagicMock, patch, mock_open
 from selenium.webdriver.common.by import By
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
 
 # Add project root to the Python path to allow importing from 'app'
 src_path = os.path.dirname(__file__)
@@ -167,7 +167,8 @@ def test_scrape_user_post_with_date_filtering(mock_json_dump, mock_file_open, mo
             'url': f"https://x.com/{target_username}/status/1",
             'id': '1',
             'created_at': "2025-06-28T12:00:00.000Z",
-            'text': "This is a recent tweet."
+            'text': "This is a recent tweet.",
+            'image_urls': []
         }]
     }
     mock_json_dump.assert_called_once_with(expected_post_data, mock_file_open(), ensure_ascii=False, indent=4)
@@ -221,6 +222,288 @@ def test_scrape_user_post_no_posts_found(mock_json_dump, mock_file_open, mock_sl
     # Assert that no file was opened and no data was dumped because no posts were collected
     mock_file_open.assert_not_called()
     mock_json_dump.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 게시글 이미지 URL 수집 (normalize_image_url / extract_image_urls / scrape_user_post)
+# (가짜 화면 요소만 사용하며, 실제 브라우저·x.com 에 접근하지 않는다)
+# ---------------------------------------------------------------------------
+
+MEDIA = "https://pbs.twimg.com/media/"
+
+
+@pytest.mark.parametrize("src, expected", [
+    # name=small -> large, 다른 쿼리 값(format)은 유지
+    (f"{MEDIA}AbC123?format=jpg&name=small", f"{MEDIA}AbC123?format=jpg&name=large"),
+    (f"{MEDIA}AbC123?format=jpg&name=360x360", f"{MEDIA}AbC123?format=jpg&name=large"),
+    # name 이 없고 format 만 있으면 name=large 를 뒤에 추가
+    (f"{MEDIA}AbC123?format=jpg", f"{MEDIA}AbC123?format=jpg&name=large"),
+    # 쿼리가 아예 없으면 name=large 를 새로 붙임
+    (f"{MEDIA}AbC123", f"{MEDIA}AbC123?name=large"),
+    # 이미 large 이면 그대로
+    (f"{MEDIA}AbC123?format=png&name=large", f"{MEDIA}AbC123?format=png&name=large"),
+    # name 이 앞에 있으면 그 자리에서 바꾸고 순서를 유지
+    (f"{MEDIA}AbC123?name=small&format=jpg", f"{MEDIA}AbC123?name=large&format=jpg"),
+    # name 이 여러 개면 첫 위치에 하나만 남김
+    (f"{MEDIA}AbC123?name=small&format=jpg&name=360x360", f"{MEDIA}AbC123?name=large&format=jpg"),
+])
+def test_normalize_image_url_photo(src, expected):
+    """사진 URL 은 name 쿼리를 large 로 바꾸거나 추가하고 나머지 쿼리의 순서는 유지한다."""
+    assert tsp.normalize_image_url(src) == expected
+
+
+@pytest.mark.parametrize("src", [
+    "https://pbs.twimg.com/profile_images/123/avatar_normal.jpg",
+    "https://pbs.twimg.com/card_img/123/abc?format=jpg&name=small",
+    "https://pbs.twimg.com/ext_tw_video_thumb/123/pu/img/abc.jpg",
+    "https://pbs.twimg.com/amplify_video_thumb/123/img/abc.jpg",
+    "https://pbs.twimg.com/tweet_video_thumb/abc.jpg",
+    "https://abs-0.twimg.com/emoji/v2/svg/1f600.svg",
+    "",
+    None,
+    123,
+    ["https://pbs.twimg.com/media/AbC123"],
+])
+def test_normalize_image_url_returns_none_for_non_photo(src):
+    """사진이 아닌 URL(프로필·링크 카드·동영상 썸네일·이모지)과 빈 값·문자열이 아닌 값은 None 이다."""
+    assert tsp.normalize_image_url(src) is None
+
+
+def make_img(src):
+    """get_attribute('src') 가 src 를 돌려주는 가짜 img 요소."""
+    img = MagicMock()
+    img.get_attribute.side_effect = lambda name: src if name == 'src' else None
+    return img
+
+
+def make_article_with_imgs(srcs):
+    """find_elements 가 명시적으로 img 목록을 돌려주는 가짜 article 요소."""
+    article = MagicMock()
+    article.find_elements.return_value = [make_img(s) for s in srcs]
+    return article
+
+
+def test_extract_image_urls_single_photo(scraper):
+    """사진이 1장이면 정규화한 URL 1개를 돌려준다."""
+    article = make_article_with_imgs([f"{MEDIA}AbC?format=jpg&name=small"])
+    assert scraper.extract_image_urls(article) == [f"{MEDIA}AbC?format=jpg&name=large"]
+
+
+def test_extract_image_urls_four_photos_keeps_order(scraper):
+    """사진이 4장이면 화면에 나온 순서를 유지한다."""
+    names = ["D", "A", "C", "B"]
+    article = make_article_with_imgs([f"{MEDIA}{n}?format=jpg&name=small" for n in names])
+    assert scraper.extract_image_urls(article) == [f"{MEDIA}{n}?format=jpg&name=large" for n in names]
+
+
+def test_extract_image_urls_deduplicates_same_photo_with_different_size(scraper):
+    """같은 사진이 크기만 달리 두 번 나오면 한 번만 담는다."""
+    article = make_article_with_imgs([
+        f"{MEDIA}AbC?format=jpg&name=small",
+        f"{MEDIA}XyZ?format=jpg&name=small",
+        f"{MEDIA}AbC?format=jpg&name=360x360",
+    ])
+    assert scraper.extract_image_urls(article) == [
+        f"{MEDIA}AbC?format=jpg&name=large",
+        f"{MEDIA}XyZ?format=jpg&name=large",
+    ]
+
+
+def test_extract_image_urls_no_images_returns_empty_list(scraper):
+    """이미지가 없으면 빈 목록이다."""
+    article = make_article_with_imgs([])
+    assert scraper.extract_image_urls(article) == []
+
+
+def test_extract_image_urls_skips_empty_src_and_non_photo(scraper):
+    """src 가 None·빈 문자열인 img 와 사진이 아닌 img 는 건너뛰고 사진만 남긴다."""
+    article = make_article_with_imgs([
+        None,
+        "",
+        "https://pbs.twimg.com/profile_images/1/avatar.jpg",
+        "https://abs-0.twimg.com/emoji/v2/svg/1f600.svg",
+        f"{MEDIA}AbC?format=jpg&name=small",
+        "https://pbs.twimg.com/card_img/1/x?format=jpg&name=small",
+    ])
+    assert scraper.extract_image_urls(article) == [f"{MEDIA}AbC?format=jpg&name=large"]
+
+
+def test_extract_image_urls_only_non_photo_returns_empty_list(scraper):
+    """사진이 아닌 img 만 있으면 빈 목록이다."""
+    article = make_article_with_imgs([None, "", "https://pbs.twimg.com/profile_images/1/a.jpg"])
+    assert scraper.extract_image_urls(article) == []
+
+
+def test_extract_image_urls_uses_photo_xpath(scraper):
+    """find_elements 는 By.XPATH 와 TWEET_PHOTO_IMG_XPATH 로 호출된다."""
+    article = make_article_with_imgs([])
+    scraper.extract_image_urls(article)
+    article.find_elements.assert_called_once_with(By.XPATH, tsp.TWEET_PHOTO_IMG_XPATH)
+
+
+def test_tweet_photo_img_xpath_excludes_quoted_tweet_photos():
+    """XPath 상수가 tweetPhoto 아래 img 만 고르고 인용 게시글 영역(div[@role='link'])은 제외한다."""
+    assert "tweetPhoto" in tsp.TWEET_PHOTO_IMG_XPATH
+    assert tsp.TWEET_PHOTO_IMG_XPATH.endswith("//img")
+    assert "not(ancestor::div[@role='link']" in tsp.TWEET_PHOTO_IMG_XPATH
+    assert tsp.TWEET_PHOTO_IMG_XPATH.startswith(".//")
+
+
+def test_extract_image_urls_returns_empty_and_warns_when_find_elements_fails(scraper, caplog):
+    """find_elements 가 예외를 던지면 [] 를 돌려주고 WARNING 로그를 남긴다."""
+    article = MagicMock()
+    article.find_elements.side_effect = NoSuchElementException("no element")
+    with caplog.at_level(logging.WARNING):
+        result = scraper.extract_image_urls(article)
+    assert result == []
+    assert len(messages(caplog, logging.WARNING)) == 1
+
+
+def test_extract_image_urls_returns_empty_and_warns_when_img_is_stale(scraper, caplog):
+    """img.get_attribute 가 StaleElementReferenceException 을 던지면 [] 를 돌려주고 WARNING 로그를 남긴다."""
+    article = MagicMock()
+    stale_img = MagicMock()
+    stale_img.get_attribute.side_effect = StaleElementReferenceException("stale")
+    article.find_elements.return_value = [make_img(f"{MEDIA}AbC?name=small"), stale_img]
+    with caplog.at_level(logging.WARNING):
+        result = scraper.extract_image_urls(article)
+    assert result == []
+    assert len(messages(caplog, logging.WARNING)) == 1
+
+
+def make_scrape_article(username, status_id, created_at, text, img_srcs=None, long_post=False, find_elements_error=None):
+    """scrape_user_post 용 가짜 article. find_elements 는 항상 명시적으로 지정한다."""
+    time_el = MagicMock()
+    time_el.get_attribute.return_value = created_at
+    link = MagicMock()
+    link.get_attribute.return_value = f"https://x.com/{username}/status/{status_id}"
+    link.find_element.return_value = time_el
+    text_el = MagicMock()
+    text_el.text = text
+
+    article = MagicMock()
+
+    def find_element_side_effect(*args, **kwargs):
+        xpath = args[1]
+        if ".//a[time]" in xpath:
+            return link
+        if ".//div[@data-testid='tweetText']" in xpath:
+            return text_el
+        if "Show more" in xpath and long_post:
+            return MagicMock()
+        raise NoSuchElementException
+    article.find_element.side_effect = find_element_side_effect
+
+    if find_elements_error is not None:
+        article.find_elements.side_effect = find_elements_error
+    else:
+        article.find_elements.return_value = [make_img(s) for s in (img_srcs or [])]
+    return article
+
+
+IN_RANGE = dt.datetime(2025, 6, 27, tzinfo=dt.timezone.utc), dt.datetime(2025, 6, 29, tzinfo=dt.timezone.utc)
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+@patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
+@patch('src.services.tweet_scrapper_post.json.dump')
+def test_scrape_user_post_saves_image_urls(mock_json_dump, mock_file_open, mock_sleep, scraper):
+    """이미지가 있는 게시글은 정규화한 image_urls 가 저장되고, 텍스트만 있는 게시글은 [] 이다. 키 순서는 text 다음이다."""
+    user = "testuser"
+    photo_article = make_scrape_article(user, 1, "2025-06-28T12:00:00.000Z", "with photos",
+                                        [f"{MEDIA}A?format=jpg&name=small", f"{MEDIA}B?format=png&name=small"])
+    text_article = make_scrape_article(user, 2, "2025-06-28T11:00:00.000Z", "text only", [])
+    scraper.driver.find_elements.return_value = [photo_article, text_article]
+    scraper.set_target_date_range(*IN_RANGE)
+
+    assert scraper.scrape_user_post(user) == 2
+
+    saved = mock_json_dump.call_args.args[0]["data"]
+    assert saved[0]["image_urls"] == [f"{MEDIA}A?format=jpg&name=large", f"{MEDIA}B?format=png&name=large"]
+    assert saved[1]["image_urls"] == []
+    assert list(saved[0].keys()) == ['url', 'id', 'created_at', 'text', 'image_urls']
+    photo_article.find_elements.assert_called_with(By.XPATH, tsp.TWEET_PHOTO_IMG_XPATH)
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+@patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
+@patch('src.services.tweet_scrapper_post.json.dump')
+def test_scrape_user_post_long_post_keeps_image_urls_and_extracts_before_new_tab(
+        mock_json_dump, mock_file_open, mock_sleep, scraper):
+    """긴 글(Show more)에서도 image_urls 가 유지되고, 이미지 추출은 새 탭 전환보다 먼저 일어난다."""
+    user = "testuser"
+    article = make_scrape_article(user, 1, "2025-06-28T12:00:00.000Z", "short preview",
+                                  [f"{MEDIA}A?format=jpg&name=small"], long_post=True)
+
+    events = []
+    original_return = article.find_elements.return_value
+
+    def tracking_find_elements(*args, **kwargs):
+        events.append("extract_images")
+        return original_return
+    article.find_elements.side_effect = tracking_find_elements
+    scraper.driver.switch_to.new_window.side_effect = lambda *a, **k: events.append("new_tab")
+
+    full_text_el = MagicMock()
+    full_text_el.text = "full long text"
+    scraper.wait.until.return_value = full_text_el
+    scraper.driver.find_elements.return_value = [article]
+    scraper.set_target_date_range(*IN_RANGE)
+
+    assert scraper.scrape_user_post(user) == 1
+
+    assert events == ["extract_images", "new_tab"]
+    saved = mock_json_dump.call_args.args[0]["data"]
+    assert len(saved) == 1
+    assert saved[0]["text"] == "full long text"
+    assert saved[0]["image_urls"] == [f"{MEDIA}A?format=jpg&name=large"]
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+@patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
+@patch('src.services.tweet_scrapper_post.json.dump')
+def test_scrape_user_post_saves_post_when_image_extraction_fails(mock_json_dump, mock_file_open, mock_sleep, scraper):
+    """이미지 추출(find_elements)이 실패해도 게시글은 텍스트와 image_urls: [] 로 저장된다."""
+    user = "testuser"
+    article = make_scrape_article(user, 1, "2025-06-28T12:00:00.000Z", "text survives",
+                                  find_elements_error=NoSuchElementException("no photo"))
+    scraper.driver.find_elements.return_value = [article]
+    scraper.set_target_date_range(*IN_RANGE)
+
+    assert scraper.scrape_user_post(user) == 1
+
+    article.find_elements.assert_called_once()
+    saved = mock_json_dump.call_args.args[0]["data"]
+    assert saved == [{
+        'url': f"https://x.com/{user}/status/1",
+        'id': '1',
+        'created_at': "2025-06-28T12:00:00.000Z",
+        'text': "text survives",
+        'image_urls': [],
+    }]
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+@patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
+@patch('src.services.tweet_scrapper_post.json.dump')
+def test_scrape_user_post_does_not_extract_images_for_out_of_range_post(
+        mock_json_dump, mock_file_open, mock_sleep, scraper):
+    """날짜 범위 밖 게시글에는 extract_image_urls 가 호출되지 않는다."""
+    user = "testuser"
+    old_article = make_scrape_article(user, 1, "2024-01-01T12:00:00.000Z", "old", [f"{MEDIA}A?name=small"])
+    new_article = make_scrape_article(user, 2, "2025-06-28T12:00:00.000Z", "new", [f"{MEDIA}B?name=small"])
+    scraper.driver.find_elements.return_value = [old_article, new_article]
+    scraper.set_target_date_range(*IN_RANGE)
+
+    with patch.object(TweetScraper, 'extract_image_urls', autospec=True,
+                      side_effect=lambda self, article: ["dummy"]) as mock_extract:
+        assert scraper.scrape_user_post(user) == 1
+
+    mock_extract.assert_called_once_with(scraper, new_article)
+    old_article.find_elements.assert_not_called()
+    saved = mock_json_dump.call_args.args[0]["data"]
+    assert [p["id"] for p in saved] == ["2"]
+    assert saved[0]["image_urls"] == ["dummy"]
 
 
 # ---------------------------------------------------------------------------
