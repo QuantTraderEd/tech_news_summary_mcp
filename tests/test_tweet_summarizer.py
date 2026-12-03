@@ -1466,6 +1466,84 @@ def test_process_posts_reuses_all_fields_and_keeps_new_metadata(pp_env):
     assert stats['reused_posts'] == 1 and stats['partially_reused_posts'] == 0 and stats['gemini_calls'] == 0
 
 
+IMG_A = "https://pbs.twimg.com/media/AbC?format=jpg&name=large"
+IMG_B = "https://pbs.twimg.com/media/XyZ?format=png&name=large"
+
+
+def test_process_posts_new_post_keeps_image_urls(pp_env):
+    """재사용 후보가 없는 새 게시물은 요약 후에도 수집한 image_urls 를 그대로 가진다."""
+    gemini, run = pp_env
+    new_post = _make_post('1a', _long_text('1a'), image_urls=[IMG_A, IMG_B])
+
+    out, stats = run([new_post], {})
+
+    assert [kind for kind, _ in gemini.calls] == ['translated_text', 'title', 'summary']
+    assert out == [_expected_long(new_post)]
+    assert out[0]['image_urls'] == [IMG_A, IMG_B]
+
+
+@pytest.mark.parametrize("cached_extra", [{}, {'image_urls': []}, {'image_urls': ["https://pbs.twimg.com/media/Old?name=large"]}],
+                         ids=["candidate_without_key", "candidate_empty", "candidate_other_value"])
+def test_process_posts_reused_post_uses_new_image_urls(pp_env, cached_extra):
+    """기존 결과를 재사용해도 image_urls 는 후보 값이 아니라 이번에 수집한 값이다. Gemini 호출은 0 이다."""
+    gemini, run = pp_env
+    cached = _summarized_long('1a', **cached_extra)
+    new_post = _make_post('1a', _long_text('1a'), image_urls=[IMG_A, IMG_B])
+
+    out, stats = run([new_post], {cached['url']: cached})
+
+    assert gemini.calls == []
+    assert out == [dict(new_post, translated_text=cached['translated_text'], title=cached['title'],
+                        summary=cached['summary'])]
+    assert out[0]['image_urls'] == [IMG_A, IMG_B]
+    assert stats['reused_posts'] == 1 and stats['gemini_calls'] == 0
+
+
+def test_process_posts_reused_post_with_empty_new_image_urls_overrides_cached(pp_env):
+    """이번에 수집한 image_urls 가 [] 이면 후보에 사진이 있었어도 [] 가 남는다."""
+    gemini, run = pp_env
+    cached = _summarized_long('1a', image_urls=[IMG_A])
+    new_post = _make_post('1a', _long_text('1a'), image_urls=[])
+
+    out, stats = run([new_post], {cached['url']: cached})
+
+    assert gemini.calls == []
+    assert out[0]['image_urls'] == []
+
+
+def test_process_posts_post_without_image_urls_key_is_processed_and_key_not_created(pp_env):
+    """image_urls 키가 없는 과거 수집 결과도 오류 없이 처리하고, 요약기가 키를 새로 만들지 않는다."""
+    gemini, run = pp_env
+    long_post = _make_post('1a', _long_text('1a'))
+    mid_post = _make_post('1b', _mid_text('1b'))
+    tiny_post = _make_post('1c', "tiny")
+    cached = _summarized_long('1d', image_urls=[IMG_A])
+    reused_post = _make_post('1d', _long_text('1d'))
+
+    out, stats = run([long_post, mid_post, tiny_post, reused_post], {cached['url']: cached})
+
+    assert len(out) == 4
+    assert all('image_urls' not in post for post in out)
+    assert out[0] == _expected_long(long_post)
+    assert out[1] == _expected_mid(mid_post)
+    assert out[2] == tiny_post
+    assert [kind for kind, _ in gemini.calls] == ['translated_text', 'title', 'summary', 'translated_text']
+
+
+def test_process_posts_reuses_when_only_image_urls_differ(pp_env):
+    """image_urls 가 달라도 text 가 같으면 재사용한다. 재사용 판정은 url 과 text 만 본다."""
+    gemini, run = pp_env
+    cached = _summarized_long('1a', image_urls=[IMG_A])
+    new_post = _make_post('1a', _long_text('1a'), image_urls=[IMG_B])
+
+    out, stats = run([new_post], {cached['url']: cached})
+
+    assert gemini.calls == []
+    assert stats['reused_posts'] == 1 and stats['partially_reused_posts'] == 0
+    assert out[0]['image_urls'] == [IMG_B]
+    assert out[0]['title'] == cached['title'] and out[0]['summary'] == cached['summary']
+
+
 def test_process_posts_text_changed_resummarizes_everything(pp_env):
     """같은 URL 이라도 원문이 다르면 모든 필드를 다시 요약한다."""
     gemini, run = pp_env

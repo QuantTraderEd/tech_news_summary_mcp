@@ -6,7 +6,7 @@ import time
 import json
 import random
 import datetime as dt
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
 
 from webdriver_manager.chrome import ChromeDriverManager
 from selenium import webdriver
@@ -93,6 +93,17 @@ LOGGED_IN_ELEMENT_XPATH = (
 )
 # 로그인 화면 URL 경로. 현재 URL 이 이 경로이면 로그인되지 않은 것으로 판정합니다.
 LOGIN_PAGE_PATHS = ("/login", "/i/flow/login")
+# 게시글(article) 기준 사진 img 요소의 상대 XPath.
+# 인용한 게시글 영역(article 안의 div[@role='link'] 컨테이너) 안의 사진은 제외합니다.
+# (ancestor:: 축은 article 바깥까지 올라가므로 "article 안에 있는 div[@role='link']" 로 한정)
+TWEET_PHOTO_IMG_XPATH = (
+    ".//div[@data-testid='tweetPhoto']"
+    "[not(ancestor::div[@role='link'][ancestor::article[@data-testid='tweet']])]//img"
+)
+# 게시글에 첨부된 사진 URL 의 접두어. 이 경로는 사진 전용이라 프로필 사진, 링크 카드, 동영상 썸네일이 걸러집니다.
+TWEET_IMAGE_URL_PREFIX = "https://pbs.twimg.com/media/"
+# 저장할 사진 크기. 타임라인의 src 는 축소본(name=small 등)이므로 name 쿼리 값을 이 값으로 통일합니다.
+TWEET_IMAGE_SIZE_NAME = "large"
 # 설정 파일 이름
 CONFIG_FILE = f"{pjt_home_path}/config.json"
 # 로그인 쿠키 파일 이름 (GCS 에서 내려받아 사용)
@@ -105,6 +116,37 @@ def is_login_page_url(url: str) -> bool:
     """
     path = urlparse(url or "").path.rstrip("/")
     return any(path == login_path or path.startswith(login_path + "/") for login_path in LOGIN_PAGE_PATHS)
+
+
+def normalize_image_url(src) -> str:
+    """
+    게시글에 첨부된 사진의 src 를 저장용 URL 로 정규화합니다.
+    - 문자열이 아니거나 비어 있거나 TWEET_IMAGE_URL_PREFIX 로 시작하지 않으면(프로필 사진, 링크 카드,
+      동영상 썸네일, 이모지 등) None 을 반환합니다.
+    - 사진 URL 이면 쿼리의 name 값을 TWEET_IMAGE_SIZE_NAME 으로 바꿉니다. name 이 없으면 추가하고,
+      format 등 다른 쿼리 값과 순서는 유지합니다.
+      (예: .../media/AbC?format=jpg&name=small -> .../media/AbC?format=jpg&name=large)
+    :param src: img 요소의 src 속성값
+    :return: 정규화한 사진 URL, 사진 URL 이 아니면 None
+    """
+    if not isinstance(src, str) or not src or not src.startswith(TWEET_IMAGE_URL_PREFIX):
+        return None
+
+    parts = urlparse(src)
+    query_items = []
+    name_replaced = False
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        if key == "name":
+            # name 이 여러 개여도 첫 번째 위치에 한 번만 남깁니다.
+            if not name_replaced:
+                query_items.append((key, TWEET_IMAGE_SIZE_NAME))
+                name_replaced = True
+            continue
+        query_items.append((key, value))
+    if not name_replaced:
+        query_items.append(("name", TWEET_IMAGE_SIZE_NAME))
+
+    return urlunparse(parts._replace(query=urlencode(query_items)))
 
 
 class TweetScraper:
@@ -475,6 +517,27 @@ class TweetScraper:
             # (start_date/end_date 가 aware 이므로 tz 없는 datetime.min 은 비교 시 TypeError 발생)
             return dt.datetime.min.replace(tzinfo=dt.timezone.utc)
 
+    def extract_image_urls(self, article) -> list:
+        """
+        게시글(article) 에 첨부된 사진의 URL 목록을 반환합니다.
+        - 인용한 게시글 영역 안의 사진은 제외하고(TWEET_PHOTO_IMG_XPATH), 사진이 아닌 img 는 건너뜁니다.
+        - 화면에 표시된 순서를 유지하고, 같은 URL 은 한 번만 넣습니다.
+        - 요소 조회에 실패하면 WARNING 로그를 남기고 빈 목록을 반환합니다. (이미지 추출 실패가 텍스트 수집을 막지 않도록)
+        :param article: 게시글 article 요소
+        :return: 정규화한 사진 URL 목록 (사진이 없으면 빈 목록)
+        """
+        image_urls = []
+        try:
+            for img in article.find_elements(By.XPATH, TWEET_PHOTO_IMG_XPATH):
+                image_url = normalize_image_url(img.get_attribute('src'))
+                if image_url is not None and image_url not in image_urls:
+                    image_urls.append(image_url)
+        except (NoSuchElementException, StaleElementReferenceException) as e:
+            logger.warning(f"게시글의 이미지 URL 을 추출하지 못했습니다. 이미지 없이 계속합니다: {type(e).__name__}")
+            return []
+
+        return image_urls
+
     def scrape_user_post(self, target_username: str) -> int:
         """
         특정 사용자의 프로필 페이지로 이동하여 게시글을 수집하고 파일로 저장합니다.
@@ -543,6 +606,9 @@ class TweetScraper:
                         skip_article_cnt += 1
                         continue
 
+                    # 첨부 이미지 URL 추출 (긴 글 처리로 새 탭으로 전환하기 전에 읽음)
+                    image_urls = self.extract_image_urls(article)
+
                     # 긴 글 처리 로직
                     is_long_post = False
                     try:
@@ -576,7 +642,8 @@ class TweetScraper:
                         'url': post_url,
                         'id': post_id,
                         'created_at': timestamp,
-                        'text': post_text
+                        'text': post_text,
+                        'image_urls': image_urls
                     }
                     posts_list.append(post_data)
                     processed_post_urls.add(post_url)
@@ -608,6 +675,7 @@ class TweetScraper:
                 logger.info(f"  URL: {post['url']}")
                 logger.info(f"  작성 시간: {post['created_at']}")
                 logger.info(f"  내용(50글자):{msg}")
+                logger.info(f"  이미지 수: {len(post['image_urls'])}")
                 logger.info("-" * 20)
 
             logger.info(f"[{target_username}] 님으로부터 총 {len(posts_list)}개의 게시글을 수집했습니다.")
