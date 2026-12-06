@@ -29,9 +29,10 @@ GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에
 nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &      # 반영 (오래된 일자부터)
 ```
 
-- 전일자 누적 파일(GCS `news_data/{전일자}/summarized_posts_agg.json`)에 같은 url 이 있는 게시글은 건너뜁니다. 그 게시글의 값은 처음 나온 일자의 누적 파일에만 들어갑니다.
+- 전일자 누적 파일(`news_data/{전일자}/summarized_posts_agg.json`)에 같은 url 이 있는 게시글은 다시 조회하지 않고 전일자 항목의 `image_urls` 값을 복사합니다. 여러 일자에 이어 나오는 게시글은 처음 나온 일자에서 조회한 값이 다음 일자들로 이어 복사됩니다. 그래서 `run` 은 항상 오래된 일자부터 처리합니다.
+- 전일자 항목에도 값이 없으면 그 게시글은 키 없이 남습니다. 전일자가 조회 오류였던 경우는 다시 실행하면 채워지고, 조회 불가(삭제·공개 범위 제한)였던 경우는 계속 키 없이 남습니다.
 - 삭제·공개 범위 제한 등으로 조회되지 않는 게시글은 키 없이 남고, 사유는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/report/{yyyymmdd}.json` 에 남습니다.
-- 덮어쓰기 전 원본은 `gs://gcs-private-pjt-data/news_data_backup/image_urls_backfill/{yyyymmdd}/` 에 한 번만 복사됩니다. 롤백은 이 사본을 원래 위치로 복사합니다.
+- 덮어쓰기 전 원본은 `gs://gcs-private-pjt-data/news_data_backup/image_urls_backfill/{yyyymmdd}/` 에 한 번만 복사됩니다. 롤백은 이 사본을 원래 위치로 복사합니다. 값이 잘못돼 되돌릴 때는 그 값이 복사된 이후 일자(연속으로 겹친 마지막 일자까지)도 함께 복원합니다.
 - 과거 일자를 `tweet_rerun` 하면 그 일자의 보완분 일부가 사라지므로, 재실행 뒤 `run --execute --start-ymd <일자> --end-ymd <일자>` 로 다시 채웁니다.
 - 중단되면 같은 명령을 다시 실행하면 남은 것만 조회합니다. 로그는 VM 의 `data/backfill_image_urls/logs/` 에 남습니다.
 - **번역/요약**: 수집한 게시글을 Gemini API로 번역·요약합니다.

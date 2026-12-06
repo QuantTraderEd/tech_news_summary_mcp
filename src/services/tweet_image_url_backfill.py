@@ -8,13 +8,23 @@ X 의 공개 임베드 응답(https://cdn.syndication.twimg.com/tweet-result)으
 명령
   inventory : 대상 파악 (읽기 전용, 조회 없음). run 이 끝난 뒤 다시 실행하면 검증에 쓴다
   pilot     : 운영 배치가 이미 저장한 image_urls 와 조회 결과를 대조해 조회 방식을 검증 (읽기 전용)
-  run       : 오래된 일자부터 일자 단위로 조회하고 반영 (--execute 를 줘야 GCS 에 쓴다)
+  run       : 오래된 일자부터 일자 단위로 조회·복사하고 반영 (--execute 를 줘야 GCS 에 쓴다)
 
 조회 대상 (일자 D 의 누적 파일에서 모두 만족하는 게시글)
   1. image_urls 키가 없다 (키가 있으면 값이 [] 여도 대상이 아니다)
   2. url 에서 /status/(\\d+) 로 게시글 ID 를 얻을 수 있다
-  3. GCS 의 전일자(D-1) 누적 파일에 같은 url 이 없다
+  3. 전일자(D-1) 누적 파일에 같은 url 이 없다
   4. D 의 보고서에 조회 불가(unavailable)로 기록돼 있지 않다
+
+전일자 중복 (1·2 를 만족하고 D-1 누적 파일에 같은 url 이 있는 게시글)
+  조회하지 않고, D-1 항목에 image_urls 값(목록)이 있으면 그 값을 복사해 넣습니다.
+  D-1 항목에 키가 없으면(조회 불가·오류·미처리) 키 없이 둡니다. 값이 목록이 아니면 복사하지 않고 경고합니다.
+  D-1 의 값은 이렇게 정합니다.
+    - D-1 을 이번 실행에서 처리했으면 이번 실행의 채움·복사가 반영된 상태
+      (미리보기는 반영했다면 됐을 상태, --execute 에서 반영에 실패했으면 읽은 원본)
+    - 이번 실행에서 처리하지 않았으면(범위 밖 등) GCS 의 D-1 누적 파일
+  그래서 3일 이상 이어지는 게시글도 한 번의 실행에서 D-2 -> D-1 -> D 로 이어 복사됩니다.
+  결과가 처리 순서에 따라 달라지므로 run 은 일자를 반드시 오래된 순으로 처리합니다.
 
 GCS 접근은 실행 환경(GCP VM)의 서비스 계정을 씁니다. config.json, X 쿠키, Chrome 은 필요 없습니다.
 """
@@ -346,21 +356,38 @@ class Target:
 @dataclass
 class Selection:
     targets: list = field(default_factory=list)
+    copies: dict = field(default_factory=dict)   # 게시글 인덱스 -> 전일자 항목에서 복사할 image_urls (사본)
     had_key: int = 0
-    skipped_prev_day: int = 0
+    prev_day_no_value: int = 0                   # 전일자 중복인데 전일자 항목에 복사할 값이 없어 키 없이 남는 수
     skipped_unavailable: int = 0
     invalid_url: list = field(default_factory=list)
+
+    @property
+    def skipped_prev_day(self) -> int:
+        """키 없는 게시글 중 전일자 중복이라 조회하지 않은 수 (복사 + 전일자 값 없음)"""
+        return len(self.copies) + self.prev_day_no_value
 
     @property
     def missing_key(self) -> int:
         return len(self.targets) + self.skipped_prev_day + self.skipped_unavailable + len(self.invalid_url)
 
 
-def select_targets(posts: list, prev_urls: set, known_unavailable_urls: set) -> Selection:
+def index_posts_by_url(posts: list) -> dict:
+    """게시글 목록을 url -> 게시글로 정리합니다. url 이 문자열이 아니면 빼고, 같은 url 이 여러 번이면 처음 것을 씁니다."""
+    by_url = {}
+    for post in posts:
+        post_url = post.get("url")
+        if isinstance(post_url, str) and post_url:
+            by_url.setdefault(post_url, post)
+    return by_url
+
+
+def select_targets(posts: list, prev_posts: dict, known_unavailable_urls: set) -> Selection:
     """
-    누적 파일 게시글에서 조회 대상을 고릅니다. (모듈 설명의 조회 대상 1~4)
+    누적 파일 게시글에서 조회 대상과 전일자 값 복사 대상을 고릅니다. (모듈 설명의 조회 대상 1~4, 전일자 중복)
     키가 있는 게시글 -> had_key, url 에서 ID 를 못 얻음 -> invalid_url,
-    전일자 누적 파일에 같은 url -> skipped_prev_day, 보고서에 조회 불가 -> skipped_unavailable, 나머지 -> targets
+    전일자(prev_posts: url -> 전일자 게시글)에 같은 url -> 전일자 항목에 값(목록)이 있으면 copies, 없으면 prev_day_no_value,
+    보고서에 조회 불가 -> skipped_unavailable, 나머지 -> targets
     """
     selection = Selection()
     for index, post in enumerate(posts):
@@ -372,8 +399,16 @@ def select_targets(posts: list, prev_urls: set, known_unavailable_urls: set) -> 
         if post_id is None:
             selection.invalid_url.append(post_url if isinstance(post_url, str) else "")
             continue
-        if post_url in prev_urls:
-            selection.skipped_prev_day += 1
+        if post_url in prev_posts:
+            prev_post = prev_posts[post_url]
+            if "image_urls" not in prev_post:
+                selection.prev_day_no_value += 1
+            elif isinstance(prev_post["image_urls"], list):
+                selection.copies[index] = list(prev_post["image_urls"])
+            else:
+                logger.warning(f"  전일자 항목의 image_urls 가 목록이 아니라 복사하지 않습니다 "
+                               f"({type(prev_post['image_urls']).__name__}): {post_url}")
+                selection.prev_day_no_value += 1
             continue
         if post_url in known_unavailable_urls:
             selection.skipped_unavailable += 1
@@ -397,15 +432,23 @@ def insert_image_urls(post: dict, image_urls: list) -> dict:
     return updated
 
 
-def check_only_image_urls_added(original: list, updated: list, filled_indices: set):
+def apply_image_urls(posts: list, changes: dict) -> list:
+    """changes(게시글 인덱스 -> image_urls)를 넣은 새 게시글 목록을 반환합니다. 원본 목록과 게시글은 바꾸지 않습니다."""
+    updated = list(posts)
+    for index, image_urls in changes.items():
+        updated[index] = insert_image_urls(posts[index], image_urls)
+    return updated
+
+
+def check_only_image_urls_added(original: list, updated: list, changed_indices: set):
     """
-    updated 에서 이번에 넣은 image_urls 를 빼면 original 과 완전히 같은지 확인합니다.
+    updated 에서 이번에 넣은 image_urls(조회로 채운 것과 전일자에서 복사한 것)를 빼면 original 과 완전히 같은지 확인합니다.
     :return: (통과 여부, 실패 사유)
     """
     if len(original) != len(updated):
         return False, f"게시글 수가 다름 ({len(original)} -> {len(updated)})"
     for index, (before, after) in enumerate(zip(original, updated)):
-        if index in filled_indices:
+        if index in changed_indices:
             if "image_urls" in before:
                 return False, f"{index}번 게시글은 원래 image_urls 가 있음"
             if "image_urls" not in after:
@@ -418,11 +461,13 @@ def check_only_image_urls_added(original: list, updated: list, filled_indices: s
     return True, None
 
 
-def merge_report(old_report, ymd: str, posts_count: int, selection: Selection, filled: int,
+def merge_report(old_report, ymd: str, posts_count: int, selection: Selection, filled: int, copied: int,
                  unavailable: list, errors: list, remaining: int, updated_at: str) -> dict:
     """
     일자별 보고서를 만듭니다. unavailable 은 이전 보고서에 누적하고(url 기준 중복 제거), errors 는 이번 결과로 바꿉니다.
-    filled 는 이번 실행에서 채운 수, filled_total 은 누적입니다.
+    filled 는 이번 실행에서 조회해 채운 수, copied 는 이번 실행에서 전일자 항목 값을 복사한 수이고, *_total 은 누적입니다.
+    skipped_prev_day 는 읽을 때 키가 없던 게시글 중 전일자 중복이라 조회하지 않은 수(복사 + 전일자 값 없음),
+    prev_day_no_value 는 그중 전일자 항목에 값이 없어 키 없이 남은 수입니다.
     """
     old_report = old_report if isinstance(old_report, dict) else {}
     merged_unavailable = []
@@ -439,6 +484,9 @@ def merge_report(old_report, ymd: str, posts_count: int, selection: Selection, f
         "posts": posts_count,
         "had_key": selection.had_key,
         "skipped_prev_day": selection.skipped_prev_day,
+        "copied": copied,
+        "copied_total": int(old_report.get("copied_total") or 0) + copied,
+        "prev_day_no_value": selection.prev_day_no_value,
         "filled": filled,
         "filled_total": int(old_report.get("filled_total") or 0) + filled,
         "remaining": remaining,
@@ -579,10 +627,12 @@ class GcsBackfillStore:
         return blob.generation
 
 
-def read_prev_urls(store, ymd: str, cache: dict = None) -> set:
+def read_prev_day(store, ymd: str, cache: dict = None) -> dict:
     """
-    GCS 의 전일자(D-1) 누적 파일에 있는 url 집합.
-    파일이 없거나 형식이 잘못됐으면 빈 집합(전일자 중복 없음, 요약기와 같은 처리). GCS 접근 오류는 그대로 올린다.
+    전일자(D-1) 게시글을 url -> 게시글로 돌려줍니다. 전일자 중복 판정과 복사할 값에 씁니다.
+    cache 에 D-1 이 있으면 그것을 씁니다. run 은 처리한 일자의 유효 상태(이번 실행의 채움·복사 반영)를 cache 에 넣는다.
+    cache 에 없으면 GCS 의 D-1 누적 파일을 읽습니다.
+    파일이 없거나 형식이 잘못됐으면 빈 dict(전일자 중복 없음, 요약기와 같은 처리). GCS 접근 오류는 그대로 올린다.
     """
     prev = prev_ymd(ymd)
     if cache is not None and prev in cache:
@@ -592,10 +642,16 @@ def read_prev_urls(store, ymd: str, cache: dict = None) -> set:
     except AggFormatError as e:
         logger.warning(f"전일자 {prev} 누적 파일 형식이 잘못돼 전일자 중복이 없는 것으로 봅니다: {e}")
         agg = None
-    urls = {post.get("url") for post in agg.posts if post.get("url")} if agg else set()
+    prev_posts = index_posts_by_url(agg.posts) if agg else {}
     if cache is not None:
-        cache[prev] = urls
-    return urls
+        cache[prev] = prev_posts
+    return prev_posts
+
+
+def remember_day(cache: dict, ymd: str, posts: list):
+    """처리한 일자의 게시글(유효 상태)을 다음 일자의 전일자로 쓰도록 남깁니다. 다음 일자에는 이 일자만 필요하므로 나머지는 지운다."""
+    cache.clear()
+    cache[ymd] = index_posts_by_url(posts)
 
 
 def save_local_json(name: str, obj, local_dir: str = None) -> str:
@@ -613,10 +669,14 @@ def save_local_json(name: str, obj, local_dir: str = None) -> str:
 
 def run_inventory(store, dates: list, local_dir: str = None, write_gcs: bool = True) -> dict:
     """
-    일자별·전체 집계를 냅니다. (조회 없음)
-    pending 은 보고서에 한 번도 기록되지 않은 조회 대상 수입니다. run 이 끝난 뒤에는 0 이어야 합니다.
+    일자별·전체 집계를 냅니다. (조회 없음, GCS 의 현재 상태만 본다)
+    - pending 은 보고서에 한 번도 기록되지 않은 조회 대상 수입니다.
+    - 전일자 중복(skipped_prev_day)은 전일자 항목에 값이 있어 다음 run 에서 복사될 수(prev_day_copyable)와
+      전일자 항목에 값이 없는 수(prev_day_no_value)로 나눕니다. 전일자가 아직 조회되지 않은 경우도 값 없음으로 센다.
+    run 이 끝난 뒤에는 pending 과 prev_day_copyable 이 0 이어야 하고,
+    키 없음 = 전일자 값 없음 + 보고서의 조회 불가·오류 + url 형식 불량 이 됩니다.
     """
-    url_cache = {}
+    day_cache = {}
     rows = []
     bad_files = []
     totals = Counter()
@@ -630,12 +690,12 @@ def run_inventory(store, dates: list, local_dir: str = None, write_gcs: bool = T
             continue
         if agg is None:
             continue
-        url_cache[ymd] = {post.get("url") for post in agg.posts if post.get("url")}
 
         report = store.read_report(ymd) or {}
         known_unavailable = {item.get("url") for item in report.get("unavailable") or [] if isinstance(item, dict)}
         known_errors = {item.get("url") for item in report.get("errors") or [] if isinstance(item, dict)}
-        selection = select_targets(agg.posts, read_prev_urls(store, ymd, url_cache), known_unavailable)
+        selection = select_targets(agg.posts, read_prev_day(store, ymd, day_cache), known_unavailable)
+        remember_day(day_cache, ymd, agg.posts)
         known_error_cnt = sum(1 for target in selection.targets if target.url in known_errors)
 
         row = {
@@ -644,6 +704,8 @@ def run_inventory(store, dates: list, local_dir: str = None, write_gcs: bool = T
             "had_key": selection.had_key,
             "missing_key": selection.missing_key,
             "skipped_prev_day": selection.skipped_prev_day,
+            "prev_day_copyable": len(selection.copies),
+            "prev_day_no_value": selection.prev_day_no_value,
             "invalid_url": len(selection.invalid_url),
             "known_unavailable": selection.skipped_unavailable,
             "targets": len(selection.targets),
@@ -652,11 +714,12 @@ def run_inventory(store, dates: list, local_dir: str = None, write_gcs: bool = T
             "key_ratio": round(selection.had_key / len(agg.posts), 4) if agg.posts else None,
         }
         rows.append(row)
-        for key in ("posts", "had_key", "missing_key", "skipped_prev_day", "invalid_url",
-                    "known_unavailable", "targets", "known_errors", "pending"):
+        for key in ("posts", "had_key", "missing_key", "skipped_prev_day", "prev_day_copyable", "prev_day_no_value",
+                    "invalid_url", "known_unavailable", "targets", "known_errors", "pending"):
             totals[key] += row[key]
         logger.info(f"[{ymd}] 게시글 {row['posts']}, 키 있음 {row['had_key']}, 키 없음 {row['missing_key']} "
-                    f"(전일자 중복 {row['skipped_prev_day']}, url 불량 {row['invalid_url']}, "
+                    f"(전일자 중복 {row['skipped_prev_day']} [복사 가능 {row['prev_day_copyable']}, "
+                    f"전일자 값 없음 {row['prev_day_no_value']}], url 불량 {row['invalid_url']}, "
                     f"조회 불가 {row['known_unavailable']}, 조회 대상 {row['targets']} "
                     f"[이전 오류 {row['known_errors']}, 미처리 {row['pending']}])")
 
@@ -674,10 +737,13 @@ def run_inventory(store, dates: list, local_dir: str = None, write_gcs: bool = T
     logger.info("=" * 50)
     logger.info(f"inventory: 일자 {len(rows)}개, 게시글 {totals['posts']}, 키 있음 {totals['had_key']}, "
                 f"키 없음 {totals['missing_key']}")
-    logger.info(f"  키 없음 내역: 전일자 중복 {totals['skipped_prev_day']}, url 불량 {totals['invalid_url']}, "
-                f"조회 불가 {totals['known_unavailable']}, 조회 대상 {totals['targets']} "
+    logger.info(f"  키 없음 내역: 전일자 중복 {totals['skipped_prev_day']} "
+                f"(복사 가능 {totals['prev_day_copyable']}, 전일자 값 없음 {totals['prev_day_no_value']}), "
+                f"url 불량 {totals['invalid_url']}, 조회 불가 {totals['known_unavailable']}, 조회 대상 {totals['targets']} "
                 f"(이전 오류 {totals['known_errors']}, 미처리 {totals['pending']})")
     logger.info(f"  image_urls 키가 처음 나온 일자: {first_key_date}, 형식 오류 파일: {len(bad_files)}개")
+    run_complete = totals["pending"] == 0 and totals["prev_day_copyable"] == 0
+    logger.info(f"  run 완료 조건(미처리 0, 복사 가능 0): {'충족' if run_complete else '미충족'}")
 
     file_name = f"inventory_{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
     logger.info(f"  로컬 저장: {save_local_json(file_name, result, local_dir)}")
@@ -799,6 +865,7 @@ class RunSummary:
     dates_processed: int = 0
     fetched: int = 0
     filled: int = 0
+    copied: int = 0
     unavailable: int = 0
     errors: int = 0
     uploaded_dates: list = field(default_factory=list)
@@ -810,48 +877,67 @@ def run_backfill(store, client, dates: list, execute: bool = False, max_posts: i
                  max_minutes: float = None, stop_requested=lambda: False,
                  monotonic=time.monotonic, local_dir: str = None) -> RunSummary:
     """
-    오래된 일자부터 일자 단위로 조회하고 반영합니다.
+    오래된 일자부터 일자 단위로 조회하고, 전일자 중복 게시글에는 전일자 항목의 값을 복사해 반영합니다.
     - execute=False(미리보기)이면 조회까지만 하고 GCS 에 쓰지 않습니다. 일자별 결과는 로컬 preview/ 에 남깁니다.
-    - 중단 조건(max_posts, max_minutes, 연속 오류, 종료 신호)에 걸리면 처리 중이던 일자의 조회분까지 반영하고 끝냅니다.
+    - 처리한 일자의 유효 상태(채움·복사 반영)를 다음 일자의 전일자로 씁니다. 미리보기는 반영했다면 됐을 상태,
+      --execute 에서 반영에 실패한 일자는 읽은 원본입니다. 그래서 받은 일자를 오래된 순으로 정렬해 처리합니다.
+    - 중단 조건(max_posts, max_minutes, 종료 신호)은 각 일자를 시작할 때와 게시글을 조회하기 직전에 확인합니다.
+      일자를 시작할 때 걸리면 그 일자부터는 읽지도 쓰지도 않고 끝냅니다(복사만 있는 일자도 마찬가지).
+    - 처리 중인 일자에서 중단 조건(연속 오류 포함)에 걸리면 그 일자의 조회분과 복사분까지 반영하고 끝냅니다.
+      그 일자의 조회를 하나도 못 했으면 그 일자는 복사분도 반영하지 않습니다.
+    - 복사는 조회가 아니므로 max_posts, 연속 오류, 조회 건수(fetched)에 세지 않습니다. 같은 일자 안의 복사분은 한도와 관계없이 반영합니다.
     - 같은 실행 안에서 같은 게시글 ID 는 한 번만 조회합니다.
     """
+    # 전일자 값을 이어 복사하므로 결과가 처리 순서에 따라 달라진다. 받은 순서와 관계없이 오래된 일자부터 처리한다.
+    dates = sorted(set(dates))
     summary = RunSummary()
     memo = {}
-    url_cache = {}
+    day_cache = {}
     consecutive_errors = 0
     deadline = monotonic() + max_minutes * 60 if max_minutes else None
     mode = "실행" if execute else "미리보기"
     logger.info(f"run ({mode}): 대상 일자 {len(dates)}개 {dates[0] + '~' + dates[-1] if dates else ''}")
 
+    def should_stop() -> bool:
+        """중단 조건(종료 신호, 조회 한도, 시간 한도)을 확인해 걸리면 summary 에 사유를 남깁니다."""
+        if stop_requested():
+            summary.stop_reason, summary.exit_code = "signal", 1
+        elif max_posts is not None and summary.fetched >= max_posts:
+            summary.stop_reason = "max_posts"
+        elif deadline is not None and monotonic() >= deadline:
+            summary.stop_reason = "max_minutes"
+        return summary.stop_reason is not None
+
     for ymd in dates:
+        if should_stop():
+            # 한도·종료 신호에 걸린 뒤에는 다음 일자를 시작하지 않는다 (복사만 있는 일자도 읽거나 쓰지 않는다)
+            logger.info(f"[{ymd}] 중단 조건({summary.stop_reason})에 걸려 이 일자부터 처리하지 않습니다.")
+            break
         agg = store.read_agg(ymd)
         if agg is None:
             continue
-        url_cache[ymd] = {post.get("url") for post in agg.posts if post.get("url")}
-        prev_urls = read_prev_urls(store, ymd, url_cache)
+        prev_posts = read_prev_day(store, ymd, day_cache)
         old_report = store.read_report(ymd)
         known_unavailable = {item.get("url") for item in (old_report or {}).get("unavailable") or []
                              if isinstance(item, dict)}
-        selection = select_targets(agg.posts, prev_urls, known_unavailable)
+        selection = select_targets(agg.posts, prev_posts, known_unavailable)
+        copies = selection.copies
         summary.dates_processed += 1
-        if not selection.targets:
-            logger.info(f"[{ymd}] 조회 대상 없음 (키 있음 {selection.had_key}, 전일자 중복 {selection.skipped_prev_day})")
+        if not selection.targets and not copies:
+            logger.info(f"[{ymd}] 조회·복사 대상 없음 (키 있음 {selection.had_key}, "
+                        f"전일자 중복 {selection.skipped_prev_day} [전일자 값 없음 {selection.prev_day_no_value}])")
+            remember_day(day_cache, ymd, agg.posts)
             continue
-        logger.info(f"[{ymd}] 조회 대상 {len(selection.targets)}건 "
-                    f"(게시글 {len(agg.posts)}, 키 있음 {selection.had_key}, 전일자 중복 {selection.skipped_prev_day})")
+        logger.info(f"[{ymd}] 조회 대상 {len(selection.targets)}건, 복사 {len(copies)}건 "
+                    f"(게시글 {len(agg.posts)}, 키 있음 {selection.had_key}, "
+                    f"전일자 중복 {selection.skipped_prev_day} [전일자 값 없음 {selection.prev_day_no_value}])")
 
         fills = {}
         unavailable, errors = [], []
         attempted = 0
         for target in selection.targets:
             if target.post_id not in memo:
-                if stop_requested():
-                    summary.stop_reason, summary.exit_code = "signal", 1
-                elif max_posts is not None and summary.fetched >= max_posts:
-                    summary.stop_reason = "max_posts"
-                elif deadline is not None and monotonic() >= deadline:
-                    summary.stop_reason = "max_minutes"
-                if summary.stop_reason:
+                if should_stop():
                     break
                 memo[target.post_id] = client.fetch(target.post_id)
                 summary.fetched += 1
@@ -877,11 +963,12 @@ def run_backfill(store, client, dates: list, execute: bool = False, max_posts: i
                     logger.error(f"연속 오류 {consecutive_errors}건이라 중단합니다. 차단이나 응답 형식 변경을 확인하세요.")
                     break
 
-        if attempted == 0:
-            # 중단 조건에 걸려 이 일자는 하나도 처리하지 못했다. 보고서도 바꾸지 않는다.
+        if selection.targets and attempted == 0:
+            # 중단 조건에 걸려 이 일자의 조회를 하나도 하지 못했다. 복사분도 반영하지 않고 보고서도 바꾸지 않는다.
             break
 
         summary.filled += len(fills)
+        summary.copied += len(copies)
         summary.unavailable += len(unavailable)
         summary.errors += len(errors)
         remaining_targets = selection.targets[attempted:]
@@ -889,15 +976,25 @@ def run_backfill(store, client, dates: list, execute: bool = False, max_posts: i
         # 이번에 처리하지 못한 대상의 이전 오류 기록은 남긴다 (처리한 대상은 이번 결과로 바꾼다)
         carried_errors = [item for item in (old_report or {}).get("errors") or []
                           if isinstance(item, dict) and item.get("url") in remaining_urls]
-        report = merge_report(old_report, ymd, len(agg.posts), selection, len(fills) if execute else 0,
+        report = merge_report(old_report, ymd, len(agg.posts), selection,
+                              len(fills) if execute else 0, len(copies) if execute else 0,
                               unavailable, errors + carried_errors, len(remaining_targets), utc_timestamp())
-        logger.info(f"[{ymd}] 채움 {len(fills)}, 조회 불가 {len(unavailable)}, 오류 {len(errors)}, 미처리 {len(remaining_targets)}")
+        logger.info(f"[{ymd}] 채움 {len(fills)}, 복사 {len(copies)}, 전일자 값 없음 {selection.prev_day_no_value}, "
+                    f"조회 불가 {len(unavailable)}, 오류 {len(errors)}, 미처리 {len(remaining_targets)}")
 
+        # 조회 대상과 복사 대상은 서로 겹치지 않는다 (select_targets)
+        changes = {**fills, **copies}
+        updated = apply_image_urls(agg.posts, changes)
         if execute:
-            _apply_date(store, ymd, agg, fills, report, summary)
+            applied = _apply_date(store, ymd, agg, updated, set(changes), report, summary)
+            # 반영에 실패했으면 GCS 에 들어간 값이 없으므로 다음 일자는 읽은 원본에서 복사한다
+            remember_day(day_cache, ymd, updated if applied else agg.posts)
         else:
-            preview = {**report, "filled": len(fills), "preview_fills": {
-                agg.posts[index]["url"]: urls for index, urls in fills.items()}}
+            # 미리보기는 쓰지 않지만 다음 일자가 반영했다면 됐을 상태에서 이어 복사하도록 넘긴다
+            remember_day(day_cache, ymd, updated)
+            preview = {**report, "filled": len(fills), "copied": len(copies),
+                       "preview_fills": {agg.posts[index]["url"]: urls for index, urls in fills.items()},
+                       "preview_copies": {agg.posts[index]["url"]: urls for index, urls in copies.items()}}
             save_local_json(os.path.join("preview", f"{ymd}.json"), preview, local_dir)
 
         if summary.stop_reason:
@@ -905,7 +1002,7 @@ def run_backfill(store, client, dates: list, execute: bool = False, max_posts: i
 
     logger.info("=" * 50)
     logger.info(f"run ({mode}) 종료: 처리 일자 {summary.dates_processed}개, 조회 {summary.fetched}건, "
-                f"채움 {summary.filled}, 조회 불가 {summary.unavailable}, 오류 {summary.errors}")
+                f"채움 {summary.filled}, 복사 {summary.copied}, 조회 불가 {summary.unavailable}, 오류 {summary.errors}")
     if execute:
         logger.info(f"  반영한 일자 {len(summary.uploaded_dates)}개")
     if summary.conflict_dates:
@@ -917,21 +1014,22 @@ def run_backfill(store, client, dates: list, execute: bool = False, max_posts: i
     return summary
 
 
-def _apply_date(store, ymd: str, agg: AggFile, fills: dict, report: dict, summary: RunSummary):
-    """한 일자의 조회 결과를 누적 파일에 반영하고 보고서를 씁니다. (안전장치 1~3, 6)"""
-    if fills:
-        updated = list(agg.posts)
-        for index, image_urls in fills.items():
-            updated[index] = insert_image_urls(agg.posts[index], image_urls)
+def _apply_date(store, ymd: str, agg: AggFile, updated: list, changed_indices: set, report: dict,
+                summary: RunSummary) -> bool:
+    """
+    한 일자의 채움·복사 결과(updated)를 누적 파일에 반영하고 보고서를 씁니다. (안전장치 1~3, 6)
+    :return: 반영했거나 바꿀 게시글이 없었으면 True, 불변 검사 실패·동시 수정으로 올리지 못했으면 False
+    """
+    if changed_indices:
         content = serialize_agg(updated)
 
-        ok, reason = check_only_image_urls_added(agg.posts, updated, set(fills))
+        ok, reason = check_only_image_urls_added(agg.posts, updated, changed_indices)
         if ok and parse_agg_bytes(content) != updated:
             ok, reason = False, "직렬화 결과가 다름"
         if not ok:
             logger.error(f"[{ymd}] 추가 외 불변 검사 실패로 올리지 않습니다: {reason}")
             summary.verify_failed_dates.append(ymd)
-            return
+            return False
 
         try:
             if store.backup_agg(ymd, agg.generation):
@@ -940,11 +1038,12 @@ def _apply_date(store, ymd: str, agg: AggFile, fills: dict, report: dict, summar
         except ConcurrentModificationError as e:
             logger.error(f"[{ymd}] {e}. 이 일자를 건너뜁니다.")
             summary.conflict_dates.append(ymd)
-            return
+            return False
         summary.uploaded_dates.append(ymd)
-        logger.info(f"[{ymd}] 누적 파일 반영: {len(fills)}건")
+        logger.info(f"[{ymd}] 누적 파일 반영: 채움 {report['filled']}, 복사 {report['copied']}")
 
     store.write_report(ymd, report)
+    return True
 
 
 # ============================================================
