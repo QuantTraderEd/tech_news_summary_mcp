@@ -17,6 +17,23 @@
 - **수집 항목**: 게시글마다 `url`, `id`, `created_at`, `text`, `image_urls` 를 `data/{username}_posts.json` 에 저장합니다.
   - `image_urls` 는 게시글에 첨부된 사진의 URL 목록입니다(`https://pbs.twimg.com/media/...`, 크기는 `name=large` 로 통일). 사진이 없으면 빈 목록(`[]`)이고, 인용한 게시글의 사진·동영상 썸네일·링크 카드 이미지는 넣지 않습니다.
   - 이 필드가 추가되기 전에 수집한 파일에는 `image_urls` 가 없으므로, 읽을 때는 `post.get('image_urls', [])` 를 씁니다.
+  - 과거 일자는 1회성 보완 배치(아래)로 일자별 누적 파일(`summarized_posts_agg.json`)에만 `image_urls` 를 채웁니다. 보완 후에도 키가 없을 수 있으니 읽는 규칙은 같습니다.
+
+## 과거 트윗 image_urls 보완 (1회성 배치)
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
+
+```bash
+./scripts/run_tweet_image_url_backfill.sh inventory                                   # 대상 파악 (조회 없음, 완료 후 검증에도 사용)
+./scripts/run_tweet_image_url_backfill.sh pilot                                       # 운영 배치가 저장한 값과 대조해 조회 방식 검증
+./scripts/run_tweet_image_url_backfill.sh run --start-ymd 20251001 --end-ymd 20251003 # 미리보기 (GCS 에 쓰지 않음)
+nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &      # 반영 (오래된 일자부터)
+```
+
+- 전일자 누적 파일(GCS `news_data/{전일자}/summarized_posts_agg.json`)에 같은 url 이 있는 게시글은 건너뜁니다. 그 게시글의 값은 처음 나온 일자의 누적 파일에만 들어갑니다.
+- 삭제·공개 범위 제한 등으로 조회되지 않는 게시글은 키 없이 남고, 사유는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/report/{yyyymmdd}.json` 에 남습니다.
+- 덮어쓰기 전 원본은 `gs://gcs-private-pjt-data/news_data_backup/image_urls_backfill/{yyyymmdd}/` 에 한 번만 복사됩니다. 롤백은 이 사본을 원래 위치로 복사합니다.
+- 과거 일자를 `tweet_rerun` 하면 그 일자의 보완분 일부가 사라지므로, 재실행 뒤 `run --execute --start-ymd <일자> --end-ymd <일자>` 로 다시 채웁니다.
+- 중단되면 같은 명령을 다시 실행하면 남은 것만 조회합니다. 로그는 VM 의 `data/backfill_image_urls/logs/` 에 남습니다.
 - **번역/요약**: 수집한 게시글을 Gemini API로 번역·요약합니다.
   - 요약 전에 당일·전일 누적 파일(`summarized_posts_agg.json`)을 받아, URL과 원문이 같은 게시글은 기존 번역·요약을 재사용합니다(API 실패 문구가 든 항목만 다시 요약).
   - 사용자 한 명을 처리할 때마다 당일 누적 파일을 GCS에 저장하므로, 중간에 끊겨도 그때까지의 요약이 남고 다음 실행이 나머지만 요약합니다.
@@ -55,6 +72,7 @@ tech_news_summary_mcp/
 │   ├── gunicorn_start.sh          # fastapi 서버 실행 스크립트
 │   ├── run_all_batch.sh           # news 수집+요약+메일링 일괄 배치 스크립트
 │   ├── run_all_tweet_batch.sh     # tweets 스크래핑+요약+메일링 배치 스크립트
+│   ├── run_tweet_image_url_backfill.sh  # (1회성, GCP VM) 과거 트윗 image_urls 보완 배치 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
 ├── src
@@ -69,6 +87,7 @@ tech_news_summary_mcp/
 │       ├── send_mail.py               # 뉴스 요약 메일 발송
 │       ├── send_mail_tweet.py         # Tweet 요약 메일 발송
 │       ├── tweet_daily_dup_check.py   # 일자별 Tweet 중복 체크/정리
+│       ├── tweet_image_url_backfill.py # (1회성) 과거 트윗 누적 파일 image_urls 보완 (공개 임베드 응답)
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
 │       └── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
