@@ -105,6 +105,11 @@ TWEET_PHOTO_IMG_XPATH = (
 TWEET_IMAGE_URL_PREFIX = "https://pbs.twimg.com/media/"
 # 저장할 사진 크기. 타임라인의 src 는 축소본(name=small 등)이므로 name 쿼리 값을 이 값으로 통일합니다.
 TWEET_IMAGE_SIZE_NAME = "large"
+# 게시글 1건 처리 결과 상태 (TweetScraper.extract_post_data 의 반환값)
+POST_STATUS_OK = "ok"                      # 게시글을 읽음
+POST_STATUS_DUPLICATE = "duplicate"        # 이미 처리한 url
+POST_STATUS_OUT_OF_RANGE = "out_of_range"  # 작성 시각이 수집 구간 밖
+POST_STATUS_ERROR = "error"                # 화면 요소를 찾지 못함
 # 설정 파일 이름
 CONFIG_FILE = f"{pjt_home_path}/config.json"
 # 로그인 쿠키 파일 이름 (GCS 에서 내려받아 사용)
@@ -539,6 +544,92 @@ class TweetScraper:
 
         return image_urls
 
+    def extract_post_data(self, article, processed_post_urls: set = None) -> tuple:
+        """
+        게시글(article) 1건을 읽어 (상태, post_data) 를 반환합니다.
+        - 게시글 url 이 processed_post_urls 에 있으면 POST_STATUS_DUPLICATE 를 반환합니다.
+          processed_post_urls 가 None 이면 중복 검사를 하지 않습니다.
+          이 메서드는 processed_post_urls 를 수정하지 않습니다. (url 추가는 호출하는 쪽에서 함)
+        - 작성 시각이 self.start_date ~ self.end_date (양 끝 포함) 밖이면 POST_STATUS_OUT_OF_RANGE 를 반환합니다.
+        - 긴 글(Show more / 더 보기)은 새 탭에서 전체 본문을 읽습니다. 타임아웃이면 본문을 'ft timeout' 으로 저장합니다.
+        - 화면 요소를 찾지 못하면(NoSuchElementException, StaleElementReferenceException)
+          WARNING 로그를 남기고 POST_STATUS_ERROR 를 반환합니다.
+        :param article: 게시글 article 요소
+        :param processed_post_urls: 이미 처리한 게시글 url 집합 (None 이면 중복 검사 안 함)
+        :return: (POST_STATUS_OK, dict) 또는 (그 밖의 상태, None)
+                 dict 의 키: url, id, created_at, text, image_urls
+        """
+        timestamp = None
+        post_url = None
+        try:
+            # 게시글 URL을 포함하는 링크 요소 찾기
+            link_element = article.find_element(By.XPATH, ".//a[time]")
+            post_url = link_element.get_attribute('href')
+
+            # 이미 처리한 게시글은 건너뛰기
+            if processed_post_urls is not None and post_url in processed_post_urls:
+                return POST_STATUS_DUPLICATE, None
+
+            # 기본 정보 추출
+            timestamp = link_element.find_element(By.TAG_NAME, "time").get_attribute('datetime')
+            post_text_element = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
+            post_text = post_text_element.text
+            post_id = post_url.split('/')[-1]
+
+            created_at_time = self.parse_tweet_datetime(timestamp)
+            if created_at_time < self.start_date or created_at_time > self.end_date:
+                logger.info(f"skip {post_url}...  {timestamp} is outside target date...")
+                return POST_STATUS_OUT_OF_RANGE, None
+
+            # 첨부 이미지 URL 추출 (긴 글 처리로 새 탭으로 전환하기 전에 읽음)
+            image_urls = self.extract_image_urls(article)
+
+            # 긴 글 처리 로직
+            is_long_post = False
+            try:
+                article.find_element(By.XPATH, ".//span[text()='Show more' or text()='더 보기']")
+                is_long_post = True
+            except NoSuchElementException:
+                pass
+
+            if is_long_post:
+                logger.info(f" -> 긴 글을 발견했습니다. 전체 텍스트를 가져옵니다: {post_url}")
+                original_window = self.driver.current_window_handle
+                try:
+                    self.driver.switch_to.new_window('tab')
+                    self.driver.get(post_url)
+                    full_text_xpath = "//article[@data-testid='tweet' and @tabindex='-1']//div[@data-testid='tweetText']"
+                    full_text_element = self.wait.until(EC.presence_of_element_located((By.XPATH, full_text_xpath)))
+                    post_text = full_text_element.text
+                    time.sleep(2)
+                except TimeoutException:
+                    # msg = traceback.format_exc()
+                    msg = 'chk traceback....'
+                    logger.warning(f'full_text_element is timeout!! ==>\n{msg}')
+                    logger.warning(f"plz checkup post: {post_url} | {timestamp}")
+                    post_text = 'ft timeout'
+                finally:
+                    self.driver.close()
+                    self.driver.switch_to.window(original_window)
+
+            # 수집한 정보를 딕셔너리로 묶어 반환
+            post_data = {
+                'url': post_url,
+                'id': post_id,
+                'created_at': timestamp,
+                'text': post_text,
+                'image_urls': image_urls
+            }
+            return POST_STATUS_OK, post_data
+
+        except (NoSuchElementException, StaleElementReferenceException):
+            # msg = traceback.format_exc()
+            msg = 'chk traceback....'
+            logger.warning(f'find_element 함수에 의해서 요소를 찾을 수 없음. ==>\n{msg}')
+            if post_url is not None and timestamp is not None:
+                logger.warning(f"plz checkup post: {post_url} | {timestamp}")
+            return POST_STATUS_ERROR, None
+
     def scrape_user_post(self, target_username: str) -> int:
         """
         특정 사용자의 프로필 페이지로 이동하여 게시글을 수집하고 파일로 저장합니다.
@@ -584,78 +675,14 @@ class TweetScraper:
             articles = self.driver.find_elements(By.XPATH, "//article[@data-testid='tweet']")
             skip_article_cnt = 0
             for article in articles:
-                timestamp = None
-                post_url = None
-                try:
-                    # 게시글 URL을 포함하는 링크 요소 찾기
-                    link_element = article.find_element(By.XPATH, ".//a[time]")
-                    post_url = link_element.get_attribute('href')
-
-                    # 이미 처리한 게시글은 건너뛰기
-                    if post_url in processed_post_urls:
-                        continue
-
-                    # 기본 정보 추출
-                    timestamp = link_element.find_element(By.TAG_NAME, "time").get_attribute('datetime')
-                    post_text_element = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
-                    post_text = post_text_element.text
-                    post_id = post_url.split('/')[-1]
-
-                    created_at_time = self.parse_tweet_datetime(timestamp)
-                    if created_at_time < self.start_date or created_at_time > self.end_date:
-                        logger.info(f"skip {post_url}...  {timestamp} is outside target date...")
-                        skip_article_cnt += 1
-                        continue
-
-                    # 첨부 이미지 URL 추출 (긴 글 처리로 새 탭으로 전환하기 전에 읽음)
-                    image_urls = self.extract_image_urls(article)
-
-                    # 긴 글 처리 로직
-                    is_long_post = False
-                    try:
-                        article.find_element(By.XPATH, ".//span[text()='Show more' or text()='더 보기']")
-                        is_long_post = True
-                    except NoSuchElementException:
-                        pass
-
-                    if is_long_post:
-                        logger.info(f" -> 긴 글을 발견했습니다. 전체 텍스트를 가져옵니다: {post_url}")
-                        original_window = self.driver.current_window_handle
-                        try:
-                            self.driver.switch_to.new_window('tab')
-                            self.driver.get(post_url)
-                            full_text_xpath = "//article[@data-testid='tweet' and @tabindex='-1']//div[@data-testid='tweetText']"
-                            full_text_element = self.wait.until(EC.presence_of_element_located((By.XPATH, full_text_xpath)))
-                            post_text = full_text_element.text
-                            time.sleep(2)
-                        except TimeoutException:
-                            # msg = traceback.format_exc()
-                            msg = 'chk traceback....'
-                            logger.warning(f'full_text_element is timeout!! ==>\n{msg}')
-                            logger.warning(f"plz checkup post: {post_url} | {timestamp}")
-                            post_text = 'ft timeout'
-                        finally:
-                            self.driver.close()
-                            self.driver.switch_to.window(original_window)
-
-                    # 수집한 정보를 딕셔너리로 묶어 리스트에 추가
-                    post_data = {
-                        'url': post_url,
-                        'id': post_id,
-                        'created_at': timestamp,
-                        'text': post_text,
-                        'image_urls': image_urls
-                    }
+                # 게시글 1건 읽기 (중복·구간 밖·요소 오류는 extract_post_data 가 판정하고 로그를 남김)
+                status, post_data = self.extract_post_data(article, processed_post_urls)
+                if status == POST_STATUS_OUT_OF_RANGE:
+                    skip_article_cnt += 1
+                elif status == POST_STATUS_OK:
+                    # 수집한 게시글을 리스트에 추가하고 처리한 url 로 기록
                     posts_list.append(post_data)
-                    processed_post_urls.add(post_url)
-
-                except (NoSuchElementException, StaleElementReferenceException):
-                    # msg = traceback.format_exc()
-                    msg = 'chk traceback....'
-                    logger.warning(f'find_element 함수에 의해서 요소를 찾을 수 없음. ==>\n{msg}')
-                    if post_url is not None and timestamp is not None:
-                        logger.warning(f"plz checkup post: {post_url} | {timestamp}")
-                    continue                
+                    processed_post_urls.add(post_data['url'])
 
             # 페이지 맨 아래로 스크롤하여 새 게시글을 로드합니다.
             self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")

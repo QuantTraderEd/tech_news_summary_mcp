@@ -1180,3 +1180,409 @@ def test_main_logs_critical_and_exits_when_cookie_login_fails(main_env, tmp_path
     crit = messages(caplog, logging.CRITICAL)
     assert len(crit) == 1 and crit[0].startswith(CRITICAL_PREFIX)
     assert_no_cookie_value_logged(caplog)
+
+
+# ---------------------------------------------------------------------------
+# TweetScraper.extract_post_data (게시글 1건 읽기)
+# ---------------------------------------------------------------------------
+
+EPD_USER = "testuser"
+EPD_URL = f"https://x.com/{EPD_USER}/status/123"
+EPD_CREATED_AT = "2025-06-28T12:00:00.000Z"
+
+
+def make_epd_article(created_at=EPD_CREATED_AT, text="hello", img_srcs=None, long_post=False, status_id=123):
+    """extract_post_data 용 가짜 article. (article, link 요소) 를 돌려준다."""
+    article = make_scrape_article(EPD_USER, status_id, created_at, text, img_srcs, long_post=long_post)
+    link = article.find_element(By.XPATH, ".//a[time]")
+    return article, link
+
+
+def epd_scraper(scraper):
+    # set_target_date_range 는 INFO 로그를 남기므로, 로그 줄 수를 세는 테스트를 위해 속성을 직접 지정한다.
+    scraper.start_date, scraper.end_date = IN_RANGE
+    return scraper
+
+
+def test_extract_post_data_ok_returns_five_keys(scraper):
+    """정상 게시글은 (ok, dict) 이고 dict 는 url/id/created_at/text/image_urls 다섯 키를 순서대로 가진다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(text="hello world", img_srcs=[f"{MEDIA}A?format=jpg&name=small"])
+
+    status, post_data = scraper.extract_post_data(article, set())
+
+    assert status == tsp.POST_STATUS_OK == "ok"
+    assert post_data == {
+        'url': EPD_URL,
+        'id': '123',
+        'created_at': EPD_CREATED_AT,
+        'text': "hello world",
+        'image_urls': [f"{MEDIA}A?format=jpg&name=large"],
+    }
+    assert list(post_data.keys()) == ['url', 'id', 'created_at', 'text', 'image_urls']
+    scraper.driver.switch_to.new_window.assert_not_called()
+
+
+def test_extract_post_data_status_constants():
+    """상태 상수 값이 계약과 같고 서로 다르다."""
+    assert tsp.POST_STATUS_OK == "ok"
+    assert tsp.POST_STATUS_DUPLICATE == "duplicate"
+    assert tsp.POST_STATUS_OUT_OF_RANGE == "out_of_range"
+    assert tsp.POST_STATUS_ERROR == "error"
+    assert len({tsp.POST_STATUS_OK, tsp.POST_STATUS_DUPLICATE,
+                tsp.POST_STATUS_OUT_OF_RANGE, tsp.POST_STATUS_ERROR}) == 4
+
+
+def test_extract_post_data_default_processed_post_urls_is_none(scraper):
+    """processed_post_urls 인자를 생략해도 동작한다 (중복 검사 안 함)."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article()
+
+    status, post_data = scraper.extract_post_data(article)
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['url'] == EPD_URL
+
+
+def test_extract_post_data_duplicate_when_url_in_set(scraper, caplog):
+    """집합에 url 이 있으면 (duplicate, None). 시각 읽기·이미지 추출은 하지 않고 로그도 남기지 않는다."""
+    epd_scraper(scraper)
+    article, link = make_epd_article(img_srcs=[f"{MEDIA}A?name=small"])
+
+    with caplog.at_level(logging.DEBUG):
+        result = scraper.extract_post_data(article, {EPD_URL})
+
+    assert result == (tsp.POST_STATUS_DUPLICATE, None)
+    link.find_element.assert_not_called()  # 중복 검사가 time 요소 읽기보다 먼저
+    article.find_elements.assert_not_called()
+    assert [r for r in caplog.records if r.levelno >= logging.INFO] == []
+
+
+def test_extract_post_data_duplicate_checked_before_date_range(scraper):
+    """구간 밖 게시글이라도 이미 처리한 url 이면 duplicate 다 (out_of_range 가 아님)."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(created_at="2020-01-01T00:00:00.000Z")
+
+    status, post_data = scraper.extract_post_data(article, {EPD_URL})
+
+    assert (status, post_data) == (tsp.POST_STATUS_DUPLICATE, None)
+
+
+def test_extract_post_data_other_url_in_set_is_not_duplicate(scraper):
+    """집합에 다른 url 만 있으면 OK 다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article()
+
+    status, post_data = scraper.extract_post_data(article, {f"https://x.com/{EPD_USER}/status/999"})
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['id'] == '123'
+
+
+def test_extract_post_data_none_processed_urls_skips_duplicate_check(scraper):
+    """processed_post_urls=None 이면 같은 url 이어도 OK 이고, 빈 집합이어도 OK 다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article()
+
+    assert scraper.extract_post_data(article, None)[0] == tsp.POST_STATUS_OK
+    assert scraper.extract_post_data(article, set())[0] == tsp.POST_STATUS_OK
+
+
+def test_extract_post_data_does_not_modify_processed_post_urls(scraper):
+    """OK / duplicate / out_of_range / error 어느 경우에도 넘긴 집합은 호출 전과 같다."""
+    epd_scraper(scraper)
+    seen = {f"https://x.com/{EPD_USER}/status/1", f"https://x.com/{EPD_USER}/status/2"}
+    snapshot = set(seen)
+
+    ok_article, _ = make_epd_article()
+    assert scraper.extract_post_data(ok_article, seen)[0] == tsp.POST_STATUS_OK
+    assert seen == snapshot
+
+    dup_article, _ = make_epd_article(status_id=1)
+    assert scraper.extract_post_data(dup_article, seen)[0] == tsp.POST_STATUS_DUPLICATE
+    assert seen == snapshot
+
+    old_article, _ = make_epd_article(created_at="2020-01-01T00:00:00.000Z", status_id=3)
+    assert scraper.extract_post_data(old_article, seen)[0] == tsp.POST_STATUS_OUT_OF_RANGE
+    assert seen == snapshot
+
+    err_article, _ = make_epd_article(status_id=4)
+    err_article.find_element.side_effect = NoSuchElementException
+    assert scraper.extract_post_data(err_article, seen)[0] == tsp.POST_STATUS_ERROR
+    assert seen == snapshot
+
+
+def test_extract_post_data_does_not_modify_frozenset(scraper):
+    """frozenset 도 받을 수 있다 (add 를 호출하지 않는다는 증거)."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article()
+
+    status, _ = scraper.extract_post_data(article, frozenset({"https://x.com/other/status/1"}))
+
+    assert status == tsp.POST_STATUS_OK
+
+
+@pytest.mark.parametrize("created_at", [
+    "2025-06-26T23:59:59.000Z",  # start_date 직전
+    "2020-01-01T00:00:00.000Z",  # 한참 앞
+    "2025-06-29T00:00:01.000Z",  # end_date 직후
+    "2030-01-01T00:00:00.000Z",  # 한참 뒤
+])
+def test_extract_post_data_out_of_range(scraper, caplog, created_at):
+    """구간 앞/뒤 게시글은 (out_of_range, None) 이고 INFO 로그 1줄(skip ...), 이미지 추출·새 탭 전환은 없다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(created_at=created_at, img_srcs=[f"{MEDIA}A?name=small"])
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(article, set())
+
+    assert result == (tsp.POST_STATUS_OUT_OF_RANGE, None)
+    infos = messages(caplog, logging.INFO)
+    assert len(infos) == 1
+    assert infos[0].startswith(f"skip {EPD_URL}...")
+    assert "is outside target date" in infos[0] and created_at in infos[0]
+    assert messages(caplog, logging.WARNING) == []
+    article.find_elements.assert_not_called()
+    scraper.driver.switch_to.new_window.assert_not_called()
+
+
+@pytest.mark.parametrize("created_at", [
+    "2025-06-27T00:00:00.000Z",  # start_date 와 정확히 같음
+    "2025-06-29T00:00:00.000Z",  # end_date 와 정확히 같음
+])
+def test_extract_post_data_boundary_times_are_inclusive(scraper, created_at):
+    """작성 시각이 start_date / end_date 와 정확히 같으면 OK (양 끝 포함)."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(created_at=created_at)
+
+    status, post_data = scraper.extract_post_data(article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['created_at'] == created_at
+
+
+def test_extract_post_data_error_when_link_element_missing(scraper, caplog):
+    """링크 요소(a[time])가 없으면 (error, None), WARNING 1줄 (url/시각을 모르므로 'plz checkup' 줄은 없음)."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article()
+    article.find_element.side_effect = NoSuchElementException("no link")
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    warnings = messages(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert "find_element" in warnings[0]
+
+
+def test_extract_post_data_error_when_time_element_missing(scraper, caplog):
+    """time 요소가 없으면 (error, None), WARNING 1줄 (시각이 None 이라 'plz checkup' 줄은 없음)."""
+    epd_scraper(scraper)
+    article, link = make_epd_article()
+    link.find_element.side_effect = NoSuchElementException("no time")
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    warnings = messages(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert not any("plz checkup" in w for w in warnings)
+
+
+def test_extract_post_data_error_when_text_element_missing(scraper, caplog):
+    """본문 요소가 없으면 (error, None), WARNING 2줄 (오류 줄 + 'plz checkup post: url | 시각')."""
+    epd_scraper(scraper)
+    article, link = make_epd_article()
+    original = article.find_element.side_effect
+
+    def no_text(*args, **kwargs):
+        if "tweetText" in args[1]:
+            raise NoSuchElementException("no text")
+        return original(*args, **kwargs)
+    article.find_element.side_effect = no_text
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    warnings = messages(caplog, logging.WARNING)
+    assert len(warnings) == 2
+    assert warnings[1] == f"plz checkup post: {EPD_URL} | {EPD_CREATED_AT}"
+    article.find_elements.assert_not_called()
+
+
+def test_extract_post_data_error_on_stale_element(scraper, caplog):
+    """StaleElementReferenceException 도 (error, None) + WARNING 으로 처리한다."""
+    epd_scraper(scraper)
+    article, link = make_epd_article()
+    link.find_element.side_effect = StaleElementReferenceException("stale")
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert len(messages(caplog, logging.WARNING)) == 1
+
+
+def test_extract_post_data_long_post_success(scraper):
+    """긴 글은 새 탭에서 전체 본문을 읽고, 탭을 닫은 뒤 원래 창으로 돌아온다. 이미지는 탭 전환 전에 읽는다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(text="short preview", img_srcs=[f"{MEDIA}A?format=jpg&name=small"], long_post=True)
+    scraper.driver.current_window_handle = "orig-window"
+    events = []
+    image_result = article.find_elements.return_value
+    article.find_elements.side_effect = lambda *a, **k: (events.append("images"), image_result)[1]
+    scraper.driver.switch_to.new_window.side_effect = lambda *a, **k: events.append("new_tab")
+    scraper.driver.close.side_effect = lambda: events.append("close")
+    scraper.driver.switch_to.window.side_effect = lambda h: events.append(f"window:{h}")
+    full_text_el = MagicMock()
+    full_text_el.text = "full long text"
+    scraper.wait.until.return_value = full_text_el
+
+    with patch('src.services.tweet_scrapper_post.time.sleep'):
+        status, post_data = scraper.extract_post_data(article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "full long text"
+    assert post_data['image_urls'] == [f"{MEDIA}A?format=jpg&name=large"]
+    scraper.driver.switch_to.new_window.assert_called_once_with('tab')
+    scraper.driver.get.assert_called_once_with(EPD_URL)
+    assert events == ["images", "new_tab", "close", "window:orig-window"]
+
+
+def test_extract_post_data_long_post_timeout_sets_ft_timeout(scraper, caplog):
+    """긴 글 본문 대기가 타임아웃이면 본문은 'ft timeout', 상태는 ok, WARNING 2줄. 탭을 닫고 원래 창으로 돌아온다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(text="short preview", long_post=True)
+    scraper.driver.current_window_handle = "orig-window"
+    scraper.wait.until.side_effect = TimeoutException("timeout")
+
+    with patch('src.services.tweet_scrapper_post.time.sleep'), caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == 'ft timeout'
+    assert post_data['url'] == EPD_URL
+    scraper.driver.close.assert_called_once_with()
+    scraper.driver.switch_to.window.assert_called_once_with("orig-window")
+    warnings = messages(caplog, logging.WARNING)
+    assert len(warnings) == 2
+    assert warnings[1] == f"plz checkup post: {EPD_URL} | {EPD_CREATED_AT}"
+
+
+def test_extract_post_data_long_post_non_timeout_error_closes_tab_and_propagates(scraper):
+    """긴 글 읽기 중 TimeoutException 이 아닌 예외는 밖으로 나가되, 탭은 닫고 원래 창으로 돌아온다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(long_post=True)
+    scraper.driver.current_window_handle = "orig-window"
+    scraper.driver.get.side_effect = RuntimeError("driver crashed")
+
+    with patch('src.services.tweet_scrapper_post.time.sleep'):
+        with pytest.raises(RuntimeError, match="driver crashed"):
+            scraper.extract_post_data(article, set())
+
+    scraper.driver.close.assert_called_once_with()
+    scraper.driver.switch_to.window.assert_called_once_with("orig-window")
+
+
+def test_extract_post_data_short_post_does_not_open_tab(scraper):
+    """Show more 가 없는 글은 새 탭을 열거나 닫지 않는다."""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(long_post=False)
+
+    scraper.extract_post_data(article, set())
+
+    scraper.driver.switch_to.new_window.assert_not_called()
+    scraper.driver.close.assert_not_called()
+    scraper.driver.switch_to.window.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["link", "time", "text"])
+def test_extract_post_data_non_selenium_exception_propagates(scraper, stage):
+    """Selenium 요소 예외가 아닌 예외는 error 로 삼키지 않고 밖으로 나간다."""
+    epd_scraper(scraper)
+    article, link = make_epd_article()
+    original = article.find_element.side_effect
+
+    if stage == "link":
+        article.find_element.side_effect = RuntimeError("boom")
+    elif stage == "time":
+        link.find_element.side_effect = RuntimeError("boom")
+    else:
+        def boom(*args, **kwargs):
+            if "tweetText" in args[1]:
+                raise RuntimeError("boom")
+            return original(*args, **kwargs)
+        article.find_element.side_effect = boom
+
+    with pytest.raises(RuntimeError, match="boom"):
+        scraper.extract_post_data(article, set())
+
+
+def test_extract_post_data_unparsable_timestamp_is_out_of_range(scraper):
+    """시각 문자열을 파싱할 수 없으면(datetime.min) 구간 밖으로 판정한다. (scrape_user_post 의 기존 동작과 동일)"""
+    epd_scraper(scraper)
+    article, _ = make_epd_article(created_at="not-a-valid-date")
+
+    assert scraper.extract_post_data(article, set()) == (tsp.POST_STATUS_OUT_OF_RANGE, None)
+
+
+def run_scrape_with_fake_statuses(scraper, first_results):
+    """scrape_user_post 를 돌린다. extract_post_data 는 article 마다 첫 호출에 first_results 의 값을 주고,
+    이후 스크롤에서는 duplicate 를 준다. (첫 호출 때의 처리 집합 내용, saved 목록, execute_script 호출 수) 를 돌려준다."""
+    epd_scraper(scraper)
+    articles = [MagicMock() for _ in first_results]
+    seen_calls = {}
+    sets_at_first_call = []
+
+    def fake_extract(article, processed_post_urls=None):
+        if article in seen_calls:
+            return tsp.POST_STATUS_DUPLICATE, None
+        seen_calls[article] = True
+        sets_at_first_call.append(set(processed_post_urls))
+        return first_results[articles.index(article)]
+
+    scraper.driver.find_elements.return_value = articles
+    with patch('src.services.tweet_scrapper_post.time.sleep'), \
+         patch('src.services.tweet_scrapper_post.open', new_callable=mock_open), \
+         patch('src.services.tweet_scrapper_post.json.dump') as mock_dump, \
+         patch.object(scraper, 'extract_post_data', side_effect=fake_extract):
+        count = scraper.scrape_user_post("testuser")
+    saved = mock_dump.call_args.args[0]["data"] if mock_dump.called else []
+    return count, sets_at_first_call, saved, scraper.driver.execute_script.call_count
+
+
+def fake_post(n):
+    return tsp.POST_STATUS_OK, {'url': f'u{n}', 'id': str(n), 'created_at': 'c', 'text': 't', 'image_urls': []}
+
+
+def test_scrape_user_post_adds_url_to_processed_set_only_when_ok(scraper):
+    """ok 인 게시글만 목록에 담기고 그 url 이 처리 집합에 추가된다. duplicate/error/out_of_range 는 추가되지 않는다."""
+    results = [fake_post(1), (tsp.POST_STATUS_DUPLICATE, None), (tsp.POST_STATUS_ERROR, None),
+               (tsp.POST_STATUS_OUT_OF_RANGE, None), fake_post(2)]
+
+    count, sets_at_first_call, saved, _ = run_scrape_with_fake_statuses(scraper, results)
+
+    assert count == 2
+    assert [p['id'] for p in saved] == ['1', '2']
+    # u1 은 ok 직후부터, u2 는 ok 직후부터 집합에 들어간다 (그 앞 호출 시점에는 없다).
+    assert sets_at_first_call == [set(), {'u1'}, {'u1'}, {'u1'}, {'u1'}]
+
+
+@pytest.mark.parametrize("status, scrolls_expected", [
+    (tsp.POST_STATUS_OUT_OF_RANGE, 1),  # 한 스크롤에서 4건이 구간 밖이면 스크롤을 멈춘다
+    (tsp.POST_STATUS_DUPLICATE, tsp.SCROLL_COUNT),  # duplicate 는 skip_article_cnt 를 올리지 않는다
+    (tsp.POST_STATUS_ERROR, tsp.SCROLL_COUNT),      # error 도 올리지 않는다
+])
+def test_scrape_user_post_skip_count_only_for_out_of_range(scraper, status, scrolls_expected):
+    """skip_article_cnt 는 out_of_range 일 때만 오른다. 4 건 이상이면 조기 종료, 아니면 SCROLL_COUNT 번 스크롤한다."""
+    _, _, _, scrolls = run_scrape_with_fake_statuses(scraper, [(status, None)] * 4)
+    assert scrolls == scrolls_expected
+
+
+def test_scrape_user_post_three_out_of_range_does_not_stop_scroll(scraper):
+    """구간 밖 게시글이 3건이면(4건 미만) 스크롤을 멈추지 않는다."""
+    _, _, _, scrolls = run_scrape_with_fake_statuses(scraper, [(tsp.POST_STATUS_OUT_OF_RANGE, None)] * 3)
+    assert scrolls == tsp.SCROLL_COUNT
