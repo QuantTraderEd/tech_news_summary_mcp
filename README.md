@@ -54,6 +54,38 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
 - **산출물**: 로그(`logs/`), 미리보기 결과(`preview/{yyyymmdd}.json`), inventory·pilot 결과는 VM 의 `data/backfill_image_urls/` 에 남습니다. inventory·pilot 결과는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/` 에도 저장됩니다.
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
+## 트위터 유저별 과거 일자 범위 수집 (수동 배치)
+지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
+
+```bash
+./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203   # 미리보기 (GCS 에 쓰지 않음)
+nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261101 --end-ymd 20261130 --execute > /dev/null 2>&1 &   # 반영
+./scripts/run_tweet_scrapper_history.sh --user-list 2nd --start-ymd 20261205 --end-ymd 20261207 --execute  # 기존 목록 전체
+```
+
+| 옵션 | 기본값 | 내용 |
+|---|---|---|
+| `--usernames` | - | 쉼표로 구분한 유저 아이디. `--user-list` 와 둘 중 하나는 필수입니다. |
+| `--user-list` | - | 기존 목록: `1st`(`TARGET_USERNAMES`), `2nd`(`TARGET_USERNAMES_2ND`), `all`(둘 다) |
+| `--start-ymd`, `--end-ymd` | 필수 | 수집할 일자 범위(yyyymmdd, 양 끝 포함, UTC). UTC 오늘과 그 이후는 받지 않습니다. |
+| `--execute` | 없음 | GCS 에 반영합니다. 없으면 미리보기입니다. |
+| `--on-exists` | `skip` | GCS 에 같은 유저·일자 파일이 있을 때의 처리. `skip` 은 그대로 두고, `merge` 는 없는 url 만 뒤에 추가합니다. |
+| `--include-replies` | 없음 | 답글도 수집합니다(기본은 답글 제외). |
+| `--local-cookies` | 없음 | GCS 에서 쿠키를 내려받지 않고 로컬 `tweet_cookies.json` 을 씁니다. |
+| `--max-minutes` | 없음 | 실행 시간 한도(분). 넘으면 처리 중이던 유저·일자까지 저장하고 끝냅니다. |
+| `--delay-min`, `--delay-max` | 4초, 8초 | 검색 화면 사이 대기 시간 |
+
+- **수집 방식**: 유저·일자마다 검색 화면(`from:{유저} since:{일자} until:{다음 일자}`, 최신순)을 열어 끝까지 스크롤합니다. 검색 결과에는 다음 일자의 글과 다른 유저의 글(리포스트로 추정)이 섞여 나오므로, 작성 시각이 그 일자(UTC)이고 작성자가 그 유저인 게시글만 저장합니다. 리포스트는 저장하지 않습니다.
+- **미리보기**: `--execute` 가 없으면 로컬에만 저장하고, GCS 의 같은 유저·일자 파일과 url 을 비교한 건수(공통·검색에만·기존 파일에만)를 로그로 남깁니다.
+- **반영**: `--execute` 를 주면 일일 수집과 같은 위치인 `gs://gcs-private-pjt-data/news_data/{yyyymmdd}/{username}_posts.json` 에 올립니다. 같은 파일이 이미 있으면 기본(`skip`)은 검색하지 않고 건너뛰며, `--on-exists merge` 는 기존 항목을 그대로 둔 채 없는 url 만 추가합니다.
+- **상태와 다시 실행**: 유저·일자마다 `ok`(1건 이상 수집), `empty`(게시글 없음), `incomplete`(스크롤 한도 30회에 닿음, 저장하지 않음), `error` 를 상태 파일에 기록합니다. 같은 명령을 다시 실행하면 `ok`·`empty` 는 건너뛰고 `incomplete`·`error` 만 다시 수집합니다. 미리보기로 수집한 건은 `--execute` 로 다시 실행하면 다시 검색하지 않고 로컬 파일을 올립니다.
+- **중단**: 쿠키 다운로드·로그인에 실패하거나 수집이 3건 연속 실패하면 종료 코드 1 로 끝냅니다. 시간 한도나 종료 신호에 걸리면 처리 중이던 유저·일자까지 저장하고 끝냅니다. 실행 스크립트는 같은 장비에서 겹쳐 실행되지 않게 막습니다.
+- **실행 시간대**: 일일 배치와 같은 X 계정 쿠키를 쓰므로 일일 배치(`tweet`, `tweet_2nd`)가 도는 시간대는 피해 실행합니다.
+- **요약 연동**: 요약·메일 발송은 하지 않습니다. 수집한 일자를 요약하려면 `tweet_rerun` 배치를 일자별로 호출합니다. `tweet_rerun` 은 `TARGET_USERNAMES`·`TARGET_USERNAMES_2ND` 에 있는 유저만 요약합니다.
+- **산출물**: 수집 결과(`{yyyymmdd}/{username}_posts.json`), 상태(`state/{username}.json`), 로그(`logs/`)는 `data/tweet_history/` 에 남습니다.
+- **검증 범위**: 2026-12-11 에 유저 1명·3일을 미리보기로 실행해 로그인·검색·읽기·저장을 확인했습니다. 검색 결과가 아예 없는 화면의 판정, 게시글이 많은 날의 스크롤, GCS 반영(`--execute`)은 실제 환경에서 아직 실행해 보지 않았습니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_scrapper_history.py -q` (X 와 GCS 를 실제로 호출하지 않습니다)
+
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
 
@@ -88,6 +120,7 @@ tech_news_summary_mcp/
 │   ├── run_all_batch.sh           # news 수집+요약+메일링 일괄 배치 스크립트
 │   ├── run_all_tweet_batch.sh     # tweets 스크래핑+요약+메일링 배치 스크립트
 │   ├── run_tweet_image_url_backfill.sh  # (1회성, GCP VM) 과거 트윗 image_urls 보완 배치 실행 스크립트
+│   ├── run_tweet_scrapper_history.sh    # (수동 실행용) 트위터 유저별 과거 일자 범위 수집 배치 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
 ├── src
@@ -104,6 +137,7 @@ tech_news_summary_mcp/
 │       ├── tweet_daily_dup_check.py   # 일자별 Tweet 중복 체크/정리
 │       ├── tweet_image_url_backfill.py # (1회성) 과거 트윗 누적 파일 image_urls 보완 (공개 임베드 응답)
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
+│       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
 │       └── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
 ├── tests                          # 단위테스트 
