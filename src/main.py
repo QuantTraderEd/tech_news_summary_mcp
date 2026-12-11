@@ -122,8 +122,9 @@ def run_news_batch():
     
     news_summarizer.main(base_ymd)
     
-    pwd = os.environ.get('NVR_MAIL_PWD')
-    send_mail.main(pwd)
+    # 임시 메일링 중단
+    # pwd = os.environ.get('NVR_MAIL_PWD')
+    # send_mail.main(pwd)
     
 def download_tweet_cookies() -> bool:
     """
