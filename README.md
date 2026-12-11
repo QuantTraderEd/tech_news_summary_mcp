@@ -18,6 +18,10 @@
   - `image_urls` 는 게시글에 첨부된 사진의 URL 목록입니다(`https://pbs.twimg.com/media/...`, 크기는 `name=large` 로 통일). 사진이 없으면 빈 목록(`[]`)이고, 인용한 게시글의 사진·동영상 썸네일·링크 카드 이미지는 넣지 않습니다.
   - 이 필드가 추가되기 전에 수집한 파일에는 `image_urls` 가 없으므로, 읽을 때는 `post.get('image_urls', [])` 를 씁니다.
   - 과거 일자는 1회성 보완 배치(아래)로 일자별 누적 파일(`summarized_posts_agg.json`)에만 `image_urls` 를 채웁니다. 보완 후에도 키가 없을 수 있으니 읽는 규칙은 같습니다.
+- **번역/요약**: 수집한 게시글을 Gemini API로 번역·요약합니다.
+  - 요약 전에 당일·전일 누적 파일(`summarized_posts_agg.json`)을 받아, URL과 원문이 같은 게시글은 기존 번역·요약을 재사용합니다(API 실패 문구가 든 항목만 다시 요약).
+  - 사용자 한 명을 처리할 때마다 당일 누적 파일을 GCS에 저장하므로, 중간에 끊겨도 그때까지의 요약이 남고 다음 실행이 나머지만 요약합니다.
+  - 전일 누적 파일에 있는 게시글에는 `summarized_posts.json`에서 `[중복]` 태그를 붙입니다.
 
 ## 과거 트윗 image_urls 보완 (1회성 배치)
 GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
@@ -29,16 +33,26 @@ GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에
 nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &      # 반영 (오래된 일자부터)
 ```
 
-- 전일자 누적 파일(`news_data/{전일자}/summarized_posts_agg.json`)에 같은 url 이 있는 게시글은 다시 조회하지 않고 전일자 항목의 `image_urls` 값을 복사합니다. 여러 일자에 이어 나오는 게시글은 처음 나온 일자에서 조회한 값이 다음 일자들로 이어 복사됩니다. 그래서 `run` 은 항상 오래된 일자부터 처리합니다.
-- 전일자 항목에도 값이 없으면 그 게시글은 키 없이 남습니다. 전일자가 조회 오류였던 경우는 다시 실행하면 채워지고, 조회 불가(삭제·공개 범위 제한)였던 경우는 계속 키 없이 남습니다.
-- 삭제·공개 범위 제한 등으로 조회되지 않는 게시글은 키 없이 남고, 사유는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/report/{yyyymmdd}.json` 에 남습니다.
-- 덮어쓰기 전 원본은 `gs://gcs-private-pjt-data/news_data_backup/image_urls_backfill/{yyyymmdd}/` 에 한 번만 복사됩니다. 롤백은 이 사본을 원래 위치로 복사합니다. 값이 잘못돼 되돌릴 때는 그 값이 복사된 이후 일자(연속으로 겹친 마지막 일자까지)도 함께 복원합니다.
-- 과거 일자를 `tweet_rerun` 하면 그 일자의 보완분 일부가 사라지므로, 재실행 뒤 `run --execute --start-ymd <일자> --end-ymd <일자>` 로 다시 채웁니다.
-- 중단되면 같은 명령을 다시 실행하면 남은 것만 조회합니다. 로그는 VM 의 `data/backfill_image_urls/logs/` 에 남습니다.
-- **번역/요약**: 수집한 게시글을 Gemini API로 번역·요약합니다.
-  - 요약 전에 당일·전일 누적 파일(`summarized_posts_agg.json`)을 받아, URL과 원문이 같은 게시글은 기존 번역·요약을 재사용합니다(API 실패 문구가 든 항목만 다시 요약).
-  - 사용자 한 명을 처리할 때마다 당일 누적 파일을 GCS에 저장하므로, 중간에 끊겨도 그때까지의 요약이 남고 다음 실행이 나머지만 요약합니다.
-  - 전일 누적 파일에 있는 게시글에는 `summarized_posts.json`에서 `[중복]` 태그를 붙입니다.
+| 명령 | 옵션 | 내용 |
+|---|---|---|
+| `inventory` | `--start-ymd`, `--end-ymd` | 일자별로 키 있음·키 없음·조회 대상 수를 집계합니다. X 는 조회하지 않습니다. |
+| `pilot` | `--sample-size`(기본 300), `--delay-min`, `--delay-max` | 일일 수집이 이미 `image_urls` 를 넣어 저장한 게시글을 조회해 저장된 값과 비교합니다. 누적 파일은 바꾸지 않습니다. |
+| `run` | `--start-ymd`, `--end-ymd`, `--execute`, `--max-posts`, `--max-minutes`, `--delay-min`(기본 0.8초), `--delay-max`(기본 1.5초) | 오래된 일자부터 조회·복사합니다. `--execute` 가 없으면 미리보기라 GCS 에 쓰지 않습니다. |
+
+- **대상 일자**: 일자 범위(`--start-ymd`, `--end-ymd`, 양 끝 포함)를 주지 않으면 전체 일자를 처리합니다. UTC 기준 오늘·어제는 일일 배치가 쓰는 중일 수 있어 항상 제외합니다. 이미 `image_urls` 키가 있는 게시글은 건드리지 않습니다.
+- **전일자 중복**: 전일자 누적 파일(`news_data/{전일자}/summarized_posts_agg.json`)에 같은 url 이 있는 게시글은 다시 조회하지 않고 전일자 항목의 `image_urls` 값을 복사합니다. 여러 일자에 이어 나오는 게시글은 처음 나온 일자에서 조회한 값이 다음 일자들로 이어 복사됩니다. 그래서 `run` 은 항상 오래된 일자부터 처리합니다.
+  - 전일자 항목에도 값이 없으면 그 게시글은 키 없이 남습니다. 전일자가 조회 오류였던 경우는 다시 실행하면 채워지고, 조회 불가(삭제·공개 범위 제한)였던 경우는 계속 키 없이 남습니다.
+- **채우는 값**: 게시글에 첨부된 사진의 URL 목록을 일일 수집과 같은 형식으로 넣습니다(사진이 없으면 `[]`). 인용한 게시글의 사진과 동영상·GIF 는 넣지 않습니다. 키는 `text` 바로 뒤에 들어갑니다.
+- **조회 불가**: 삭제·공개 범위 제한(구독자 전용 포함) 등으로 조회되지 않는 게시글은 키 없이 남고, 사유는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/report/{yyyymmdd}.json` 에 남습니다. 한 번 조회 불가로 기록된 게시글은 다음 실행부터 조회하지 않습니다.
+- **조회 오류**: 빈 응답, 알 수 없는 응답 형식, 네트워크 오류 등으로 결과를 믿을 수 없는 게시글도 키 없이 남고 같은 보고서에 기록됩니다. 오류였던 게시글은 다음 실행 때 다시 조회합니다.
+  - 리포스트(본문이 `RT @` 로 시작하는 게시글)는 임베드 응답이 원본 게시글을 돌려주어 ID 불일치 오류가 됩니다. 다시 실행해도 채워지지 않습니다.
+- **백업과 롤백**: 덮어쓰기 전 원본은 `gs://gcs-private-pjt-data/news_data_backup/image_urls_backfill/{yyyymmdd}/` 에 한 번만 복사됩니다. 롤백은 이 사본을 원래 위치로 복사합니다. 값이 잘못돼 되돌릴 때는 그 값이 복사된 이후 일자(연속으로 겹친 마지막 일자까지)도 함께 복원합니다.
+- **반영 전 검사**: 반영 직전에 `image_urls` 추가 외에 달라진 것이 없는지 검사하고, 다르면 그 일자는 올리지 않습니다. 읽은 뒤 누적 파일이 바뀌었으면(일일 배치·`tweet_rerun` 과 겹친 경우) 그 일자를 건너뛰며, 다시 실행하면 처리됩니다.
+- **재시도와 중단**: 429·5xx·네트워크 오류는 게시글마다 3회까지 시도합니다. 조회 오류가 10건 연속되면 차단이나 응답 형식 변경으로 보고 중단합니다. `--max-posts`(조회 건수)·`--max-minutes`(분) 한도나 종료 신호에 걸리면 처리 중이던 일자의 조회분까지 반영하고 끝냅니다.
+- **다시 실행**: 중단되면 같은 명령을 다시 실행하면 남은 것만 조회합니다. 실행 스크립트는 같은 VM 에서 겹쳐 실행되지 않게 막습니다.
+- **`tweet_rerun` 과의 관계**: 과거 일자를 `tweet_rerun` 하면 그 일자의 보완분 일부가 사라지므로, 재실행 뒤 `run --execute --start-ymd <일자> --end-ymd <일자>` 로 다시 채웁니다.
+- **산출물**: 로그(`logs/`), 미리보기 결과(`preview/{yyyymmdd}.json`), inventory·pilot 결과는 VM 의 `data/backfill_image_urls/` 에 남습니다. inventory·pilot 결과는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/` 에도 저장됩니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
