@@ -110,6 +110,7 @@ POST_STATUS_OK = "ok"                      # 게시글을 읽음
 POST_STATUS_DUPLICATE = "duplicate"        # 이미 처리한 url
 POST_STATUS_OUT_OF_RANGE = "out_of_range"  # 작성 시각이 수집 구간 밖
 POST_STATUS_ERROR = "error"                # 화면 요소를 찾지 못함
+POST_STATUS_NO_TEXT = "no_text"            # 본문(tweetText)이 없는 게시글 (이미지·동영상만 있는 글, X Article 등). 건너뜀
 # 설정 파일 이름
 CONFIG_FILE = f"{pjt_home_path}/config.json"
 # 로그인 쿠키 파일 이름 (GCS 에서 내려받아 사용)
@@ -551,6 +552,7 @@ class TweetScraper:
           processed_post_urls 가 None 이면 중복 검사를 하지 않습니다.
           이 메서드는 processed_post_urls 를 수정하지 않습니다. (url 추가는 호출하는 쪽에서 함)
         - 작성 시각이 self.start_date ~ self.end_date (양 끝 포함) 밖이면 POST_STATUS_OUT_OF_RANGE 를 반환합니다.
+        - 구간 안이지만 본문(tweetText)이 없으면(이미지·동영상만 있는 글, X Article 등) WARNING 로그를 남기고 POST_STATUS_NO_TEXT 를 반환합니다. (건너뜀, 오류 아님)
         - 긴 글(Show more / 더 보기)은 새 탭에서 전체 본문을 읽습니다. 타임아웃이면 본문을 'ft timeout' 으로 저장합니다.
         - 화면 요소를 찾지 못하면(NoSuchElementException, StaleElementReferenceException)
           WARNING 로그를 남기고 POST_STATUS_ERROR 를 반환합니다.
@@ -572,14 +574,19 @@ class TweetScraper:
 
             # 기본 정보 추출
             timestamp = link_element.find_element(By.TAG_NAME, "time").get_attribute('datetime')
-            post_text_element = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
-            post_text = post_text_element.text
             post_id = post_url.split('/')[-1]
 
             created_at_time = self.parse_tweet_datetime(timestamp)
             if created_at_time < self.start_date or created_at_time > self.end_date:
                 logger.info(f"skip {post_url}...  {timestamp} is outside target date...")
                 return POST_STATUS_OUT_OF_RANGE, None
+
+            # 본문(tweetText)이 없는 게시글(이미지·동영상만 있는 글, X Article 등)은 오류로 보지 않고 건너뛴다
+            try:
+                post_text = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']").text
+            except NoSuchElementException:
+                logger.warning(f"skip {post_url}...  {timestamp} has no text (본문 없는 게시글)")
+                return POST_STATUS_NO_TEXT, None
 
             # 첨부 이미지 URL 추출 (긴 글 처리로 새 탭으로 전환하기 전에 읽음)
             image_urls = self.extract_image_urls(article)

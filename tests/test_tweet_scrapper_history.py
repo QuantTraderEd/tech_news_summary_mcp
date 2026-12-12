@@ -479,6 +479,8 @@ class ExtractFake:
             return tsp.POST_STATUS_DUPLICATE, None
         if kind == "oor":
             return tsp.POST_STATUS_OUT_OF_RANGE, None
+        if kind == "notext":
+            return tsp.POST_STATUS_NO_TEXT, None
         return tsp.POST_STATUS_OK, dict(article["post"])
 
 
@@ -875,6 +877,21 @@ def test_scroll_retried_url_that_becomes_out_of_range_is_not_a_read_error():
     pages = [[make_article(1)], [make_article(1)], [], []]
     result, _, _ = run_scroll(pages, outcomes={url_of(1): ["err", "oor"]})
     assert result.posts == [] and result.read_errors == 0 and result.out_of_range == 1
+
+
+def test_scroll_no_text_post_is_skipped_not_a_read_error_and_counts_as_new():
+    """본문 없는 게시글은 건너뛴다. 읽기 오류가 아니고 새 게시글로 세며 다시 읽지 않는다."""
+    pages = [[make_article(1, "notext")], [make_article(1, "notext"), make_article(2)], [], []]
+    result, scroll_count, extract = run_scroll(pages)
+    assert ids(result) == ["2"] and result.read_errors == 0
+    assert extract.calls == [url_of(1), url_of(2)]
+
+
+def test_judge_status_day_with_only_no_text_post_is_empty_not_error():
+    """그날 글이 본문 없는 게시글뿐이면 읽기 오류가 없으므로 empty 다."""
+    pages = [[make_article(1, "notext")], [], []]
+    result, _, _ = run_scroll(pages)
+    assert hist.judge_collect_status(len(result.posts), result.read_errors, result.reached_limit) == hist.STATUS_EMPTY
 
 
 def test_scroll_read_errors_is_unreadable_elements_plus_urls_still_failing():

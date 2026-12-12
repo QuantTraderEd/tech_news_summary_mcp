@@ -1391,8 +1391,8 @@ def test_extract_post_data_error_when_time_element_missing(scraper, caplog):
     assert not any("plz checkup" in w for w in warnings)
 
 
-def test_extract_post_data_error_when_text_element_missing(scraper, caplog):
-    """본문 요소가 없으면 (error, None), WARNING 2줄 (오류 줄 + 'plz checkup post: url | 시각')."""
+def test_extract_post_data_no_text_when_text_element_missing(scraper, caplog):
+    """구간 안인데 본문 요소가 없으면(이미지·동영상만 있는 글, X Article 등) (no_text, None) 으로 건너뛰고 WARNING 1줄을 남긴다."""
     epd_scraper(scraper)
     article, link = make_epd_article()
     original = article.find_element.side_effect
@@ -1406,11 +1406,31 @@ def test_extract_post_data_error_when_text_element_missing(scraper, caplog):
     with caplog.at_level(logging.INFO):
         result = scraper.extract_post_data(article, set())
 
-    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert result == (tsp.POST_STATUS_NO_TEXT, None)
     warnings = messages(caplog, logging.WARNING)
-    assert len(warnings) == 2
-    assert warnings[1] == f"plz checkup post: {EPD_URL} | {EPD_CREATED_AT}"
+    assert len(warnings) == 1
+    assert "has no text" in warnings[0] and EPD_URL in warnings[0] and EPD_CREATED_AT in warnings[0]
     article.find_elements.assert_not_called()
+
+
+def test_extract_post_data_out_of_range_is_judged_before_text(scraper, caplog):
+    """구간 밖 게시글은 본문 요소가 없어도 (out_of_range, None) 이다. (본문을 찾기 전에 구간을 본다)"""
+    epd_scraper(scraper)
+    scraper.start_date = scraper.end_date = scraper.parse_tweet_datetime("2000-01-01T00:00:00.000Z")
+    article, link = make_epd_article()
+    original = article.find_element.side_effect
+
+    def no_text(*args, **kwargs):
+        if "tweetText" in args[1]:
+            raise NoSuchElementException("no text")
+        return original(*args, **kwargs)
+    article.find_element.side_effect = no_text
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(article, set())
+
+    assert result == (tsp.POST_STATUS_OUT_OF_RANGE, None)
+    assert messages(caplog, logging.WARNING) == []
 
 
 def test_extract_post_data_error_on_stale_element(scraper, caplog):
