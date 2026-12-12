@@ -1,10 +1,11 @@
-# 기본 이미지로 python:3.12-slim을 사용합니다.
-FROM python:3.12-slim
+# 기본 이미지로 python:3.14-slim-trixie (Debian 13)를 사용합니다.
+FROM python:3.14-slim-trixie
 
 # 작업 디렉토리를 /app으로 설정합니다.
 WORKDIR /app
 
 # 시스템 패키지 업데이트 및 Google Chrome 설치
+# google-chrome-stable 패키지가 필요한 런타임 공유 라이브러리(t64 포함)를 Depends 로 자동 설치합니다.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
     gnupg \
@@ -15,16 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome-keyring.gpg] http://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
     # 패키지 목록 업데이트 및 Google Chrome 설치
     && apt-get update \
-    && apt-get install -y google-chrome-stable \
-    # Chrome 실행에 필요한 추가 라이브러리 (필요시)
-    libglib2.0-0 \
-    libnss3 \
-    libfontconfig1 \
-    libdbus-1-3 \
-    libatk-bridge2.0-0 \
-    libgtk-3-0 \
-    libgbm-dev \
-    libasound2 \
+    && apt-get install -y --no-install-recommends google-chrome-stable \
     # 설치 후 캐시 정리
     && rm -rf /var/lib/apt/lists/*
 

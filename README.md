@@ -73,6 +73,20 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
     - 장점: 웹 서비스 및 배치 작업 겸용 가능. 기존 서비스 활용 가능.
     - 단점: 배치 작업의 명확한 종료 시점을 파악하기 어려울 수 있고, 긴 백그라운드 작업의 경우 인스턴스가 종료될 위험 있음.
 
+## 실행 환경 및 테스트
+
+- **런타임**: Python 3.14 (운영 컨테이너: `python:3.14-slim-trixie`, 로컬 가상환경: `.venv`)
+- **로컬 가상환경 설치** (운영 의존성 + 테스트 도구 `pytest`, `pytest-mock`, `httpx`):
+  ```bash
+  python3.14 -m venv .venv
+  .venv/bin/python -m pip install --upgrade pip -r requirements-dev.txt
+  ```
+  - Ubuntu 24.04 등 기본 Python 이 3.12 인 별도 GCP VM 에서는 `uv python install 3.14 && uv venv --python 3.14 .venv` (또는 `deadsnakes` PPA 의 `python3.14-venv`)로 격리 가상환경을 생성합니다. 시스템 패키지 혼입 방지를 위해 `--system-site-packages` 는 사용하지 않습니다.
+- **전체 단위 테스트** (실제 Gemini API 를 호출하는 `test_gemini_api_call.py` 제외):
+  ```bash
+  .venv/bin/python -m pytest tests --ignore=tests/test_gemini_api_call.py -q
+  ```
+
 ## 프로젝트 구조
 
 ```
@@ -107,6 +121,7 @@ tech_news_summary_mcp/
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
 │       └── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
 ├── tests                          # 단위테스트 
+├── requirements-dev.txt           # 개발·테스트 전용 의존성 (pytest, pytest-mock, httpx)
 └── requirements.txt    
 ```
 
