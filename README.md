@@ -55,12 +55,13 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
 ## 트위터 유저별 과거 일자 범위 수집 (수동 배치)
-지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
+지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
 
 ```bash
 ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203   # 미리보기 (GCS 에 쓰지 않음)
 nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261101 --end-ymd 20261130 --execute > /dev/null 2>&1 &   # 반영
 ./scripts/run_tweet_scrapper_history.sh --user-list 2nd --start-ymd 20261205 --end-ymd 20261207 --execute  # 기존 목록 전체
+./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203 --no-gcs   # GCS 없이 미리보기 (GCS 인증 없는 장비)
 ```
 
 | 옵션 | 기본값 | 내용 |
@@ -72,6 +73,7 @@ nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-y
 | `--on-exists` | `skip` | GCS 에 같은 유저·일자 파일이 있을 때의 처리. `skip` 은 그대로 두고, `merge` 는 없는 url 만 뒤에 추가합니다. |
 | `--include-replies` | 없음 | 답글도 수집합니다(기본은 답글 제외). |
 | `--local-cookies` | 없음 | GCS 에서 쿠키를 내려받지 않고 로컬 `tweet_cookies.json` 을 씁니다. |
+| `--no-gcs` | 없음 | GCS 를 읽지도 쓰지도 않는 미리보기입니다(GCS 인증 불필요). `--local-cookies` 를 자동으로 켜고 GCS 기존 파일 비교를 생략합니다. `--execute` 와 함께 쓸 수 없습니다. 수집한 `data/tweet_history` 를 GCS 를 쓸 수 있는 장비로 옮겨 같은 범위를 `--execute` 로 실행하면 `ok` 건은 다시 검색하지 않고 올립니다. |
 | `--max-minutes` | 없음 | 실행 시간 한도(분). 넘으면 처리 중이던 유저·일자까지 저장하고 끝냅니다. |
 | `--delay-min`, `--delay-max` | 4초, 8초 | 검색 화면 사이 대기 시간 |
 

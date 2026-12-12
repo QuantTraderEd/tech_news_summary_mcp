@@ -8,12 +8,14 @@ import os
 import site
 import json
 import signal
+import logging
 import datetime as dt
 from urllib.parse import urlparse, parse_qs
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from google.api_core.exceptions import PreconditionFailed
+from google.cloud import storage as gcs_storage
 from selenium.webdriver.common.by import By
 from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
 
@@ -1943,6 +1945,249 @@ def test_only_other_users_posts_means_empty_without_file(env):
     env.run(env.collector(default=result), store, dates=[ymd], execute=True)
     assert env.entries()[ymd]["status"] == "empty"
     assert not os.path.exists(env.local_path(ymd)) and store.uploads == []
+
+
+# ------------------------------------------------------------------ 17. GCS 없이 미리보기 (--no-gcs)
+
+
+NO_GCS_ARGV = ["--usernames", USER, "--start-ymd", "20261209", "--end-ymd", "20261210",
+               "--delay-min", "0", "--delay-max", "0", "--no-gcs"]
+
+
+def warnings_in(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_no_gcs_main_does_not_create_store_or_gcs_client(env, monkeypatch, caplog):
+    """--no-gcs 이면 store 를 주입하지 않아도 create_store·storage.Client 를 부르지 않고 미리보기를 끝까지 한다."""
+    client_calls = []
+
+    def forbid_client(*args, **kwargs):
+        client_calls.append((args, kwargs))
+        raise RuntimeError("테스트에서 storage.Client 를 만들면 안 된다")
+    monkeypatch.setattr(gcs_storage, "Client", forbid_client)
+
+    collector = env.collector()
+    with caplog.at_level("INFO"):
+        code = hist.main(NO_GCS_ARGV, collector=collector, store=None)
+    assert code == 0 and client_calls == []  # create_store 는 isolate 픽스처가 막는다
+    assert collector.collected == [(USER, "20261209"), (USER, "20261210")]
+    with open(hist.state_path(USER), encoding="utf-8") as f:
+        entries = json.load(f)["dates"]
+    assert {ymd: (e["status"], e["gcs"]) for ymd, e in entries.items()} == \
+        {"20261209": ("ok", "none"), "20261210": ("ok", "none")}
+    assert all("compare" not in e for e in entries.values())
+    assert warnings_in(caplog) == []
+
+
+def test_no_gcs_with_execute_is_rejected_with_exit_1(env, capsys):
+    collector = env.collector()
+    assert hist.main(NO_GCS_ARGV + ["--execute"], collector=collector, store=None) == 1
+    assert collector.calls == [] and collector.started == 0 and env.events == []
+    assert not os.path.exists(hist.WORK_DIR)
+    assert "--no-gcs 는 --execute 와 함께 쓸 수 없습니다" in capsys.readouterr().err
+
+
+def test_no_gcs_turns_on_local_cookies_and_never_touches_store(env, monkeypatch, caplog):
+    """--local-cookies 없이 --no-gcs 만 줘도 쿠키를 내려받지 않고, 주입한 store 도 전혀 쓰지 않는다."""
+    seen = {}
+    real_run_history = hist.run_history
+
+    def spy_run_history(*args, **kwargs):
+        seen.update(kwargs)
+        return real_run_history(*args, **kwargs)
+    monkeypatch.setattr(hist, "run_history", spy_run_history)
+
+    collector = env.collector()
+    # 쿠키 다운로드를 부르면 실패해 종료 코드 1 이 되도록 둔다
+    store = env.store(cookies_ok=False, files={("20261209", USER): ([make_post(USER, "20261209", 9)], 3)})
+    with caplog.at_level("INFO"):
+        code = hist.main(NO_GCS_ARGV, collector=collector, store=store)
+    assert code == 0
+    assert seen["local_cookies"] is True and seen["no_gcs"] is True and seen["execute"] is False
+    assert store.cookie_calls == 0 and store.uploads == []
+    assert env.events == ["start", "collect", "collect", "close"]  # read·cookies·upload 없음
+    assert "--local-cookies 를 자동으로 켭니다" in caplog.text
+
+
+def test_no_gcs_preview_skips_compare_and_records_state_like_preview(env, tmp_path, caplog):
+    """
+    --no-gcs 미리보기는 GCS 기존 파일이 있어도 읽지 않는다. 비교 생략은 INFO 1번만 남기고 경고는 없다.
+    상태 파일·로컬 파일은 GCS 에 기존 파일이 없을 때의 일반 미리보기와 같다.
+    """
+    d = dates_n(3)
+    results = {d[0]: ok_result(USER, d[0], 2), d[1]: hist.CollectResult(hist.STATUS_EMPTY),
+               d[2]: ok_result(USER, d[2], 1)}
+    files = {(ymd, USER): ([make_post(USER, ymd, 7)], 5) for ymd in d}
+    store = env.store(files=files)
+    with caplog.at_level("INFO"):
+        summary = env.run(env.collector(results=dict(results)), store, dates=d, local_cookies=True, no_gcs=True)
+    assert summary.exit_code == 0 and store.uploads == []
+    assert "read" not in env.events and "cookies" not in env.events
+    assert caplog.text.count("GCS 비교 생략(--no-gcs)") == 1
+    assert warnings_in(caplog) == []
+    assert "수집 결과 (미리보기 --no-gcs)" in caplog.text
+
+    entries = env.entries()
+    assert {ymd: (e["status"], e["posts"], e["gcs"]) for ymd, e in entries.items()} == \
+        {d[0]: ("ok", 2, "none"), d[1]: ("empty", 0, "none"), d[2]: ("ok", 1, "none")}
+    assert all("compare" not in e for e in entries.values())
+    assert os.path.exists(env.local_path(d[0])) and not os.path.exists(env.local_path(d[1]))
+
+    # GCS 에 기존 파일이 없을 때의 일반 미리보기와 상태 파일·로컬 파일이 같다
+    normal = Env(tmp_path / "normal")
+    normal.run(normal.collector(results=dict(results)), normal.store(), dates=d)
+    assert normal.state() == env.state()
+    for ymd in (d[0], d[2]):
+        with open(normal.local_path(ymd), "rb") as a, open(env.local_path(ymd), "rb") as b:
+            assert a.read() == b.read()
+
+
+def test_no_gcs_preview_then_execute_uploads_local_files_without_recollecting(env):
+    """--no-gcs 로 수집한 상태·로컬 파일을 그대로 두고 --execute 로 실행하면 ok 건은 검색 없이 올리고 empty 는 건너뛴다."""
+    d = dates_n(2)
+    env.run(env.collector(results={d[1]: hist.CollectResult(hist.STATUS_EMPTY)}), None, dates=d,
+            local_cookies=True, no_gcs=True)
+
+    second, store = env.collector(), env.store()
+    summary = env.run(second, store, dates=d, execute=True)
+    assert summary.exit_code == 0 and second.calls == [] and second.started == 0
+    assert store.cookie_calls == 0
+    assert [(u["ymd"], u["if_generation_match"]) for u in store.uploads] == [(d[0], 0)]
+    assert store.uploaded_posts(0) == [make_post(USER, d[0], 1)]
+    assert env.entries()[d[0]]["gcs"] == "uploaded" and env.entries()[d[1]]["status"] == "empty"
+
+
+@pytest.mark.parametrize("kwargs", [dict(execute=True, local_cookies=True), dict(execute=False, local_cookies=False)],
+                         ids=["execute", "GCS 쿠키"])
+def test_run_history_rejects_no_gcs_with_options_that_need_gcs(env, kwargs):
+    collector = env.collector()
+    with pytest.raises(ValueError):
+        env.run(collector, None, dates=dates_n(1), no_gcs=True, **kwargs)
+    assert collector.calls == [] and collector.started == 0
+    assert not os.path.exists(env.state_file())
+
+
+class UntouchableStore:
+    """--no-gcs 에 넘겨도 어떤 속성·메서드도 쓰면 안 되는 저장소. 접근은 기록하고 AssertionError 를 올린다."""
+
+    def __init__(self):
+        object.__setattr__(self, "touched", [])
+
+    def __getattr__(self, name):
+        self.touched.append(name)
+        raise AssertionError(f"--no-gcs 인데 store.{name} 에 접근했다")
+
+
+def test_no_gcs_error_incomplete_empty_ok_never_touch_store(env, caplog):
+    """ok·empty·incomplete·error 모든 결과 분기에서 store 를 쓰지 않고, 재실행은 error·incomplete 만 다시 수집한다."""
+    d = dates_n(5)
+    results = {d[0]: ok_result(USER, d[0], 2), d[1]: hist.CollectResult(hist.STATUS_EMPTY),
+               d[2]: hist.CollectResult(hist.STATUS_INCOMPLETE, detail="scroll limit"), d[3]: err_result("boom"),
+               d[4]: ok_result(USER, d[4], 1)}
+    store = UntouchableStore()
+    with caplog.at_level("INFO"):
+        summary = env.run(env.collector(results=dict(results)), store, dates=d, local_cookies=True, no_gcs=True)
+    assert summary.exit_code == 0 and store.touched == []
+    assert {ymd: e["status"] for ymd, e in env.entries().items()} == \
+        {d[0]: "ok", d[1]: "empty", d[2]: "incomplete", d[3]: "error", d[4]: "ok"}
+    assert all(e["gcs"] == "none" and "compare" not in e for e in env.entries().values())
+    # 경고 이상은 incomplete 1건, error 1건, 끝 요약 1건뿐이다 (GCS 비교 생략 때문에 유저·일자마다 경고가 쏟아지지 않음)
+    assert len(warnings_in(caplog)) == 3
+
+    second = env.collector()
+    summary = env.run(second, store, dates=d, local_cookies=True, no_gcs=True)
+    assert summary.exit_code == 0 and store.touched == []
+    assert second.collected == [(USER, d[2]), (USER, d[3])]
+
+
+def test_no_gcs_rerun_ignores_gcs_state_from_earlier_execute_and_never_uploads(env):
+    """같은 장비에서 --execute 로 올린 기록(uploaded·skipped)이 있어도 --no-gcs 재실행은 건너뛰고 store 를 쓰지 않는다."""
+    d = dates_n(3)
+    now = "2026-12-11T05:00:00Z"
+    env.write_state({d[0]: dict(status="ok", posts=1, gcs="uploaded", include_replies=False, updated_at=now),
+                     d[1]: dict(status="ok", posts=1, gcs="skipped", include_replies=False, updated_at=now),
+                     d[2]: dict(status="ok", posts=1, gcs="none", include_replies=False, updated_at=now)})
+    for ymd in d:
+        env.write_local(ymd, [make_post(USER, ymd, 1)])
+    store, collector = UntouchableStore(), env.collector()
+    summary = env.run(collector, store, dates=d, local_cookies=True, no_gcs=True, on_exists=hist.ON_EXISTS_MERGE)
+    assert summary.exit_code == 0 and store.touched == [] and collector.calls == [] and collector.started == 0
+    assert summary.reflected == 0
+
+
+def test_no_gcs_stop_paths_never_touch_store(env):
+    """로그인 실패·연속 실패 중단·종료 신호·시간 한도 경로에서도 store 를 쓰지 않는다."""
+    store = UntouchableStore()
+
+    failed = env.collector(start_ok=False)
+    assert env.run(failed, store, dates=dates_n(2), local_cookies=True, no_gcs=True).exit_code == 1
+    assert failed.calls == [] and failed.closed == 1
+
+    fails = env.collector(default=err_result())
+    summary = env.run(fails, store, dates=dates_n(6, "20261201"), local_cookies=True, no_gcs=True)
+    assert summary.exit_code == 1 and summary.stop_reason == "consecutive_failures" and len(fails.aborts) == 1
+
+    signalled = env.collector()
+    summary = env.run(signalled, store, dates=dates_n(3, "20261120"), local_cookies=True, no_gcs=True,
+                      stop_requested=lambda: True)
+    assert summary.exit_code == 1 and signalled.calls == []
+
+    clock = iter([0, 0, 10 ** 6, 10 ** 6, 10 ** 6, 10 ** 6])
+    limited = env.collector()
+    summary = env.run(limited, store, dates=dates_n(3, "20261125"), local_cookies=True, no_gcs=True,
+                      max_minutes=1, monotonic=lambda: next(clock))
+    assert summary.exit_code == 0 and summary.stop_reason == "max_minutes" and len(limited.calls) == 1
+    assert store.touched == []
+
+
+def test_no_gcs_include_replies_change_recollects_without_store(env):
+    d = dates_n(2)
+    store = UntouchableStore()
+    env.run(env.collector(), store, dates=d, local_cookies=True, no_gcs=True)
+    again = env.collector()
+    env.run(again, store, dates=d, local_cookies=True, no_gcs=True, include_replies=True)
+    assert again.calls == [(USER, d[0], True), (USER, d[1], True)] and store.touched == []
+    assert all(e["include_replies"] is True for e in env.entries().values())
+
+
+def test_no_gcs_preview_to_server_execute_through_main(env, tmp_path, monkeypatch):
+    """
+    main() 으로 --no-gcs 수집 -> data/tweet_history 폴더 통째 복사(다른 장비) -> --no-gcs 없이 --execute.
+    ok 날은 검색·브라우저·쿠키 다운로드 없이 로컬 파일로 올리고, empty 날은 건너뛴다.
+    """
+    import shutil
+    laptop, server = str(tmp_path / "laptop"), str(tmp_path / "server")
+    argv = ["--usernames", USER, "--start-ymd", "20261207", "--end-ymd", "20261209", "--delay-min", "0",
+            "--delay-max", "0"]
+    monkeypatch.setattr(hist, "WORK_DIR", laptop)
+    first = env.collector(results={"20261208": hist.CollectResult(hist.STATUS_EMPTY)})
+    assert hist.main(argv + ["--no-gcs"], collector=first, store=None) == 0
+    assert first.collected == [(USER, "20261207"), (USER, "20261208"), (USER, "20261209")]
+
+    shutil.copytree(laptop, server)
+    monkeypatch.setattr(hist, "WORK_DIR", server)
+    second, store = env.collector(), env.store()
+    assert hist.main(argv + ["--execute"], collector=second, store=store) == 0
+    assert second.calls == [] and second.started == 0 and store.cookie_calls == 0
+    assert sorted(u["ymd"] for u in store.uploads) == ["20261207", "20261209"]
+    assert all(u["if_generation_match"] == 0 for u in store.uploads)
+    assert store.uploaded_posts(0) == [make_post(USER, "20261207", 1)]
+    with open(os.path.join(server, "state", f"{USER}.json"), encoding="utf-8") as f:
+        entries = json.load(f)["dates"]
+    assert {ymd: e["gcs"] for ymd, e in entries.items() if e["status"] == "ok"} == \
+        {"20261207": "uploaded", "20261209": "uploaded"}
+
+
+def test_without_no_gcs_preview_still_compares_with_gcs(env, caplog):
+    """--no-gcs 가 없으면 기존 미리보기대로 GCS 기존 파일을 읽어 비교를 상태 파일에 남긴다(회귀 확인)."""
+    d = dates_n(2)
+    store = env.store(files={(d[0], USER): ([make_post(USER, d[0], 1), make_post(USER, d[0], 9)], 4)})
+    with caplog.at_level("INFO"):
+        env.run(env.collector(results={d[0]: ok_result(USER, d[0], 2)}), store, dates=d)
+    assert "GCS 비교 생략" not in caplog.text and "미리보기 --no-gcs" not in caplog.text
+    assert env.events.count("read") == 2 and store.uploads == []
+    assert env.entries()[d[0]]["compare"] == {"common": 1, "search_only": 1, "existing_only": 1}
 
 
 # ------------------------------------------------------------------ 보조 함수와 GCS 저장소 어댑터

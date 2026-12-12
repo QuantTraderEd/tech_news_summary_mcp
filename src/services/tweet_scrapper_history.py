@@ -16,7 +16,7 @@
      다른 유저의 게시글은 본문을 읽지 않고 건너뜁니다. (scroll_and_collect, COLLECT_OTHER_USERS_POSTS)
   3. 로컬 저장: 그 일자(UTC 00:00~24:00) 게시글만 data/tweet_history/{yyyymmdd}/{user}_posts.json 에 저장합니다.
      게시글이 없으면 파일을 만들지 않습니다. --execute 가 없으면(미리보기) GCS 의 같은 유저·일자 파일과
-     url 을 비교해 로그로 남기고 끝냅니다. (GCS 에 쓰지 않음)
+     url 을 비교해 로그로 남기고 끝냅니다. (GCS 에 쓰지 않음. --no-gcs 이면 비교도 생략)
   4. GCS 반영(--execute): gs://gcs-private-pjt-data/news_data/{yyyymmdd}/{user}_posts.json 이 없으면 올리고,
      있으면 --on-exists 에 따라 그대로 두거나(skip) 기존 항목은 그대로 둔 채 없는 url 만 뒤에 추가합니다(merge).
 
@@ -41,6 +41,12 @@ GCS 처리 결과
 쿠키 다운로드와 브라우저 시작·로그인은 실제로 검색할 첫 건에서 합니다. 수집할 건이 하나도 없으면(모두 끝났거나
 반영만 남았거나 GCS 기존 파일로 모두 걸러짐) 쿠키를 내려받지 않고 브라우저도 띄우지 않습니다.
 config.json 은 읽지 않습니다. 쿠키 로그인(tweet_cookies.json)만 씁니다.
+
+GCS 없이 미리보기 (--no-gcs, GCS 인증이 없는 장비에서 수집만 할 때)
+  GCS 클라이언트를 만들지 않고 GCS 를 읽지도 쓰지도 않습니다. --local-cookies 를 자동으로 켜고(프로젝트 루트의
+  tweet_cookies.json 사용), 미리보기의 GCS 기존 파일 비교를 생략합니다. --execute 와 함께 쓸 수 없습니다(종료 코드 1).
+  상태 파일은 미리보기와 같게(GCS none) 기록하므로, data/tweet_history 를 GCS 를 쓸 수 있는 장비로 옮겨 같은 범위를
+  --execute 로 실행하면 ok 건은 다시 검색하지 않고 로컬 파일로 반영합니다.
 """
 import os
 import re
@@ -1214,7 +1220,7 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                 on_exists: str = ON_EXISTS_SKIP, include_replies: bool = False, local_cookies: bool = False,
                 max_minutes: float = None, delay_range: tuple = DEFAULT_DELAY_RANGE,
                 stop_requested=None, work_dir: str = None, sleep=None, uniform=None,
-                monotonic=None, now=None) -> RunSummary:
+                monotonic=None, now=None, no_gcs: bool = False) -> RunSummary:
     """
     유저 순서대로, 각 유저 안에서 오래된 일자부터 유저·일자 1건씩 처리합니다. (모듈 설명의 1~4)
     - execute 이고 on_exists 가 skip 이면, 수집할 건(collect)마다 검색 전에 GCS 에 같은 유저·일자 파일이 있는지
@@ -1230,6 +1236,8 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
       중단합니다(종료 코드 1). error 가 아닌 결과(ok·empty·incomplete)가 나오면 연속 실패 수를 0 으로 되돌립니다.
     - 시간 한도와 종료 신호는 각 건을 시작할 때와 수집 전 대기 뒤에 확인합니다. 처리 중인 건은 끝까지 처리합니다.
       시간 한도는 종료 코드 0, 종료 신호는 1 입니다.
+    - no_gcs 이면 store 를 전혀 쓰지 않습니다(None 이어도 됨). 미리보기의 GCS 기존 파일 비교를 생략하고(INFO 로그 1번),
+      상태 파일은 미리보기와 같게(GCS none, compare 없음) 기록합니다.
     :param collector: start() -> bool, collect_day(user, ymd, include_replies) -> CollectResult,
                       abort(tag, reason), close() 를 가진 수집기 (SearchCollector)
     :param store: download_cookies() -> bool, read_posts(ymd, user) -> GcsPostsFile|None,
@@ -1237,7 +1245,11 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
     :param stop_requested: 종료 신호를 받았으면 True 를 돌려주는 함수
     :param work_dir: 로컬 작업 폴더 (None 이면 WORK_DIR)
     :param sleep, uniform, monotonic, now: 테스트용 (None 이면 time.sleep, random.uniform, time.monotonic, utc_now)
+    :param no_gcs: GCS 를 쓰지 않음 (--no-gcs). execute=False, local_cookies=True 일 때만 받습니다.
+    :raise ValueError: no_gcs 인데 execute 이거나 local_cookies 가 아닐 때 (GCS 를 써야 하는 조합)
     """
+    if no_gcs and (execute or not local_cookies):
+        raise ValueError("no_gcs 는 execute=False, local_cookies=True 일 때만 쓸 수 있습니다.")
     work_dir = work_dir or WORK_DIR
     stop_requested = stop_requested or (lambda: False)
     sleep = sleep or time.sleep
@@ -1246,7 +1258,8 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
     now = now or utc_now
 
     summary = RunSummary()
-    mode = "실행" if execute else "미리보기"
+    # 시작·요약 로그에 --no-gcs 를 드러낸다 (요약의 GCS 건수는 상태 파일 기록일 뿐 이번 실행은 GCS 를 읽지 않음)
+    mode = "실행" if execute else ("미리보기 --no-gcs" if no_gcs else "미리보기")
     deadline = monotonic() + max_minutes * 60 if max_minutes else None
 
     include_replies = bool(include_replies)
@@ -1260,6 +1273,9 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                 f"수집 {summary.planned[ACTION_COLLECT]}건"
                 f"{' (검색 전에 GCS 기존 파일 확인)' if check_gcs_before_search else ''}, "
                 f"반영만 {summary.planned[ACTION_UPLOAD]}건, 건너뜀 {summary.planned[ACTION_SKIP]}건")
+    if no_gcs:
+        logger.info("GCS 비교 생략(--no-gcs): GCS 를 읽거나 쓰지 않습니다. ok 건은 상태 파일에 GCS none 으로 남아, "
+                    "data/tweet_history 를 옮겨 같은 범위를 --execute 로 실행하면 다시 검색하지 않고 로컬 파일로 반영합니다.")
 
     def should_stop() -> bool:
         """중단 조건(종료 신호, 시간 한도)을 확인해 걸리면 summary 에 사유를 남깁니다."""
@@ -1369,9 +1385,10 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                     else:
                         gcs_result = outcome.result
                         summary.gcs_results[gcs_result] += 1
-                else:
+                elif not no_gcs:
+                    # 미리보기 (--no-gcs 이면 비교를 생략한다. 시작할 때 INFO 로그를 한 번 남김)
                     compare = preview_compare(store, user, ymd, result.posts)
-            elif result.status == STATUS_EMPTY and not execute:
+            elif result.status == STATUS_EMPTY and not execute and not no_gcs:
                 # 미리보기: 검색 결과가 없어도 기존 파일에만 있는 url 수를 보고한다
                 compare = preview_compare(store, user, ymd, [])
 
@@ -1433,6 +1450,9 @@ def build_parser() -> argparse.ArgumentParser:
                 "    --usernames kakashiii111 --start-ymd 20261101 --end-ymd 20261130 --execute\n"
                 "  기존 목록 전체:\n"
                 "    --user-list 2nd --start-ymd 20261205 --end-ymd 20261207 --execute\n"
+                "  GCS 없이 미리보기 (GCS 인증 없는 장비. 로컬 tweet_cookies.json 사용, GCS 비교 생략):\n"
+                "    --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203 --no-gcs\n"
+                "    (data/tweet_history 를 GCS 를 쓸 수 있는 장비로 옮겨 같은 범위를 --execute 로 실행하면 반영)\n"
                 "중단돼도 같은 명령으로 다시 실행하면 남은 것만 이어서 수집합니다.\n"
                 "로컬 결과: data/tweet_history/{yyyymmdd}/{user}_posts.json, 상태: data/tweet_history/state/{user}.json"))
 
@@ -1453,7 +1473,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--include-replies", action="store_true",
                         help="답글도 수집 (기본은 답글 제외). 상태 파일에 기록한 값과 다르면 끝난 건도 다시 수집")
     parser.add_argument("--local-cookies", action="store_true",
-                        help="GCS 에서 쿠키를 내려받지 않고 로컬 tweet_cookies.json 을 사용")
+                        help="GCS 에서 쿠키를 내려받지 않고 로컬 tweet_cookies.json 을 사용 (--no-gcs 이면 자동으로 켬)")
+    parser.add_argument("--no-gcs", action="store_true",
+                        help="GCS 를 쓰지 않음 (GCS 인증 불필요, 미리보기 전용). GCS 기존 파일 비교를 생략하고 "
+                             "--local-cookies 를 자동으로 켬. --execute 와 함께 쓸 수 없음")
     parser.add_argument("--max-minutes", type=float, default=None,
                         help="실행 시간 한도(분). 넘으면 처리 중이던 유저·일자까지 저장하고 끝냄")
     parser.add_argument("--delay-min", type=float, default=DEFAULT_DELAY_RANGE[0],
@@ -1473,6 +1496,9 @@ def validate_args(parser: argparse.ArgumentParser, args, today: dt.date) -> tupl
         parser.error("--delay-min 은 0 이상이고 --delay-max 보다 클 수 없습니다.")
     if args.max_minutes is not None and not args.max_minutes > 0:
         parser.error("--max-minutes 는 0 보다 커야 합니다.")
+    if args.no_gcs and args.execute:
+        parser.error("--no-gcs 는 --execute 와 함께 쓸 수 없습니다. (GCS 에 반영하려면 GCS 를 쓸 수 있는 장비에서 "
+                     "--no-gcs 없이 실행)")
     try:
         users = resolve_usernames(args.usernames, args.user_list)
         dates = build_dates(args.start_ymd, args.end_ymd, today)
@@ -1494,6 +1520,9 @@ def main(argv=None, collector=None, store=None) -> int:
     logger.info(f"args => {vars(args)}")
     logger.info(f"대상 유저 {len(users)}명: {users}")
     logger.info(f"대상 일자 {len(dates)}일: {dates[0]} ~ {dates[-1]} (UTC)")
+    if args.no_gcs and not args.local_cookies:
+        args.local_cookies = True
+        logger.info("--no-gcs 라 --local-cookies 를 자동으로 켭니다. (프로젝트 루트의 tweet_cookies.json 사용)")
 
     stop_flag = {"stop": False}
 
@@ -1502,7 +1531,8 @@ def main(argv=None, collector=None, store=None) -> int:
         stop_flag["stop"] = True
 
     try:
-        if store is None:
+        # --no-gcs 이면 GCS 클라이언트를 만들지 않는다 (GCS 인증 없이 실행. run_history 는 store 를 쓰지 않음)
+        if store is None and not args.no_gcs:
             store = create_store()
         if collector is None:
             collector = SearchCollector()
@@ -1513,7 +1543,7 @@ def main(argv=None, collector=None, store=None) -> int:
                                   local_cookies=args.local_cookies, max_minutes=args.max_minutes,
                                   delay_range=(args.delay_min, args.delay_max),
                                   stop_requested=lambda: stop_flag["stop"],
-                                  work_dir=WORK_DIR, now=utc_now)
+                                  work_dir=WORK_DIR, now=utc_now, no_gcs=args.no_gcs)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
