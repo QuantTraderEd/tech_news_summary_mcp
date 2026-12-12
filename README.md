@@ -88,6 +88,29 @@ nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-y
 - **검증 범위**: 2026-12-11 에 유저 1명·3일을 미리보기로 실행해 로그인·검색·읽기·저장을 확인했습니다. 검색 결과가 아예 없는 화면의 판정, 게시글이 많은 날의 스크롤, GCS 반영(`--execute`)은 실제 환경에서 아직 실행해 보지 않았습니다.
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_scrapper_history.py -q` (X 와 GCS 를 실제로 호출하지 않습니다)
 
+### 다른 장비에서 수집한 결과 가져오기
+GCS 인증이 없는 장비(예: 맥북)에서 `--no-gcs` 로 수집한 결과를 서버의 `data/tweet_history` 에 합친 뒤 서버에서 `--execute` 로 올립니다. 상태 파일을 복사해 덮어쓰면 서버에서 수집한 기록이 사라지므로, `src/services/tweet_history_import.py` 로 유저·일자별로 합칩니다.
+
+```bash
+# 1. 맥북: state/ 와 일자 폴더만 묶기 (logs 제외. COPYFILE_DISABLE=1 은 macOS 의 ._* 파일을 넣지 않게 함)
+(cd data/tweet_history && COPYFILE_DISABLE=1 tar czf ~/tweet_history_mac_20261212.tgz state 2026*)
+# 2. 서버(프로젝트 루트): 작업 폴더가 아닌 별도 폴더에 풀기
+mkdir -p data/tweet_history_import_20261212 && tar xzf ~/tweet_history_mac_20261212.tgz -C data/tweet_history_import_20261212
+# 3. 미리보기 (아무것도 쓰지 않고 유저별 채택·변화 없음·충돌·건너뜀 건수만 로그로 남김)
+.venv/bin/python3 src/services/tweet_history_import.py --source data/tweet_history_import_20261212 --usernames kakashiii111,mems6934
+# 4. 합치기 (상태 파일 백업 -> 게시글 파일 복사 -> 상태 파일 저장)
+.venv/bin/python3 src/services/tweet_history_import.py --source data/tweet_history_import_20261212 --usernames kakashiii111,mems6934 --execute
+# 5. GCS 반영 (ok 날은 다시 검색하지 않고 로컬 파일을 올림)
+./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111,mems6934 --start-ymd 20260101 --end-ymd 20261211 --execute
+```
+
+- **옵션**: `--source`(필수, 가져올 폴더), `--target`(기본 `data/tweet_history`), `--usernames`(없으면 가져올 폴더 `state/` 의 모든 유저), `--execute`(없으면 미리보기)
+- **합치는 규칙**: 서버에 그 일자 기록이 없으면 가져온 기록을 채택합니다. 둘 다 있으면 더 끝난 쪽(GCS 반영함 > `ok`·`empty` > `incomplete`·`error`)을 채택하고, 같은 단계인데 내용(상태·건수·답글 포함 여부·GCS)이 다르거나 답글 포함 여부가 다르면 충돌로 보고 서버 기록을 그대로 둡니다.
+- **게시글 파일**: `ok` 를 채택하면 게시글 파일도 복사합니다. 가져온 파일이 없거나 깨졌으면 그 일자는 상태도 채택하지 않고(건너뜀), 서버에 내용이 다른 파일이 있으면 충돌로 보고 덮어쓰지 않습니다.
+- **쓰기**: `--execute` 일 때만 씁니다. 바꾸기 전 서버 상태 파일을 `state/{username}.json.bak_{UTC 시각}` 으로 백업합니다(배치는 이 파일을 읽지 않음). 배치와 같은 잠금 파일(`data/tweet_history/run.lock`)을 잡으므로 배치가 도는 중이면 "이미 실행 중" 으로 끝납니다.
+- **종료 코드**: 충돌·오류가 하나라도 있으면 1 입니다. 이때도 충돌·건너뜀이 아닌 일자는 반영되므로 로그의 충돌·건너뜀 줄만 확인합니다. 다시 실행하면 이미 합친 일자는 변화 없음으로 나옵니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_history_import.py -q`
+
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
 
@@ -137,6 +160,7 @@ tech_news_summary_mcp/
 │       ├── send_mail.py               # 뉴스 요약 메일 발송
 │       ├── send_mail_tweet.py         # Tweet 요약 메일 발송
 │       ├── tweet_daily_dup_check.py   # 일자별 Tweet 중복 체크/정리
+│       ├── tweet_history_import.py    # (수동 실행용) 다른 장비의 과거 수집 결과를 작업 폴더에 합치기
 │       ├── tweet_image_url_backfill.py # (1회성) 과거 트윗 누적 파일 image_urls 보완 (공개 임베드 응답)
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
