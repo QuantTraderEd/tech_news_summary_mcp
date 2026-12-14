@@ -65,6 +65,7 @@ TARGET_USERNAMES_2ND = [
     "sean_________",
     "pequityresearch",
     "semivision_tw",
+    "news2082680",    # TrendForce Insight News
     "kimmonismus",
     "The_AI_Investor",
     "DrNHJ",
