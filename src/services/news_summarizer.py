@@ -71,6 +71,8 @@ GEMINI_REQUEST_CONFIG = types.GenerateContentConfig(
     # 응답이 CONTINUATION 으로 끝나도 SDK 가 후속 요청을 보내지 않게 한다.
     # (후속 요청마다 위 대기/재시도가 새로 적용되어 최악 소요 시간을 넘길 수 있으므로)
     automatic_continuation=False,
+    # 기사마다 프롬프트가 달라 프리픽스 캐시 쓰기가 불필요하므로 요청 단위 캐시 쓰기를 끈다.
+    cache_control=types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF),
 )
 
 # 요약 실패 문구에 넣는 Gemini API 오류 설명의 최대 길이(글자 수). 이 문구는 요약 JSON 과 메일 본문에 들어간다.
