@@ -158,11 +158,12 @@ def test_call_gemini_api_success_without_retry(gemini):
     kwargs = mock_models.generate_content.call_args.kwargs
     assert kwargs["model"] == "gemini-3.5-flash-lite"
     assert kwargs["contents"] == "prompt"
-    # 응답 대기 시간은 호출당 시간 한도(밀리초)로 제한하고, SDK 자체 재시도와 자동 이어받기(continuation)는 끈다.
+    # 응답 대기 시간은 호출당 시간 한도(밀리초)로 제한하고, SDK 자체 재시도와 자동 이어받기(continuation)·캐시 쓰기는 끈다.
     config = kwargs["config"]
     assert config.http_options.timeout == int(tweet_summarizer.GEMINI_CALL_TIME_LIMIT * 1000)
     assert config.http_options.retry_options.attempts == 1
     assert config.automatic_continuation is False
+    assert config.cache_control == types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
     assert fake_time.sleeps == []
 
 
@@ -721,6 +722,7 @@ def test_sdk_request_shape_and_success(sdk_gemini):
     assert request.headers["x-goog-api-key"] == DUMMY_API_KEY
     body = json.loads(request.content)
     assert body["contents"] == [{"parts": [{"text": "트윗 프롬프트"}], "role": "user"}]
+    assert body["cacheControl"] == {"mode": "OFF"}
     assert server.read_timeouts == [170.0]
     assert server.server_timeout_headers == ["170"]
     assert fake_time.sleeps == [] and sdk_sleep.sleeps == []

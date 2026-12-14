@@ -2,6 +2,7 @@ import os
 import json
 
 from google import genai
+from google.genai import types
 import pytest
 
 src_path = os.path.dirname(__file__)
@@ -20,13 +21,17 @@ client = genai.Client(api_key=api_key)
 # 모델 선택 (예: Gemini 3.5 Flash Lite)
 # https://cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions
 model_name = 'gemini-3.5-flash-lite'
+request_config = types.GenerateContentConfig(
+    cache_control=types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF),
+)
 
 @pytest.mark.skip('need API KEY')
 def test_call_gemini_api():
     # 프롬프트 설정 및 요청
     response = client.models.generate_content(
         model=model_name,
-        contents="한국의 수도는 어디인가요?")
+        contents="한국의 수도는 어디인가요?",
+        config=request_config)
 
     # 결과 출력
     result = response.text
@@ -40,7 +45,8 @@ def test_translate_call_gemini_api():
                           f"Do not provide any other options or labels.:\n\n---\n{original_text}\n---")
     response = client.models.generate_content(
         model=model_name,
-        contents=translation_prompt)
+        contents=translation_prompt,
+        config=request_config)
 
     # 결과 출력
     result = response.text
@@ -57,7 +63,8 @@ def test_summary_call_gemini_api():
 
     response = client.models.generate_content(
         model=model_name,
-        contents=summary_prompt)
+        contents=summary_prompt,
+        config=request_config)
 
     # 결과 출력
     result = response.text

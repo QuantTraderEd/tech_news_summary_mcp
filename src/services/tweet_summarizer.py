@@ -163,6 +163,7 @@ def _gemini_request_config(timeout_ms: int):
       - retry_options(attempts=1): SDK 자체 재시도를 끈다. 요청별 설정이 클라이언트 설정보다 우선한다.
       - automatic_continuation=False: 응답이 CONTINUATION 으로 끝나도 SDK 가 후속 요청을 보내지 않게 한다.
         (후속 요청마다 timeout 이 새로 적용되어 호출당 시간 한도를 넘길 수 있으므로)
+      - cache_control(mode=OFF): 게시물마다 프롬프트가 달라 프리픽스 캐시 쓰기가 불필요하므로 요청 단위 캐시 쓰기를 끈다.
     """
     return types.GenerateContentConfig(
         http_options=types.HttpOptions(
@@ -170,6 +171,7 @@ def _gemini_request_config(timeout_ms: int):
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
         automatic_continuation=False,
+        cache_control=types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF),
     )
 
 def _describe_empty_response(response) -> str:

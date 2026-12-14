@@ -111,7 +111,7 @@ def test_summarize_news_default_num_sentences_and_missing_fields(mock_models):
 
 
 def test_request_config_values():
-    """시도당 120초(120000ms), 503 만 최대 4회 시도(1초 시작, 1.3배, 최대 10초, jitter 1), 자동 이어받기 끔"""
+    """시도당 120초(120000ms), 503 만 최대 4회 시도(1초 시작, 1.3배, 최대 10초, jitter 1), 자동 이어받기·캐시 쓰기 끔"""
     config = news_summarizer.GEMINI_REQUEST_CONFIG
     assert config.http_options.timeout == 120_000
     retry = config.http_options.retry_options
@@ -122,6 +122,7 @@ def test_request_config_values():
     assert retry.jitter == 1.0
     assert retry.http_status_codes == [503]
     assert config.automatic_continuation is False
+    assert config.cache_control == types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF)
 
 
 @pytest.mark.parametrize("error, expected", [
@@ -250,7 +251,7 @@ def _assert_backoff(sleeps):
 
 
 def test_sdk_success_strips_and_sends_prompt(sdk_news):
-    """정상 응답: 앞뒤 공백을 지운 요약을 돌려주고, 요청에 모델·프롬프트·시간 제한이 실린다."""
+    """정상 응답: 앞뒤 공백을 지운 요약을 돌려주고, 요청에 모델·프롬프트·캐시 제어·시간 제한이 실린다."""
     server, sdk_sleep = sdk_news
     server.respond(_http(200, _ok_body("\n\n* 요약 1\n* 요약 2\n  ")))
 
@@ -258,7 +259,9 @@ def test_sdk_success_strips_and_sends_prompt(sdk_news):
     assert len(server.requests) == 1
     request = server.requests[0]
     assert request.url.path.endswith("/models/gemini-3.5-flash-lite:generateContent")
-    prompt = json.loads(request.content)["contents"][0]["parts"][0]["text"]
+    body = json.loads(request.content)
+    assert body["cacheControl"] == {"mode": "OFF"}
+    prompt = body["contents"][0]["parts"][0]["text"]
     assert "4문장으로" in prompt
     assert NEWS_ITEM["title"] in prompt and NEWS_ITEM["content"] in prompt
     assert request.extensions["timeout"]["read"] == 120.0
