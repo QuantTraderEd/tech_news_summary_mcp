@@ -213,3 +213,22 @@ def test_main_exception(mock_exit, MockCrawler, mock_user_agent):
 
     thelec_main(target_section="반도체", base_ymd="20240101")
     mock_exit.assert_called_once_with(1)
+
+def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_agent):
+    """100자를 넘는 본문은 로그에 앞 100자까지만 찍고, 저장되는 content 는 전체 본문이다."""
+    from src.services import news_crawler_thelec
+    content = "A" * 100 + "B" * 250
+    MockCrawler = mocker.patch('src.services.news_crawler_thelec.ThelecNewsCrawler')
+    MockCrawler.return_value.fetch_articles.return_value = [
+        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
+    ]
+    MockCrawler.return_value.fetch_article_content.return_value = content
+    mocker.patch('src.services.news_crawler_thelec.open', mock_open())
+    mock_json_dump = mocker.patch('src.services.news_crawler_thelec.json.dump')
+    caplog.set_level("INFO", logger=news_crawler_thelec.logger.name)
+
+    thelec_main(target_section="반도체", base_ymd="20240101")
+
+    snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
+    assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
+    assert mock_json_dump.call_args.args[0][0]['content'] == content

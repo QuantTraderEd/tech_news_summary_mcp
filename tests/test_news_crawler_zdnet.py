@@ -400,3 +400,22 @@ def test_main_continues_when_one_article_fetch_fails(mock_get, mock_file_open, m
     assert [a['url'] for a in saved_articles] == [failing_url, good_url]
     assert saved_articles[0]['content'] == REQUEST_ERROR_MESSAGE
     assert saved_articles[1]['content'] == "Good body text."
+
+def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_agent):
+    """100자를 넘는 본문은 로그에 앞 100자까지만 찍고, 저장되는 content 는 전체 본문이다."""
+    from src.services import news_crawler_zdnet
+    content = "A" * 100 + "B" * 150
+    MockCrawler = mocker.patch('src.services.news_crawler_zdnet.NewsCrawler_ZDNet')
+    MockCrawler.return_value.fetch_articles.return_value = [
+        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
+    ]
+    MockCrawler.return_value.fetch_article_content.return_value = content
+    mocker.patch('src.services.news_crawler_zdnet.open', mock_open())
+    mock_json_dump = mocker.patch('src.services.news_crawler_zdnet.json.dump')
+    caplog.set_level("INFO", logger=news_crawler_zdnet.logger.name)
+
+    zdnet_main(target_section="반도체", base_ymd="20240101")
+
+    snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
+    assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
+    assert mock_json_dump.call_args.args[0][0]['content'] == content

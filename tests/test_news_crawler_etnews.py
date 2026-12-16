@@ -2,7 +2,7 @@ import os
 import site
 import datetime as dt
 
-from unittest.mock import patch
+from unittest.mock import patch, mock_open
 
 import pytest
 import pytz
@@ -84,3 +84,26 @@ def test_fetch_articles_keeps_previous_pages_when_list_missing(crawler):
         articles = crawler.fetch_articles(target_page_num=2)
 
     assert [a['title'] for a in articles] == ["Article In Range"]
+
+# --- Test Cases for main Function ---
+
+def test_main_content_snippet_log_is_first_100_chars(mocker, caplog):
+    """100자를 넘는 본문은 로그에 앞 100자까지만 찍고, 저장되는 content 는 전체 본문이다. time.sleep 은 대역으로 바꾼다."""
+    from src.services import news_crawler_etnews
+    content = "A" * 100 + "B" * 150
+    MockCrawler = mocker.patch('src.services.news_crawler_etnews.NewsCrawlerEtnews')
+    MockCrawler.return_value.fetch_articles.return_value = [
+        {'title': 'Test Article', 'url': 'http://fake.url', 'published_date': '2024-01-01', 'content': ''}
+    ]
+    MockCrawler.return_value.fetch_article_content.return_value = content
+    mocker.patch('src.services.news_crawler_etnews.open', mock_open())
+    mock_json_dump = mocker.patch('src.services.news_crawler_etnews.json.dump')
+    mock_sleep = mocker.patch('src.services.news_crawler_etnews.time.sleep')
+    caplog.set_level("INFO", logger=news_crawler_etnews.logger.name)
+
+    news_crawler_etnews.main(target_section="전자", base_ymd="20240101")
+
+    snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
+    assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
+    assert mock_json_dump.call_args.args[0][0]['content'] == content
+    mock_sleep.assert_called_once()

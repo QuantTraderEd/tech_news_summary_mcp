@@ -1,6 +1,8 @@
+import io
 import os
 import site
 import json
+import logging
 import time
 
 import httpx2
@@ -549,3 +551,217 @@ def test_log_and_result_use_same_description(sdk_news, caplog, respond):
     description = result[len("요약 실패: "):]
     logged = [record.getMessage() for record in caplog.records if record.name == news_summarizer.logger.name]
     assert logged == [f"뉴스 ID {NEWS_ITEM['id']} 요약 중 오류 발생: {description}"]
+
+
+# --- main(): 요약 완료 로그, 요약 전문 로그 레벨, 저장 JSON ---
+#
+# main() 은 {pjt_home_path}/data/<뉴스소스>_articles.json 6개를 읽고 {pjt_home_path}/data/summarized_news.json 을 쓴다.
+# 저장소의 data/ 를 건드리지 않도록 news_summarizer.pjt_home_path 를 tmp_path 로 바꾸고, GCS 업로드는 대역으로 바꾼다.
+
+NEWS_SOURCES = ['zdnet_semiconductor', 'zdnet_computing', 'thelec_semiconductor',
+                'etnews_electronics', 'etnews_software', 'etnews_it']
+SUMMARY_FAILURE_PREFIX = "요약 실패:"  # news_summarizer.SUMMARY_FAILURE_PREFIX 를 쓰지 않고 따로 적어, 한쪽만 바뀌면 잡는다
+
+
+def _article(title, url, content="본문", published_date="2025-06-28"):
+    return {"id": url, "title": title, "url": url, "content": content, "published_date": published_date}
+
+
+@pytest.fixture
+def main_env(tmp_path, monkeypatch, mocker):
+    """
+    main() 실행 환경: pjt_home_path 를 tmp_path 로 바꾸고 data/ 에 빈 기사 파일 6개를 만든다.
+    반환값: (기사 파일 채우는 함수 set_articles(소스명, 기사 목록), 요약 JSON 경로, GCS 업로드 대역)
+    """
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    def set_articles(source, articles):
+        (data_dir / f"{source}_articles.json").write_text(json.dumps(articles, ensure_ascii=False), encoding="utf-8")
+
+    for source in NEWS_SOURCES:
+        set_articles(source, [])
+    upload = mocker.patch.object(news_summarizer.gcs_upload_json, "upload_local_file_to_gcs")
+    return set_articles, data_dir / "summarized_news.json", upload
+
+
+def _logged(caplog, level=None):
+    """news_summarizer 로거가 남긴 (레벨, 메시지) 목록. level 을 주면 그 레벨 이상만."""
+    return [(r.levelno, r.getMessage()) for r in caplog.records
+            if r.name == news_summarizer.logger.name and (level is None or r.levelno >= level)]
+
+
+def _done_messages(caplog):
+    return [message for _, message in _logged(caplog) if message.endswith("요약 되었습니다.")]
+
+
+def test_main_logs_summary_done_with_title_and_url(main_env, mock_models, caplog):
+    """요약에 성공하면 '<타이틀> (<url>) 요약 되었습니다.' 를 INFO 로 남긴다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("삼성전자 2나노 양산", "https://zdnet.co.kr/a")])
+    mock_models.generate_content.return_value = _ok_response("* 요약")
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main("20250628")
+
+    done = [(level, message) for level, message in _logged(caplog) if message.endswith("요약 되었습니다.")]
+    assert done == [(logging.INFO, "삼성전자 2나노 양산 (https://zdnet.co.kr/a) 요약 되었습니다.")]
+
+
+@pytest.mark.parametrize("length, shortened", [(1, False), (29, False), (30, False), (31, True), (60, True)],
+                         ids=["1", "29", "30", "31", "60"])
+def test_main_log_title_30_char_boundary(main_env, mock_models, caplog, length, shortened):
+    """타이틀이 30자 이하면 그대로, 31자부터는 앞 30자 + '...' 로 로그에 남기고, 저장 JSON 의 title 은 원본 전체다."""
+    set_articles, output_path, upload = main_env
+    title = "".join(chr(0xAC00 + i) for i in range(length))  # 글자마다 달라서 잘린 위치가 드러난다
+    set_articles("zdnet_semiconductor", [_article(title, "https://zdnet.co.kr/a")])
+    mock_models.generate_content.return_value = _ok_response("* 요약")
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main("20250628")
+
+    expected_title = title[:30] + "..." if shortened else title
+    assert _done_messages(caplog) == [f"{expected_title} (https://zdnet.co.kr/a) 요약 되었습니다."]
+    assert json.loads(output_path.read_text(encoding="utf-8"))[0]["title"] == title
+
+
+def test_main_no_done_log_when_summary_fails(main_env, mock_models, caplog):
+    """
+    실제 summarize_news 의 실패 경로(generate_content 예외)를 타면 '요약 실패: <설명>' 이 저장되고,
+    요약 완료 로그는 남기지 않는다. 성공한 기사에만 남는다. main() 은 종료하지 않는다.
+    """
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("실패 기사", "https://zdnet.co.kr/fail"),
+                                         _article("성공 기사", "https://zdnet.co.kr/ok")])
+    mock_models.generate_content.side_effect = [RuntimeError("boom"), _ok_response("* 요약")]
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main("20250628")  # SystemExit 이 나면 테스트 실패
+
+    assert _done_messages(caplog) == ["성공 기사 (https://zdnet.co.kr/ok) 요약 되었습니다."]
+    assert not any("실패 기사" in message and message.endswith("요약 되었습니다.") for _, message in _logged(caplog))
+    saved = {item["url"]: item["summary"] for item in json.loads(output_path.read_text(encoding="utf-8"))}
+    assert saved == {"https://zdnet.co.kr/fail": "요약 실패: boom", "https://zdnet.co.kr/ok": "* 요약"}
+
+
+@pytest.mark.parametrize("error, expected_summary", [
+    (RuntimeError("boom"), "요약 실패: boom"),
+    (errors.ServerError(503, {"error": {"code": 503, "message": OVERLOADED_MESSAGE, "status": "UNAVAILABLE"}}),
+     f"요약 실패: 503 {OVERLOADED_MESSAGE}"),
+], ids=["runtime_error", "api_503"])
+def test_main_no_done_log_for_each_real_failure(main_env, mock_models, caplog, error, expected_summary):
+    """오류 종류와 상관없이 실제 실패 문구는 SUMMARY_FAILURE_PREFIX 로 판별되어 완료 로그가 남지 않는다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("실패 기사", "https://zdnet.co.kr/fail")])
+    mock_models.generate_content.side_effect = error
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main("20250628")
+
+    assert _done_messages(caplog) == []
+    assert json.loads(output_path.read_text(encoding="utf-8"))[0]["summary"] == expected_summary
+
+
+def test_main_no_done_log_when_response_has_no_text(main_env, mock_models, caplog):
+    """응답에 텍스트가 없는 실패(안전 필터 등)도 실제 summarize_news 가 만든 문구로 판별되어 완료 로그가 없다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("차단 기사", "https://zdnet.co.kr/blocked")])
+    mock_models.generate_content.return_value = types.GenerateContentResponse(
+        prompt_feedback=types.GenerateContentResponsePromptFeedback(block_reason=types.BlockedReason.SAFETY))
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main("20250628")
+
+    assert _done_messages(caplog) == []
+    assert json.loads(output_path.read_text(encoding="utf-8"))[0]["summary"].startswith(
+        "요약 실패: Gemini API 응답에 텍스트가 없습니다 (")
+
+
+def test_summary_failure_prefix_matches_summarize_news_failure_text(mock_models):
+    """SUMMARY_FAILURE_PREFIX 와 summarize_news 의 실패 문구가 따로 적혀 있으므로, 실제 실패 문구가 접두어로 시작하는지 확인한다."""
+    mock_models.generate_content.side_effect = RuntimeError("boom")
+
+    failure = news_summarizer.summarize_news(NEWS_ITEM)
+
+    assert news_summarizer.SUMMARY_FAILURE_PREFIX == SUMMARY_FAILURE_PREFIX
+    assert failure.startswith(news_summarizer.SUMMARY_FAILURE_PREFIX)
+
+
+def test_main_summary_text_is_debug_only(main_env, mock_models, caplog):
+    """요약 전문은 DEBUG 로만 남는다. 로거 레벨이 INFO 이므로 콘솔(INFO 이상)에는 나오지 않는다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사", "https://zdnet.co.kr/a")])
+    summary = "* 첫째 요약 문장\n* 둘째 요약 문장"
+    mock_models.generate_content.return_value = _ok_response(summary)
+    assert news_summarizer.logger.level == logging.INFO
+
+    # 기본 설정(INFO): 요약 전문이 어떤 로그에도 없다
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+    news_summarizer.main("20250628")
+    assert "첫째 요약 문장" not in caplog.text
+    assert all(level == logging.INFO for level, _ in _logged(caplog))
+
+    # DEBUG 로 낮추면 요약 전문이 DEBUG 레벨 로그로만 나온다
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger=news_summarizer.logger.name)
+    news_summarizer.main("20250628")
+    with_summary = [(level, message) for level, message in _logged(caplog) if "첫째 요약 문장" in message]
+    assert with_summary == [(logging.DEBUG, f"요약:\n{summary}\n")]
+
+
+def test_main_summary_text_not_written_to_console(main_env, mock_models):
+    """모듈 로거에 붙은 실제 콘솔 핸들러(INFO 로거)로 보내도 요약 전문은 출력되지 않고 완료 로그는 출력된다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사", "https://zdnet.co.kr/a")])
+    mock_models.generate_content.return_value = _ok_response("* 비밀스러운 요약 전문")
+    stream = io.StringIO()
+    console = logging.StreamHandler(stream)
+    console.setFormatter(news_summarizer.stream_log.formatter)
+    news_summarizer.logger.addHandler(console)
+    try:
+        news_summarizer.main("20250628")
+    finally:
+        news_summarizer.logger.removeHandler(console)
+
+    assert "비밀스러운 요약 전문" not in stream.getvalue()
+    assert "기사 (https://zdnet.co.kr/a) 요약 되었습니다." in stream.getvalue()
+
+
+def test_main_title_none_does_not_exit(main_env, mock_models, caplog):
+    """title 이 null(None) 이어도 main() 은 sys.exit 없이 끝까지 돌고, 저장 JSON 의 title 은 null 그대로다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article(None, "https://zdnet.co.kr/none"),
+                                         _article("다음 기사", "https://zdnet.co.kr/next")])
+    mock_models.generate_content.return_value = _ok_response("* 요약")
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main("20250628")  # SystemExit 이 나면 테스트 실패
+
+    assert not any(level >= logging.ERROR for level, _ in _logged(caplog))
+    done = _done_messages(caplog)
+    assert len(done) == 2
+    assert done[0].endswith("(https://zdnet.co.kr/none) 요약 되었습니다.") or \
+        done[1].endswith("(https://zdnet.co.kr/none) 요약 되었습니다.")
+    saved = {item["url"]: item["title"] for item in json.loads(output_path.read_text(encoding="utf-8"))}
+    assert saved == {"https://zdnet.co.kr/none": None, "https://zdnet.co.kr/next": "다음 기사"}
+    upload.assert_called_once()
+
+
+def test_main_saved_json_unchanged_by_log_changes(main_env, mock_models):
+    """저장 JSON 은 원본 title 전체, summary 전문, 실패 문구를 그대로 담고 date/url 역순으로 정렬되며, GCS 업로드가 호출된다."""
+    set_articles, output_path, upload = main_env
+    long_title = "아주 긴 제목 " * 10
+    set_articles("zdnet_semiconductor", [_article(long_title, "https://zdnet.co.kr/long", published_date="2025-06-27")])
+    set_articles("etnews_it", [_article("실패할 기사", "https://etnews.com/fail", published_date="2025-06-28")])
+    summaries = {"long": _ok_response("* 줄1\n* 줄2\n"), "fail": RuntimeError("boom")}
+    mock_models.generate_content.side_effect = [summaries["long"], summaries["fail"]]
+
+    news_summarizer.main("20250628")
+
+    assert json.loads(output_path.read_text(encoding="utf-8")) == [
+        {"title": "실패할 기사", "date": "2025-06-28", "url": "https://etnews.com/fail", "summary": "요약 실패: boom"},
+        {"title": long_title, "date": "2025-06-27", "url": "https://zdnet.co.kr/long", "summary": "* 줄1\n* 줄2"},
+    ]
+    assert "..." not in json.loads(output_path.read_text(encoding="utf-8"))[1]["title"]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")

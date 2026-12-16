@@ -351,7 +351,7 @@ def main(target_section: str, base_ymd: str):
                 logger.info(f"Published Date: {article['published_date']}")
         
                 content = crawler.fetch_article_content(article['url'])
-                logger.info(f"Content Snippet (first 200 chars): {content[:200]}...")
+                logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
                 article['content'] = content
                 
         else:
