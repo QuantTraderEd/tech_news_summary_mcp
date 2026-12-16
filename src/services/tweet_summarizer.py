@@ -5,6 +5,7 @@ import logging
 import traceback
 import json
 import math
+import re
 import time
 import datetime as dt
 from collections import Counter
@@ -335,6 +336,26 @@ def _get_reusable_value(reuse_candidate, field: str):
         return value
     return None
 
+# 원문을 한국어로 보는 한글 비율 기준 (URL·@계정·#태그·$티커를 뺀 글자 중 한글의 비율)
+KOREAN_TEXT_MIN_RATIO = 0.3
+
+# 한글 비율을 셀 때 원문에서 지우는 부분: URL, @계정, #태그, $티커
+_KOREAN_RATIO_EXCLUDE_PATTERN = re.compile(r"https?://\S+|[@#$]\w+")
+
+def is_korean_text(text: str) -> bool:
+    """
+    원문이 한국어인지 판별합니다.
+    URL, @계정, #태그, $티커를 지운 나머지에서 글자(str.isalpha() 가 참인 문자) 중 한글(가~힣)의 비율이
+    KOREAN_TEXT_MIN_RATIO 이상이면 한국어로 봅니다. 숫자와 기호는 글자로 세지 않으며, 남는 글자가 없으면 False 입니다.
+    """
+    if not text:
+        return False
+    letters = [ch for ch in _KOREAN_RATIO_EXCLUDE_PATTERN.sub("", text) if ch.isalpha()]
+    if not letters:
+        return False
+    korean_cnt = sum(1 for ch in letters if '가' <= ch <= '힣')
+    return korean_cnt / len(letters) >= KOREAN_TEXT_MIN_RATIO
+
 def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None):
     """
     JSON 파일을 읽고, 각 게시물을 처리한 후, summarized_posts 리스트에 추가
@@ -344,6 +365,9 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
         원문이 다르면(수정된 글, 수집 실패 후 다시 수집된 글) 전부 다시 요약한다.
       - 재사용은 필드 단위다. 필요한 필드(translated_text / title / summary)마다 후보의 값이 비어 있지 않고
         API 실패 문구가 아니면 그 값을 쓰고, 아니면 그 필드만 Gemini API 를 호출한다.
+      - 15자 이상인 한국어 원문(is_korean_text)은 번역을 요청하지 않고 translated_text 를 빈 문자열로 둔다.
+        이 값은 재사용 후보를 보지 않고 항상 비운다. (누적 파일에 남은 번역 거절 문구를 이어 쓰지 않도록)
+        250자 이상이면 title / summary 는 위 규칙대로 재사용하거나 생성한다.
       - 처리한 게시물은 reuse_posts 에 반영해, 같은 실행에서 같은 url 이 다시 나오면 재사용되게 한다.
 
     :param str input_filename: 수집 결과 파일 경로 ({user}_posts.json)
@@ -353,7 +377,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                              같은 호출 안에서 같은 url(같은 원문)이 다시 나오면 앞서 처리한 결과를 재사용한다
     :param Counter stats: 실행 통계를 누적할 Counter
                           (gemini_calls: Gemini API 호출 횟수, reused_posts: 필요한 필드를 모두 재사용한 게시물 수,
-                           partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수)
+                           partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수,
+                           korean_posts: 한국어 원문이라 번역을 생략한 게시물 수)
     """
     if reuse_posts is None:
         reuse_posts = {}
@@ -383,13 +408,19 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
         
         text_len = len(original_text)
 
+        # 원문이 한국어이면 번역을 요청하지 않는다. (15자 미만은 어차피 처리하지 않으므로 판별하지 않는다)
+        is_korean = text_len >= 15 and is_korean_text(original_text)
+
         # 생성할 필드와 프롬프트 (Gemini API 는 이 순서대로 호출한다)
         field_prompts = []
 
         if text_len >= 250:
-            logger.info(f"  - 내용 길이({text_len}) >= 250. 번역 및 타이틀 & 요약을 생성 진행합니다.")
-            translation_prompt = f"Translate the following English text to Korean:\n\n---\n{original_text}\n---"
-            field_prompts.append(('translated_text', translation_prompt))
+            if is_korean:
+                logger.info(f"  - 내용 길이({text_len}) >= 250. 한국어 원문이라 번역은 생략하고 타이틀 & 요약을 생성 진행합니다.")
+            else:
+                logger.info(f"  - 내용 길이({text_len}) >= 250. 번역 및 타이틀 & 요약을 생성 진행합니다.")
+                translation_prompt = f"Translate the following English text to Korean:\n\n---\n{original_text}\n---"
+                field_prompts.append(('translated_text', translation_prompt))
 
             title_prompt = (f"Create a concise and representative title in Korean for the following English text. "
                             f"Provide only the title text without any quotation marks or extra words.\n\n---\n{original_text}\n---")
@@ -402,14 +433,25 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
             field_prompts.append(('summary', summary_prompt))
 
         elif 15 <= text_len < 250:
-            logger.info(f"  - 내용 길이({text_len}) < 250. 번역만 진행합니다.")
-            translation_prompt = (
-                f"Translate the following English text into a single, most natural and modern Korean sentence. "
-                f"Do not provide any other options or labels.:\n\n---\n{original_text}\n---")
-            field_prompts.append(('translated_text', translation_prompt))
+            if is_korean:
+                logger.info(f"  - 내용 길이({text_len}) < 250. 한국어 원문이라 번역을 생략합니다.")
+            else:
+                logger.info(f"  - 내용 길이({text_len}) < 250. 번역만 진행합니다.")
+                translation_prompt = (
+                    f"Translate the following English text into a single, most natural and modern Korean sentence. "
+                    f"Do not provide any other options or labels.:\n\n---\n{original_text}\n---")
+                field_prompts.append(('translated_text', translation_prompt))
 
         else:
             logger.info(f"  - 내용 길이({text_len}) < 15. 처리를 건너뜁니다.")
+
+        if is_korean:
+            # 번역 생략 로그는 위의 길이 안내 로그에 함께 남긴다.
+            # 키는 두고 값만 비워, 처리하지 않은 게시물(키 없음)과 구분한다.
+            # 재사용 후보는 보지 않는다. (누적 파일에 남은 번역 거절 문구를 이어 쓰지 않도록)
+            # title / summary 앞에 오도록 field_prompts 처리 전에 넣는다. (키 순서: translated_text -> title -> summary)
+            post['translated_text'] = ""
+            stats['korean_posts'] += 1
 
         # 같은 url 로 이미 요약한 게시물이 있고 원문이 같으면 재사용 후보로 쓴다.
         post_url = post.get('url')
@@ -587,6 +629,7 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None):
         logger.info(f"Tweet 요약 집계 - Gemini 호출: {summary_stats['gemini_calls']}회")
         logger.info(f"Tweet 요약 집계 - 재사용 게시물: {summary_stats['reused_posts']}건")
         logger.info(f"Tweet 요약 집계 - 일부 필드만 재사용: {summary_stats['partially_reused_posts']}건")
+        logger.info(f"Tweet 요약 집계 - 한국어 원문(번역 생략): {summary_stats['korean_posts']}건")
 
         output_filename = os.path.join(pjt_home_path, 'data', 'summarized_posts.json')
 

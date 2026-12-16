@@ -180,6 +180,14 @@ def test_summary_takes_priority_over_translation():
     assert block.select_one('div.post-summary') is not None
 
 
+def test_empty_translation_shows_only_original():
+    """한국어 게시글은 번역문이 빈 문자열이므로 원문만 표시한다."""
+    soup = parse([make_post(summary=None, title=None, translated_text='')])
+    block = soup.select_one('div.post')
+    assert len(block.select('div.post-text')) == 1
+    assert '번역문:' not in block.get_text()
+
+
 # ------------------------------------------------------------ 주입 방어
 
 def test_script_injection_creates_no_script_element():
