@@ -1414,23 +1414,25 @@ def test_same_url_in_later_user_reuses_result_within_same_run(resume_env):
 
 
 def test_summary_stats_log(resume_env, caplog):
-    """실행 끝에 처리 게시물·Gemini 호출·재사용 게시물·일부 필드만 재사용 집계를 항목별 INFO 로그 4개로 남긴다."""
+    """실행 끝에 처리 게시물·Gemini 호출·재사용 게시물·일부 필드만 재사용·한국어 원문(번역 생략) 집계를 항목별 INFO 로그 5개로 남긴다."""
     env = resume_env
-    # 1a: 전부 재사용, 1b: title 만 API 오류 -> 일부 재사용(호출 1회), 1c: 신규 짧은 글(호출 1회), 1d: 15자 미만(호출 0회)
+    # 1a: 전부 재사용, 1b: title 만 API 오류 -> 일부 재사용(호출 1회), 1c: 신규 짧은 글(호출 1회), 1d: 15자 미만(호출 0회),
+    # 1e: 한국어 짧은 글(번역 생략, 호출 0회)
     env.gcs.put(BASE_YMD, 'summarized_posts_agg.json',
                 [_summarized_long('1a'), _summarized_long('1b', title=API_ERR)])
     env.write_user('u1', [_make_post('1a', _long_text('1a')), _make_post('1b', _long_text('1b')),
-                          _make_post('1c', _mid_text('1c')), _make_post('1d', "tiny")])
+                          _make_post('1c', _mid_text('1c')), _make_post('1d', "tiny"), _make_post('1e', KO_MID)])
     caplog.set_level("INFO")
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
     records = [r for r in caplog.records if "Tweet 요약 집계" in r.getMessage()]
     assert [r.getMessage() for r in records] == [
-        "Tweet 요약 집계 - 처리 게시물: 4건",
+        "Tweet 요약 집계 - 처리 게시물: 5건",
         "Tweet 요약 집계 - Gemini 호출: 2회",
         "Tweet 요약 집계 - 재사용 게시물: 1건",
         "Tweet 요약 집계 - 일부 필드만 재사용: 1건",
+        "Tweet 요약 집계 - 한국어 원문(번역 생략): 1건",
     ]
     assert all(r.levelname == "INFO" for r in records)
 
@@ -1732,6 +1734,72 @@ def test_build_reuse_posts_priority_and_missing_urls():
 ])
 def test_get_reusable_value(candidate, field, expected):
     assert tweet_summarizer._get_reusable_value(candidate, field) == expected
+
+
+# --- 한국어 원문 판별·번역 생략 ---
+
+@pytest.mark.parametrize("text, expected", [
+    ("메모리 가격이 내년에도 오른다", True),
+    ("가나다abcdefg", True),    # 정확히 30%
+    ("가나abcde", False),       # 28.6%
+    ("삼성전자 실적 https://www.example.com/very/long/path @samsung $SKHY", True),  # URL·계정·티커 제외
+    ("Samsung (삼성전자) raised its HBM4 capacity guidance for next year", False),
+    ("미국 7월 CPI\n\nCPI 3.4% YoY (Est. 3.4%)\nCore CPI 2.5% YoY (Est. 2.5%)", False),
+    ("半導体メモリの価格が上昇した", False),
+    ("https://x.com/a $MU +3.2%", False),  # 글자가 남지 않음
+    ("", False),
+])
+def test_is_korean_text(text, expected):
+    assert tweet_summarizer.is_korean_text(text) is expected
+
+
+KO_LONG = "메모리 가격이 내년에도 오른다 " * 20   # 340자
+KO_MID = "한국어 중간 길이 게시글 본문입니다"       # 19자
+REFUSAL = "제공해주신 텍스트는 이미 한국어로 작성되어 있습니다."
+
+
+def test_process_posts_korean_long_post_skips_only_translation(pp_env):
+    gemini, run = pp_env
+    out, stats = run([_make_post('1a', KO_LONG)], {})
+    assert [kind for kind, _ in gemini.calls] == ['title', 'summary']
+    assert out[0]['translated_text'] == ""
+    assert list(out[0])[-3:] == ['translated_text', 'title', 'summary']
+    assert stats['korean_posts'] == 1 and stats['gemini_calls'] == 2
+
+
+def test_process_posts_korean_mid_post_makes_no_calls(pp_env):
+    gemini, run = pp_env
+    out, stats = run([_make_post('1a', KO_MID)], {})
+    assert gemini.calls == []
+    assert out == [_make_post('1a', KO_MID, translated_text="")]
+    assert stats['korean_posts'] == 1 and stats['reused_posts'] == 0
+
+
+def test_process_posts_korean_tiny_post_is_untouched(pp_env):
+    gemini, run = pp_env
+    out, stats = run([_make_post('1a', "링크 참고")], {})
+    assert gemini.calls == [] and 'translated_text' not in out[0]
+    assert stats['korean_posts'] == 0
+
+
+def test_process_posts_korean_post_does_not_reuse_refusal_text(pp_env):
+    """누적 파일에 거절 문구가 남아 있어도 비우고, title/summary 는 재사용한다."""
+    gemini, run = pp_env
+    cached = _make_post('1a', KO_LONG, translated_text=REFUSAL, title="제목", summary="* 요약")
+    out, stats = run([_make_post('1a', KO_LONG)], {cached['url']: cached})
+    assert gemini.calls == []
+    assert (out[0]['translated_text'], out[0]['title'], out[0]['summary']) == ("", "제목", "* 요약")
+    assert stats['reused_posts'] == 1
+
+
+def test_korean_mid_post_in_prev_agg_keeps_empty_translation_without_dup_tag(resume_env):
+    env = resume_env
+    post = _make_post('1a', KO_MID)
+    env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [dict(post, translated_text=REFUSAL)])
+    env.write_user('u1', [post])
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+    for file_name in ('summarized_posts.json', 'summarized_posts_agg.json'):
+        assert env.gcs.get(BASE_YMD, file_name) == [dict(post, translated_text="")]
 
 
 # --- 전일·당일 누적 파일 다운로드 실패·오류 처리 ---
