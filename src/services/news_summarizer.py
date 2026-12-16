@@ -80,6 +80,22 @@ GEMINI_REQUEST_CONFIG = types.GenerateContentConfig(
 # 프록시/로드밸런서가 돌려주는 HTML 오류 페이지(수 KB) 같은 긴 본문만 잘라 낸다.
 API_ERROR_DESCRIPTION_MAX_LENGTH = 500
 
+# 요약 완료 로그에 넣는 뉴스 타이틀의 최대 길이(글자 수). 이보다 길면 앞부분만 남기고 "..." 를 붙인다.
+LOG_TITLE_MAX_LENGTH = 30
+
+# summarize_news() 가 실패 시 돌려주는 문구의 접두어. 요약이 성공했는지 판별할 때 쓰므로 summarize_news() 의 실패 문구와 같아야 한다.
+SUMMARY_FAILURE_PREFIX = "요약 실패:"
+
+def _shorten_title_for_log(title) -> str:
+    """
+    로그에 쓸 뉴스 타이틀을 LOG_TITLE_MAX_LENGTH 글자로 줄입니다. 더 길면 앞부분 뒤에 "..." 를 붙입니다.
+    JSON 의 title 이 null(None) 이어도 로그 때문에 예외가 나지 않도록 문자열로 바꿔서 처리합니다.
+    """
+    title_text = str(title)
+    if len(title_text) > LOG_TITLE_MAX_LENGTH:
+        return title_text[:LOG_TITLE_MAX_LENGTH] + "..."
+    return title_text
+
 def _describe_empty_response(response) -> str:
     """텍스트가 없는 응답의 원인(프롬프트 차단 사유, 첫 번째 후보의 종료 사유)을 로그용 문자열로 만듭니다."""
     prompt_feedback = getattr(response, "prompt_feedback", None)
@@ -170,9 +186,12 @@ def main(base_ymd: str):
             for news_item in news_data_list:
                 news_title = news_item.get('title', 'N/A')
                 news_url = news_item.get('url', 'N/A')
-                logger.info(f"--- 뉴스 타이틀: {news_title} ---")
+                logger.debug(f"--- 뉴스 타이틀: {news_title} ---")
                 summary = summarize_news(news_item, num_sentences=3)
-                logger.info(f"요약:\n{summary}\n")
+                logger.debug(f"요약:\n{summary}\n")
+                # 요약에 실패하면 summarize_news() 안에서 이미 오류 로그를 남기므로 성공했을 때만 요약 완료 로그를 남긴다.
+                if not str(summary).startswith(SUMMARY_FAILURE_PREFIX):
+                    logger.info(f"{_shorten_title_for_log(news_title)} ({news_url}) 요약 되었습니다.")
 
                 summarized_results.append({
                     "title": news_title,
