@@ -1275,6 +1275,103 @@ def test_non_korean_fields():
     assert sb.non_korean_fields(agg_post(1, EN, translated_text="Memory")) == ["translated_text"]
 
 
+# 다른 문자가 섞인 결과 판정용 원문 (실제 저장된 값에서 깨졌던 글의 원문을 줄인 것)
+MIX_EN_SRC = ("Tokyo Electron, Bloomberg, Computex, Sam Altman and neoclouds. Jensen raises the export policy matter. "
+              "JR East named the train SOAR. Hello Mr. Intrator. Huawei 1-alpha DRAM.")
+MIX_JA_SRC = ("プラズマチャンバー内壁のスキャナーはラピダスとキーエンスが使う。電子顕微鏡、地政学的、紡織、神戸電機、"
+              "電解研磨、岩手、第一三共、旭化成マイクロデバイス。地名の「原」は「はる」と読む。情ポヨさんとUMCジャパン。")
+MIXED_RESULT = "도쿄일렉ตร론의 극저온 에처는 불산을 직접 분사한다"         # 한국어지만 단어 하나가 태국 문자로 깨진 결과
+
+
+@pytest.mark.parametrize("value, source, flagged", [
+    # 한글·로마자·한자·가나·그리스 문자가 아닌 문자 체계 (원문에 없음)
+    ("도쿄일렉ตร론의 극저온 에처", MIX_EN_SRC, "ตร"),                 # 태국 문자
+    ("샘 أل트먼은 말했다", MIX_EN_SRC, "أل"),                           # 아랍 문자
+    ("반도ет업체들의 투자", MIX_EN_SRC, "ет"),                         # 키릴 문자
+    ("네וק라우드 기업", MIX_EN_SRC, "וק"),                              # 히브리 문자
+    ("아소 다وك이 설립했다", MIX_JA_SRC, "وك"),
+    # 가나: 한글 바로 뒤, 원문에 가나가 없음, 인용·괄호 밖에서 조사 없이 남음
+    ("블룸버グ에 따르면", MIX_EN_SRC, "グ"),
+    ("스캐ナー 장비", MIX_JA_SRC, "ナー"),                              # 원문에 가나가 있어도 한글 바로 뒤면 걸린다
+    ("라피ダス가 도입", MIX_JA_SRC, "ダス"),
+    ("#라피ダス(Rapidus)가 도입", MIX_EN_SRC, "ダス"),                  # #태그 안도 검사한다
+    ("컴퓨텍ックス 2026", MIX_EN_SRC, "ックス"),
+    ("키エンス의 센서", MIX_JA_SRC, "エンス"),
+    ("통역사 カール・グッツラフ(찰스 귀츨라프)", MIX_EN_SRC, "カール"),   # 영어 원문인데 가나
+    ("플라즈마 チャンバー(아니오) 내벽", MIX_JA_SRC, "チャンバー"),      # 번역하지 않고 남긴 낱말
+    # 한자: 한글 바로 뒤, 원문에 없는 2자 이상의 한자어가 괄호·따옴표 밖에 있음
+    ("전자显미경으로 관찰", MIX_JA_SRC, "显"),
+    ("지政학적 위험", MIX_JA_SRC, "政"),
+    ("방纺직 공장", MIX_JA_SRC, "纺"),
+    ("신고베電機로의 매각", MIX_JA_SRC, "電機"),                         # 원문에 있는 한자어라도 한글 바로 뒤면 걸린다
+    ("전해研磨 공정", MIX_JA_SRC, "研磨"),
+    ("젠슨이 수출 政策 문제를 제기", MIX_EN_SRC, "政策"),
+    ("JR東日本 신칸센", MIX_EN_SRC, "東日本"),
+    # 로마자: 한글 바로 뒤의 소문자, 원문에 없는 소문자 낱말 + 조사
+    ("이wate가 유명하다", MIX_JA_SRC, "wate"),
+    ("네ocloud들은 GPU를 산다", MIX_EN_SRC, "ocloud"),
+    ("다ek이치 산쿄", MIX_JA_SRC, "ek"),
+    ("마이크로 dispositivi의 센서", MIX_JA_SRC, "dispositivi"),
+    # 그리스 문자: 한글 바로 뒤
+    ("인τρα토 대표님", MIX_EN_SRC, "τρα"),
+])
+def test_find_mixed_script_flags_broken_words(value, source, flagged):
+    findings = sb.find_mixed_script(value, source)
+    assert findings, value
+    assert any(flagged in finding for finding in findings), findings
+
+
+@pytest.mark.parametrize("value, source", [
+    ("대(對)중국 수출 규제", MIX_EN_SRC),                               # 괄호 안 한 글자 한자
+    ("전(前) 도호쿠 파이오니어", MIX_EN_SRC),
+    ("고(故) 니시자와 교수", MIX_EN_SRC),
+    ("삼성·SK하이닉스, 中 AMEC 식각 장비", MIX_EN_SRC),                 # 한 글자 한자 약칭
+    ("우에노 에이신(上野英信)의 저서", MIX_JA_SRC),                      # 괄호 안 한자 병기 (원문에 없어도)
+    ("자오하이쥔(赵海军) 공동 CEO", MIX_EN_SRC),
+    ("HBM 높이를 900\u00b5m로 완화", MIX_EN_SRC),                       # U+00B5 MICRO SIGN
+    ("19μm 두께, 50Ω, 1α DRAM, 표준편차 σ는", MIX_EN_SRC),              # 숫자·공백 뒤 그리스 문자
+    ("'原(원)'은 'はる'로 읽는다", MIX_JA_SRC),                          # 인용한 원문 표기
+    ("「原」은 「はる」로 읽는다", MIX_JA_SRC),
+    ("情ポヨ가 인용한 기사", MIX_JA_SRC),                                # 원문에 있는 별명 뒤의 조사
+    ("UMCジャパン이 있었다", MIX_JA_SRC),
+    ("SK하이닉스와 AI가 HBM용 메모리를 공급", MIX_EN_SRC),               # 로마자 대문자와 한글의 결합
+    ("CoreWeave는 iPhone과 xAI를", MIX_EN_SRC),                         # 대문자가 섞인 낱말 + 조사
+    ("HBM3e를 사용하고 v8e도 채택", MIX_EN_SRC),                        # 숫자 뒤 소문자
+    ("neocloud들에게 공급", MIX_EN_SRC),                                 # 원문에 있는 소문자 낱말 + 조사
+    ("수십nm 공정과 수백μm 두께", MIX_EN_SRC),                          # 수를 나타내는 한글 뒤 단위
+    ("'Meals & Café Roiche'가 자리", MIX_EN_SRC),
+    ("자세히 보기: https://t.co/abc가나다 pse.is/8kafyz에서", MIX_EN_SRC),   # 링크는 세지 않는다
+    ("ㅋㅋ 메모리 가격", MIX_EN_SRC),
+    ("", MIX_EN_SRC),
+    (None, MIX_EN_SRC),
+])
+def test_find_mixed_script_allows_normal_notation(value, source):
+    assert sb.find_mixed_script(value, source) == []
+
+
+def test_find_mixed_script_other_script_in_source_is_allowed_unless_next_to_hangul():
+    source = "Привет мир, Samsung"
+    assert sb.find_mixed_script("러시아어 인사 'Привет'", source) == []
+    assert sb.find_mixed_script("러시아어 Привет 인사", source) == []
+    assert sb.find_mixed_script("러시아어Привет 인사", source) != []          # 원문에 있어도 한글에 붙으면 걸린다
+
+
+def test_find_mixed_script_reports_each_word_once():
+    findings = sb.find_mixed_script("네ocloud와 네ocloud와 네ocloud가", MIX_EN_SRC)
+    assert len(findings) == 2 and all("ocloud" in finding for finding in findings)
+
+
+def test_mixed_script_fields():
+    post = long_post(1, text=EN_LONG, translated_text=MIXED_RESULT, title="정상 제목", summary="블룸버グ에 따르면")
+    fields = sb.mixed_script_fields(post)
+    assert list(fields) == ["translated_text", "summary"]
+    assert any("ตร" in finding for finding in fields["translated_text"])
+    assert sb.mixed_script_fields(agg_post(1, TINY)) == {}                       # 요약 필드가 없음
+    # 원문(text)과 대조한다: 원문에 있는 별명 뒤의 조사는 통과, 원문에 가나가 없으면 걸린다
+    assert sb.mixed_script_fields(agg_post(1, "情ポヨさんの記事", translated_text="情ポヨ가 인용")) == {}
+    assert list(sb.mixed_script_fields(agg_post(1, EN, translated_text="情ポヨ가 인용"))) == ["translated_text"]
+
+
 def test_parse_targets_skips_comments_blank_and_duplicates():
     lines = [
         "# 대상 목록",
@@ -1335,6 +1432,9 @@ def test_check_only_fields_resummarized_rejects_other_changes():
     for bad_value in (JA_RESULT, API_ERR, "", "  "):
         bad = [dict(new_long, title=bad_value), short_ja, other]
         assert sb.check_only_fields_resummarized(original, bad, {0})[0] is False, bad_value
+    # 새 값에 다른 문자가 섞임 (원문 text 와 대조)
+    ok, reason = sb.check_only_fields_resummarized(original, [dict(new_long, summary=MIXED_RESULT), short_ja, other], {0})
+    assert ok is False and "summary" in reason and "ตร" in reason
     # 지정하지 않은 항목 변경
     bad = [new_long, short_ja, dict(other, title="다른 제목")]
     assert sb.check_only_fields_resummarized(original, bad, {0})[0] is False
@@ -1464,6 +1564,67 @@ def test_resummarize_non_korean_until_limit_keeps_old_value_and_applies_others(g
     assert [item["url"] for item in summary.changed] == [post_url(2)]
     assert summary.exit_code == 1 and summary.stop_reason is None
     assert summary.dates[D1]["replaced"] == 1 and summary.dates[D1]["failed"] == 1
+
+
+def test_resummarize_retries_mixed_script_result_then_applies(gemini, caplog):
+    # 한국어지만 단어 하나가 다른 문자로 깨진 결과도 다시 요약한다
+    gemini.bad_when = lambda n, prompt: n == 1
+    gemini.bad_value = MIXED_RESULT
+    store = FakeStore({D1: [ja_post(1)]})
+
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+
+    assert summary.exit_code == 0 and summary.failed == []
+    assert gemini.count == 2 and summary.gemini_calls == 2
+    assert store.agg_posts(D1)[0]["translated_text"] == "생성값 2"
+    assert summary.changed[0]["attempts"] == 2 and summary.dates[D1]["retries"] == 1
+    assert "ตร" in caplog.text and "1/3" in caplog.text                     # 어떤 글자가 걸렸는지 로그에 남긴다
+
+
+def test_resummarize_mixed_script_until_limit_keeps_old_value_and_returns_1(tmp_path, gemini):
+    ymd = old_ymd()
+    gemini.bad_when = lambda n, prompt: FAIL_MARK in prompt
+    gemini.bad_value = MIXED_RESULT
+    store = FakeStore({ymd: [ja_post(1), ja_post(2, JA_SHORT + FAIL_MARK)]})
+    original = store.agg_posts(ymd)
+    path = write_targets(tmp_path, f"{ymd} {post_url(1)}\n{ymd} {post_url(2)}\n")
+
+    assert sb.main(["resummarize", "--targets", path, "--execute"], store=store) == 1
+
+    posts = store.agg_posts(ymd)
+    assert posts[0] == dict(original[0], translated_text="생성값 1")      # 같은 일자의 다른 글은 반영
+    assert posts[1] == original[1]                                          # 쓰지 않고 기존 값 유지
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "resummarize")
+    report = reports[0]
+    assert report["gemini_calls"] == 1 + 3 and report["uploaded_dates"] == [ymd]
+    [failed] = report["failed"]
+    assert (failed["url"], failed["reason"], failed["attempts"]) == (post_url(2), "mixed_script", 3)
+    assert failed["old"] == {"translated_text": "日本語の訳"}
+    assert failed["rejected"] == {"translated_text": MIXED_RESULT}
+    assert list(failed["mixed_script"]) == ["translated_text"]                # 어떤 글자가 걸렸는지 보고서에 남긴다
+    assert any("ตร" in finding for finding in failed["mixed_script"]["translated_text"])
+
+
+def test_resummarize_failure_reason_is_from_last_attempt(gemini):
+    # 한국어가 아닌 결과 다음에 섞인 결과가 나오면 마지막 사유(mixed_script)로 남긴다. 둘 다면 non_korean 이 먼저
+    def bad(n, prompt):
+        gemini.bad_value = JA_RESULT if n == 1 else MIXED_RESULT
+        return True
+    gemini.bad_when = bad
+    store = FakeStore({D1: [ja_post(1)]})
+
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+
+    assert gemini.count == 3
+    assert [(item["reason"], item["attempts"]) for item in summary.failed] == [("mixed_script", 3)]
+    assert store.agg_posts(D1)[0]["translated_text"] == "日本語の訳"
+    assert summary.exit_code == 1
+
+    gemini.bad_when = lambda n, prompt: True
+    gemini.bad_value = "日本語の結果 도쿄일렉ตร론"                           # 한국어가 아니면서 섞임
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+    assert [item["reason"] for item in summary.failed] == ["non_korean"]
+    assert "mixed_script" not in summary.failed[0]
 
 
 @pytest.mark.parametrize("bad", [API_ERR, ""])
@@ -1855,3 +2016,107 @@ def test_main_resummarize_rejects_unreadable_targets_file(tmp_path, kind):
         sb.main(["resummarize", "--targets", str(path), "--execute"], store=store)
     assert exc.value.code == 2
     assert store.calls == []
+
+
+# ==================================================================
+# find_mixed_script 독립 검증 (tester): 구현자의 예가 아닌 사례와 무력화 시험에서 빠진 규칙
+# ==================================================================
+
+INDEP_EN_SRC = ("Samsung and Nvidia agreed. TSMC Arizona fab. Micron HBM4 yield is 70%. Jensen Huang said there is "
+                "a shortage of power. Apple iPhone 17 Pro, A19, macOS, iOS, eSIM, pH 5. Nvidia's results.")
+INDEP_JA_SRC = "ソニーとキオクシアの工場。東京エレクトロンの装置。工場が3交代で動く。"
+
+
+@pytest.mark.parametrize("value, source, flagged", [
+    ("삼성전자 파운드리는 엔비디ア와 협력", INDEP_EN_SRC, "ア"),
+    ("엔비디ｱ 실적", INDEP_EN_SRC, "ｱ"),                                  # 반각 가타카나
+    ("블룸バ그 통신", INDEP_EN_SRC, "バ"),                                 # 한글 사이에 낀 가나
+    ("**엔비디ア**는 실적", INDEP_EN_SRC, "ア"),                           # 굵은 글씨 안
+    ("• 키オクシア 공장", INDEP_JA_SRC, "オクシア"),                        # 글머리표 줄
+    ("TSMC 애리조나 공장 マイクロン도", INDEP_EN_SRC, "マイクロン"),
+    ("소니 ソニー 공장", INDEP_EN_SRC, "ソニー"),
+    ("도쿄 東京エレクトロン 장비", INDEP_JA_SRC, "エレクトロン"),             # 원문에 있어도 조사 없이 남은 가나
+    ("인텔은 반도체 補助금을 받았다", INDEP_EN_SRC, "補助"),
+    ("엔비디아는 이를 確認했다", INDEP_EN_SRC, "確認"),
+    ("반도체業계", INDEP_EN_SRC, "業"),
+    ("#반도体 #HBM", INDEP_EN_SRC, "体"),
+    ("젠슨 황은 블랙웰ell 칩", INDEP_EN_SRC, "ell"),
+    ("데이터센터 전력 shortage가 심각", INDEP_JA_SRC, "shortage"),
+    ("삼성ｅｌｅｃｔｒｏｎｉｃｓ", INDEP_EN_SRC, "ｅｌｅｃｔｒｏｎｉｃｓ"),     # 전각 로마자 소문자
+    ("미디어텍은 칩을 출시했다고 ДИ밝혔다", INDEP_EN_SRC, "ДИ"),
+    # 한글에 붙지 않고 따로 떨어진 다른 문자 체계 (원문에 없음)
+    ("인도의 टाटा 그룹", INDEP_EN_SRC, "ट"),
+    ("도쿄일렉 ตร 론의 장비", INDEP_EN_SRC, "ตร"),
+    # 원문에 가나가 없으면 인용·괄호 안의 가나도 걸린다
+    ("'マイクロン'이라는 이름", INDEP_EN_SRC, "マイクロン"),
+    ("「はる」로 읽는다", INDEP_EN_SRC, "はる"),
+    # 원문에 없는 한자어는 괄호 밖에 두면 걸린다 (원문에 있으면 통과: 아래 allows 테스트)
+    ("工場(공장)이 3교대로 돌아간다", INDEP_EN_SRC, "工場"),
+])
+def test_find_mixed_script_independent_broken_cases(value, source, flagged):
+    findings = sb.find_mixed_script(value, source)
+    assert any(flagged in finding for finding in findings), (value, findings)
+
+
+@pytest.mark.parametrize("value, source", [
+    ("TSMC는 3nm 공정에서 수율 80%를 달성했다", INDEP_EN_SRC),
+    ("삼성전자의 HBM3E 12단 제품, 10nm급 D램, 1c나노 공정", INDEP_EN_SRC),
+    ("엔비디아 H100·B200 GPU를 공급, GB200 NVL72는", INDEP_EN_SRC),
+    ("SK하이닉스는 1b nm DRAM", INDEP_EN_SRC),
+    ("애플 iPhone 17 Pro의 A19 칩, macOS를 지원, iOS와 eSIM을, pH는 5", INDEP_EN_SRC),
+    ("AMD의 MI300X는 192GB HBM3를 탑재, SoC를 설계, SoIC 패키징, CoWoS-L 증설", INDEP_EN_SRC),
+    ("전력은 1.2kW, 대역폭은 2TB/s, 약 5mm 크기, kWh당 전력, ms 단위, Gbps급, 3dB 손실", INDEP_EN_SRC),
+    ("수십억kWh, 2nm(나노미터) 1.4nm", INDEP_EN_SRC),
+    ("엔비디아(NVIDIA)·TSMC(대만반도체제조)", INDEP_EN_SRC),
+    ("日 정부가 라피더스에 보조금, 美·中 갈등", INDEP_EN_SRC),                # 한 글자 약칭
+    ("반도체(半導體) 산업, 손정의(孫正義) 회장과 젠슨 황(Jensen Huang)", INDEP_EN_SRC),   # 한자·인명 병기
+    ("🚀 엔비디아 실적 발표 📈 🇰🇷", INDEP_EN_SRC),                       # 이모지
+    ("#반도체 #HBM #엔비디아 @nvidia $NVDA", INDEP_EN_SRC),                 # 해시태그·계정·티커
+    ("• 첫째\n- 둘째\n* 셋째\n1. 넷째", INDEP_EN_SRC),                      # 글머리표
+    ("**삼성전자**는 __HBM__을", INDEP_EN_SRC),                            # 굵은 글씨
+    ("x86 아키텍처와 ARM64, 2배 vs 3배, e스포츠와 e북", INDEP_EN_SRC),
+    ("응우옌(Nguyễn) 총리, Café, Großbritannien", INDEP_EN_SRC),            # 발음 구별 기호가 있는 로마자
+    ("ㅇㅇ 그렇다ㅋㅋ ㆍ 가운뎃점", INDEP_EN_SRC),                           # 한글 자모
+    ("갤럭시Ⅱ 50℃ 10㎚ 5m² 3×", INDEP_EN_SRC),                            # 글자가 아닌 기호
+    ("“블랙웰”과 ‘루빈’, 구글은 'Gemini 3'를", INDEP_EN_SRC),
+    ("오픈AI·스페이스X·챗GPT·비GAAP·하이NA·프리IPO", INDEP_EN_SRC),        # 한글 + 로마자 대문자
+    ("10억 달러(약 1조 4,000억 원)", INDEP_EN_SRC),
+    ("ソニー의 이미지센서", INDEP_JA_SRC),                                  # 원문에 있는 이름 + 조사
+    ("工場(공장)이 3교대로 돌아간다", INDEP_JA_SRC),                         # 원문에 있는 한자어 (실제 저장된 값 443311)
+    ("출처 https://ja.wikipedia.org/wiki/東京エレクトロン 참고", INDEP_EN_SRC),   # 링크 안의 가나·한자는 세지 않는다
+    ("엔비디아ʼ 실적", INDEP_EN_SRC),                                       # 수정자 글자(U+02BC)는 글자로 세지 않는다
+])
+def test_find_mixed_script_independent_normal_notation(value, source):
+    assert sb.find_mixed_script(value, source) == []
+
+
+def test_check_only_fields_resummarized_compares_with_original_text():
+    # 섞임 검사는 원래 항목의 원문(text)과 대조한다: 원문에 있는 이름 + 조사는 통과, 원문에 가나가 없으면 실패
+    ja = ja_post(1, "情ポヨさんが引用した記事によると、工場が止まった。")
+    en = agg_post(2, EN_LONG, translated_text="번역 2")
+    original = [ja, en]
+    assert sb.check_only_fields_resummarized(
+        original, [dict(ja, translated_text="情ポヨ가 인용한 기사에 따르면 공장이 멈췄다"), en], {0}) == (True, None)
+    ok, reason = sb.check_only_fields_resummarized(
+        original, [ja, dict(en, translated_text="情ポヨ가 인용한 기사")], {1})
+    assert ok is False and "translated_text" in reason
+
+
+def test_resummarize_report_keeps_findings_of_last_attempt(gemini):
+    # 시도마다 다르게 깨지면 보고서의 rejected·mixed_script 는 마지막 결과의 것
+    values = {1: "블룸버グ에 따르면 메모리 가격이 오른다", 2: "삼성전자 파운드리는 엔비디ア와 협력", 3: MIXED_RESULT}
+
+    def bad(n, prompt):
+        gemini.bad_value = values[n]
+        return True
+    gemini.bad_when = bad
+    store = FakeStore({D1: [ja_post(1)]})
+
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+
+    assert gemini.count == 3
+    [failed] = summary.failed
+    assert failed["reason"] == "mixed_script" and failed["rejected"] == {"translated_text": MIXED_RESULT}
+    findings = failed["mixed_script"]["translated_text"]
+    assert any("ตร" in f for f in findings) and not any("グ" in f or "ア" in f for f in findings)
+    assert store.agg_posts(D1)[0]["translated_text"] == "日本語の訳"

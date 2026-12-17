@@ -33,6 +33,7 @@ import time
 import signal
 import logging
 import argparse
+import unicodedata
 import datetime as dt
 from collections import Counter
 from dataclasses import dataclass, field
@@ -769,8 +770,9 @@ def run_summarize(store, dates: list, usernames, execute: bool = False, stop_req
 # ④ resummarize
 # ============================================================
 
-# 결과가 한국어가 아닐 때 그 게시글을 요약하는 최대 횟수 (처음 포함).
+# 결과가 한국어가 아니거나 다른 문자가 섞였을 때 그 게시글을 요약하는 최대 횟수 (처음 포함).
 # 고친 프롬프트로도 일본어 짧은 글은 가끔 일본어로 나온다. (2026-12 시험에서 39회 중 3회)
+# 한국어 결과 안의 단어 하나가 다른 문자로 깨지기도 한다. (예: "도쿄일렉ตร론", 저장된 값 2,249건 중 55건)
 RESUMMARIZE_MAX_ATTEMPTS = 3
 
 # 대상을 처리하지 못한 사유 (summary.failed 의 reason)
@@ -782,7 +784,8 @@ REASON_DUPLICATE_URL = "duplicate_url"                # 누적 파일에 같은 
 REASON_KOREAN_POST = "korean_post"                    # 한국어 원문 (번역하지 않는 글. 한국어 정리는 fix-korean 이 맡는다)
 REASON_NOTHING_TO_SUMMARIZE = "nothing_to_summarize"  # 원문이 15자 미만이거나 비어 있어 일일 배치도 요약하지 않는 글
 REASON_SUMMARY_FAILED = "summary_failed"              # 요약 실패 (API 오류 등)
-REASON_NON_KOREAN = "non_korean"                      # RESUMMARIZE_MAX_ATTEMPTS 번 모두 한국어가 아닌 결과
+REASON_NON_KOREAN = "non_korean"                      # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과가 한국어가 아님
+REASON_MIXED_SCRIPT = "mixed_script"                  # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 다른 문자가 섞임
 REASON_CHECK_FAILED = "check_failed"                  # 세 필드 외의 값이나 키가 바뀌는 결과
 
 # 가나(히라가나·가타카나·가타카나 음성 확장·반각 가타카나), 일본어 반복 부호(々〆), 한자(CJK 통합 한자·확장 A·호환 한자)
@@ -819,6 +822,179 @@ def looks_non_korean(text: str) -> bool:
 def non_korean_fields(post: dict) -> list:
     """요약 필드 중 값이 한국어가 아닌 것으로 보이는 필드 이름 (looks_non_korean)"""
     return [name for name in SUMMARY_FIELDS if name in post and looks_non_korean(post[name])]
+
+
+# --- 한국어 결과 안에 다른 문자가 섞인 단어 (find_mixed_script) ---
+# 링크는 세지 않는다. (#태그·@계정은 센다: 번역한 #태그 안에서도 깨진다. 예: "#라피ダス")
+_MIXED_SCRIPT_EXCLUDE_PATTERN = re.compile(r"https?://\S+")
+# 인용·병기로 보는 구간: 괄호(소·대·전각)와 「」『』【】〈〉《》, 따옴표 “” ‘’ '' "" (같은 줄 안, 중첩은 안쪽만)
+_MIXED_SCRIPT_QUOTED_PATTERN = re.compile(
+    r"\([^()\n]*\)|（[^（）\n]*）|\[[^\[\]\n]*\]|「[^「」]*」|『[^『』]*』|【[^【】]*】|〈[^〈〉]*〉|《[^《》]*》"
+    r"|“[^“”]*”|‘[^‘’]*’|'[^'\n]*'|\"[^\"\n]*\"")
+# 수를 나타내는 한글 바로 뒤의 단위는 정상 표기로 본다 ("수십nm", "수백μm")
+_MIXED_SCRIPT_NUMBER_WORDS = "십백천만억조몇"
+_MIXED_SCRIPT_UNITS = {"nm", "um", "μm", "mm", "cm", "km", "m", "mg", "kg", "g", "ms", "μs", "ns", "s",
+                       "kHz", "mA", "mV", "mW", "kW", "kWh", "mAh", "ppm", "ppb"}
+
+
+def _char_script(ch: str):
+    """
+    글자의 문자 체계: "hangul", "latin", "han", "kana", "greek" 또는 유니코드 이름의 첫 단어(예: "THAI", "ARABIC").
+    글자가 아니면(str.isalpha() 가 아님) None. 전각·반각·호환 문자는 NFKC 로 바꿔 본다 (ｱ -> 가나, µ(MICRO SIGN) -> 그리스 문자).
+    수정자 글자(MODIFIER LETTER ...)는 문자 체계를 정할 수 없어 글자로 세지 않는다.
+    """
+    if not ch.isalpha():
+        return None
+    norm = unicodedata.normalize("NFKC", ch)[:1] or ch
+    if norm.isascii():
+        return "latin"
+    name = unicodedata.name(norm, "")
+    if not name:
+        return "UNKNOWN"
+    if name.startswith("MODIFIER LETTER"):
+        return None
+    if name.startswith("HANGUL"):
+        return "hangul"
+    if "LATIN" in name:
+        return "latin"
+    if name.startswith("GREEK"):
+        return "greek"
+    if name.startswith(("CJK", "IDEOGRAPHIC")):          # 한자, 々〆
+        return "han"
+    if name.startswith(("HIRAGANA", "KATAKANA")):        # 반각 가타카나·장음 부호(ー) 포함
+        return "kana"
+    return name.split()[0]
+
+
+def _script_runs(text: str) -> list:
+    """같은 문자 체계 글자가 이어진 구간 목록 [(문자 체계, 시작, 끝)]. 글자가 아닌 문자는 구간을 끊는다"""
+    runs = []
+    index = 0
+    while index < len(text):
+        script = _char_script(text[index])
+        if script is None:
+            index += 1
+            continue
+        end = index + 1
+        while end < len(text) and _char_script(text[end]) == script:
+            end += 1
+        runs.append((script, index, end))
+        index = end
+    return runs
+
+
+def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scripts: set, quoted: list):
+    """runs[k] 구간이 깨진 것으로 보이면 사유, 아니면 None (find_mixed_script 의 규칙)"""
+    script, start, end = runs[k]
+    frag = text[start:end]
+    after_hangul = k > 0 and runs[k - 1][2] == start and runs[k - 1][0] == "hangul"
+    before_hangul = k + 1 < len(runs) and runs[k + 1][1] == end and runs[k + 1][0] == "hangul"
+    in_quote = any(quoted[start:end])
+    if after_hangul and text[start - 1] in _MIXED_SCRIPT_NUMBER_WORDS and script in ("latin", "greek"):
+        unit = re.match(r"[^\W\d_]+", text[start:]).group(0)
+        if unit in _MIXED_SCRIPT_UNITS or unicodedata.normalize("NFKC", unit) in _MIXED_SCRIPT_UNITS:
+            return None
+    if script == "latin":
+        if after_hangul and frag[0].islower():
+            return "한글 바로 뒤의 로마자 소문자"
+        # 소문자로만 된 낱말 + 조사 (예: "iwate현", "dispositivi의"). 숫자·로마자·링크 뒤(HBM3e를, pse.is/8kafyz에서)와
+        # 원문에 있는 낱말(neocloud들, capex가), 대문자가 섞인 낱말(iPhone을, xAI가)은 정상으로 본다
+        preceded = start > 0 and (text[start - 1].isalnum() or text[start - 1] in "./-_")
+        if before_hangul and len(frag) >= 2 and frag.islower() and not preceded and frag not in source:
+            return "원문에 없는 로마자 소문자 낱말"
+        return None
+    if script == "greek":
+        # 숫자·공백 뒤의 단위·기호(900µm, 50Ω, 1α)는 정상. 한글 바로 뒤에 붙은 것만 본다 (예: "인τρα토")
+        return "한글 바로 뒤의 그리스 문자" if after_hangul else None
+    if script == "kana":
+        if after_hangul:
+            return "한글 바로 뒤의 가나"
+        if "kana" not in source_scripts:
+            return "원문에 가나가 없는데 결과에 가나"
+        # 원문에 가나가 있으면 인용·괄호 안의 원문 표기('はる'로)와, 원문에 있는 이름 바로 뒤의 조사(情ポヨ가)만 정상으로 본다.
+        # 이름은 이어진 한자·가나를 한 낱말로 원문과 대조한다. 조사 없이 남은 가나("플라즈마 チャンバー(...)")는 번역하지 않은 것
+        if in_quote:
+            return None
+        first, last = k, k
+        while first > 0 and runs[first - 1][2] == runs[first][1] and runs[first - 1][0] in ("han", "kana"):
+            first -= 1
+        while last + 1 < len(runs) and runs[last + 1][1] == runs[last][2] and runs[last + 1][0] in ("han", "kana"):
+            last += 1
+        if before_hangul and text[runs[first][1]:runs[last][2]] in source:
+            return None
+        return "인용·괄호 밖에 남은 가나"
+    if script == "han":
+        # 한글 바로 뒤의 한자는 원문에 있는 한자어여도 깨진 것으로 본다 (예: "신고베電機로의", 한자 병기는 "대(對)" 처럼 괄호 안)
+        if after_hangul:
+            return "한글 바로 뒤의 한자"
+        # 한 글자 약칭(中 AMEC)과 괄호·따옴표 안의 병기·인용(자오하이쥔(赵海军))은 정상.
+        # 원문에 있는 한자어를 괄호 밖에 그대로 둔 것(工場(공장)이)은 원문 표기로 보고 통과시킨다
+        if end - start >= 2 and not in_quote and frag not in source:
+            return "원문에 없는 한자어"
+        return None
+    # 한글·로마자·한자·가나·그리스 문자가 아닌 문자(태국·아랍·키릴·히브리 문자 등)는 원문에 없으면 깨진 것으로 본다
+    if script not in source_scripts:
+        return f"원문에 없는 문자({script})"
+    if after_hangul or before_hangul:
+        return f"한글에 붙은 문자({script})"
+    return None
+
+
+def find_mixed_script(text: str, source: str) -> list:
+    """
+    한국어 결과 값에서 단어 일부가 다른 문자로 깨진 곳을 찾습니다. (예: "도쿄일렉ตร론", "블룸버グ", "전자显미경", "이wate가")
+    looks_non_korean 은 값 전체의 비율만 보므로 이런 값을 통과시킨다. resummarize 가 지정한 글에만 쓴다. (일일 배치는 쓰지 않는다)
+    원문(source)과 대조하며, 링크(http(s)://)는 값과 원문 모두에서 뺀다. 2026-12 저장된 값 2,249건에서 측정해 정한 규칙:
+      - 한글·로마자·한자·가나·그리스 문자가 아닌 문자(태국·아랍·키릴·히브리 문자 등)가 원문에 없음. 원문에 있어도 한글에 붙으면 걸린다
+      - 가나: 한글 바로 뒤, 원문에 가나가 없음, 또는 인용·괄호 밖에 남은 가나(원문에 있는 이름 + 조사는 정상)
+      - 한자: 한글 바로 뒤, 또는 원문에 없는 2자 이상의 한자어가 괄호·따옴표 밖에 있음
+      - 로마자: 한글 바로 뒤의 소문자(네ocloud들은), 원문에 없는 소문자 낱말 + 조사(iwate현). 대문자와 한글의 결합(SK하이닉스)은 정상
+      - 그리스 문자: 한글 바로 뒤 (숫자 뒤 단위 900µm 는 정상)
+      - 수를 나타내는 한글 뒤의 단위(수십nm)는 정상
+    애매한 표기(번역하지 않은 소문자 낱말 등)는 걸리는 쪽으로 정했다. 걸리면 다시 요약하고, 끝내 걸리면 기존 값을 두고
+    실패로 남겨 사람이 확인하지만, 놓치면 깨진 값을 그대로 쓰게 되기 때문이다. (looks_non_korean 과 같은 이유)
+    :return: 걸린 곳 설명 목록 ("'ตร' (도쿄일렉ตร론의): 원문에 없는 문자(THAI)"). 같은 설명은 한 번만. 없으면 []
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    value = _MIXED_SCRIPT_EXCLUDE_PATTERN.sub(" ", text)
+    source = _MIXED_SCRIPT_EXCLUDE_PATTERN.sub(" ", source if isinstance(source, str) else "")
+    source_scripts = {_char_script(ch) for ch in source} - {None}
+    quoted = [False] * len(value)
+    for match in _MIXED_SCRIPT_QUOTED_PATTERN.finditer(value):
+        quoted[match.start():match.end()] = [True] * (match.end() - match.start())
+    runs = _script_runs(value)
+    findings = []
+    for k, (script, start, end) in enumerate(runs):
+        if script == "hangul":
+            continue
+        reason = _mixed_script_reason(value, runs, k, source, source_scripts, quoted)
+        if reason is None:
+            continue
+        word_start, word_end = start, end
+        while word_start > 0 and not value[word_start - 1].isspace():
+            word_start -= 1
+        while word_end < len(value) and not value[word_end].isspace():
+            word_end += 1
+        word = value[word_start:word_end]
+        if len(word) > 30:
+            word = word[:30] + "…"
+        finding = f"'{value[start:end]}' ({word}): {reason}"
+        if finding not in findings:
+            findings.append(finding)
+    return findings
+
+
+def mixed_script_fields(post: dict) -> dict:
+    """요약 필드 중 다른 문자가 섞인 필드와 걸린 곳 {필드 이름: find_mixed_script 결과}. 원문은 post 의 text"""
+    source = post.get("text")
+    fields = {}
+    for name in SUMMARY_FIELDS:
+        if name in post:
+            findings = find_mixed_script(post[name], source)
+            if findings:
+                fields[name] = findings
+    return fields
 
 
 def summary_values(post: dict) -> dict:
@@ -887,7 +1063,7 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
     """
     updated 가 original 에서 changed 항목의 요약 필드(translated_text, title, summary) 값만 바뀐 것인지 확인합니다.
     changed 에 든 항목: url 이 original 안에서 하나뿐이고, 한국어 원문이 아니며, 요약 필드가 하나 이상 있고,
-                       키와 키 순서가 같고, 요약 필드는 모두 쓸 수 있는 한국어 값이며, 나머지 값은 그대로.
+                       키와 키 순서가 같고, 요약 필드는 모두 쓸 수 있는 한국어 값이며(다른 문자가 섞이지 않음), 나머지 값은 그대로.
     나머지 항목: 원본과 같음
     :return: (통과 여부, 실패 사유)
     """
@@ -914,6 +1090,9 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
                         return False, f"{index}번 게시글의 {key} 가 실패 문구이거나 비어 있음"
                     if looks_non_korean(value):
                         return False, f"{index}번 게시글의 {key} 가 한국어가 아님"
+                    findings = find_mixed_script(value, before.get("text"))
+                    if findings:
+                        return False, f"{index}번 게시글의 {key} 에 다른 문자가 섞임 ({'; '.join(findings)})"
                 elif after[key] != before[key]:
                     return False, f"{index}번 게시글의 {key} 가 바뀜 (요약 필드가 아님)"
         elif after != before or list(after) != list(before):
@@ -924,22 +1103,31 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
 def resummarize_post(post: dict, stats) -> tuple:
     """
     게시글 1건을 저장된 값을 재사용하지 않고 다시 요약합니다. (summarize_post, reuse 없음)
-    결과의 요약 필드 중 하나라도 한국어가 아니면(non_korean_fields) 처음부터 다시 요약하며, 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다.
+    결과의 요약 필드 중 하나라도 한국어가 아니거나(non_korean_fields) 다른 문자가 섞였으면(mixed_script_fields)
+    처음부터 다시 요약하며, 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다. 둘 다면 한국어가 아닌 것으로 본다.
     요약 자체가 실패하면(API 오류 등) 다시 시도하지 않습니다. (call_gemini_api 가 이미 재시도한다)
-    :return: (결과 또는 None, 시도 횟수, 실패 사유 또는 None, 마지막으로 거절한 결과의 요약 필드 값 또는 None)
+    :return: (결과 또는 None, 시도 횟수, 실패 사유 또는 None, 마지막으로 거절한 결과의 요약 필드 값 또는 None,
+              마지막 결과에서 다른 문자가 섞인 곳 {필드 이름: 걸린 곳 목록} 또는 None (사유가 mixed_script 일 때만))
     """
     post_url = post.get("url")
-    rejected = None
+    rejected, reason, mixed = None, None, None
     for attempt in range(1, RESUMMARIZE_MAX_ATTEMPTS + 1):
         result = summarize_post(post, stats)
         if result is None:
-            return None, attempt, REASON_SUMMARY_FAILED, None
+            return None, attempt, REASON_SUMMARY_FAILED, None, None
         bad_fields = non_korean_fields(result)
-        if not bad_fields:
-            return result, attempt, None, None
+        mixed = None if bad_fields else mixed_script_fields(result)
+        if not bad_fields and not mixed:
+            return result, attempt, None, None, None
         rejected = summary_values(result)
-        logger.warning(f"  한국어가 아닌 결과 ({', '.join(bad_fields)}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
-    return None, RESUMMARIZE_MAX_ATTEMPTS, REASON_NON_KOREAN, rejected
+        if bad_fields:
+            reason = REASON_NON_KOREAN
+            logger.warning(f"  한국어가 아닌 결과 ({', '.join(bad_fields)}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
+        else:
+            reason = REASON_MIXED_SCRIPT
+            detail = ", ".join(f"{name}: {'; '.join(findings)}" for name, findings in mixed.items())
+            logger.warning(f"  다른 문자가 섞인 결과 ({detail}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
+    return None, RESUMMARIZE_MAX_ATTEMPTS, reason, rejected, (mixed or None)
 
 
 def run_resummarize(store, targets: list, execute: bool = False, stop_requested=lambda: False,
@@ -949,7 +1137,7 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
     - 오래된 일자부터, 일자 안에서는 대상 목록 순서대로 처리한다. 바뀌는 것은 요약 필드 값뿐이고 다른 값·항목 순서·키 순서는 그대로.
     - 처리 제외 일자(UTC 오늘·어제)는 읽지 않는다. 누적 파일이 없거나 형식이 잘못됐거나, url 이 없거나 겹치거나,
       한국어 원문이거나, 요약할 필드가 없는 대상은 실패(summary.failed)로 남긴다.
-    - 요약 실패·한국어가 아닌 결과(RESUMMARIZE_MAX_ATTEMPTS 번)·게시글 단위 검사 실패는 쓰지 않고 기존 값을 둔다.
+    - 요약 실패·한국어가 아니거나 다른 문자가 섞인 결과(RESUMMARIZE_MAX_ATTEMPTS 번)·게시글 단위 검사 실패는 쓰지 않고 기존 값을 둔다.
       같은 일자의 다른 대상은 그대로 반영한다.
     - execute=False 이면 Gemini 를 부르지 않고 찾은 대상과 예상 호출 수만 센다. (중단 규칙 미적용)
     - 중단 규칙(StopRules)에 걸리면 그 일자에서 완성한 게시글까지 반영하고 끝낸다. 남은 대상은 summary.pending 에 남긴다.
@@ -1027,7 +1215,7 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
                 break
             post = agg.posts[index]
             stats = Counter()
-            result, attempts, reason, rejected = resummarize_post(post, stats)
+            result, attempts, reason, rejected, mixed = resummarize_post(post, stats)
             summary.gemini_calls += stats["gemini_calls"]
             retries += attempts - 1
             if result is not None:
@@ -1042,6 +1230,8 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
                         "old": summary_values(post)}
                 if rejected is not None:
                     item["rejected"] = rejected
+                if reason == REASON_MIXED_SCRIPT and mixed:
+                    item["mixed_script"] = mixed      # 어떤 글자가 걸렸는지 (실행 보고서)
                 summary.failed.append(item)
                 logger.warning(f"[{ymd}] 다시 요약하지 못해 기존 값을 둡니다 ({reason}): {target_url}")
                 if rules.record_failure():
@@ -1073,10 +1263,10 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
     log_run_end("resummarize", execute, summary,
                 f"대상 {totals['targets']}건, 찾음 {totals['found']}건, 처리할 수 없음 {totals['unresolved']}건"
                 + (f", 예상 Gemini 호출 {totals['expected_calls']}회 "
-                   f"(한국어가 아닌 결과로 다시 시도하면 최대 {totals['expected_calls'] * RESUMMARIZE_MAX_ATTEMPTS}회)"
+                   f"(한국어가 아니거나 다른 문자가 섞인 결과로 다시 시도하면 최대 {totals['expected_calls'] * RESUMMARIZE_MAX_ATTEMPTS}회)"
                    if not execute else
                    f", 교체 {totals['replaced']}건, 실패 {totals['failed']}건, "
-                   f"한국어가 아니어서 다시 시도 {totals['retries']}회"))
+                   f"한국어가 아니거나 다른 문자가 섞여 다시 시도 {totals['retries']}회"))
     for item in summary.failed:
         logger.warning(f"  처리하지 못한 대상 [{item['date']}] {item['url']} ({item['reason']})")
     if summary.pending:
