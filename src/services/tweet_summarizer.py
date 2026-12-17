@@ -356,6 +356,22 @@ def is_korean_text(text: str) -> bool:
     korean_cnt = sum(1 for ch in letters if '가' <= ch <= '힣')
     return korean_cnt / len(letters) >= KOREAN_TEXT_MIN_RATIO
 
+# 번역·제목·요약 프롬프트에 공통으로 넣는 언어 지시.
+# 원문은 영어만이 아니라 일본어 등일 수 있어, 원문을 "English text" 라고 부르지 않고 결과를 한국어로만 쓰게 한다.
+# 원문 앞의 지시문 안(KOREAN_ONLY_INSTRUCTION)과 원문 뒤(KOREAN_ONLY_REMINDER)에 함께 넣는다.
+# 시험(2026-12)에서 지시문 안에만 넣으면 일본어 원문의 제목이 여전히 일본어로 나오는 경우가 많았고(6건 중 3~4건),
+# 원문 뒤에도 넣었을 때 일본어 원문의 제목·요약이 모두 한국어로 나왔다.
+KOREAN_ONLY_INSTRUCTION = "Write only in Korean (Hangul), never in the original language of the text."
+KOREAN_ONLY_REMINDER = "Answer only in Korean, never in the original language of the text."
+# 원문이 한국어일 때(제목·요약만 요청)의 언어 지시. 위 문장의 "원문의 언어로 쓰지 말라"는
+# "한국어로 쓰라"와 모순되므로 뺀다. 비한국어 원문의 프롬프트는 시험한 문안 그대로 위 문장을 쓴다.
+KOREAN_SOURCE_INSTRUCTION = "Write only in Korean (Hangul)."
+KOREAN_SOURCE_REMINDER = "Answer only in Korean."
+
+def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER) -> str:
+    """프롬프트 끝에 붙는 원문 부분: --- 로 감싼 원문과 그 뒤의 언어 지시"""
+    return f"\n\n---\n{original_text}\n---\n{reminder}"
+
 def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None):
     """
     JSON 파일을 읽고, 각 게시물을 처리한 후, summarized_posts 리스트에 추가
@@ -413,6 +429,9 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
 
         # 생성할 필드와 프롬프트 (Gemini API 는 이 순서대로 호출한다)
         field_prompts = []
+        # 제목·요약 프롬프트의 언어 지시 (한국어 원문에는 "원문의 언어로 쓰지 말라"를 넣지 않는다)
+        language_instruction = KOREAN_SOURCE_INSTRUCTION if is_korean else KOREAN_ONLY_INSTRUCTION
+        language_reminder = KOREAN_SOURCE_REMINDER if is_korean else KOREAN_ONLY_REMINDER
 
         if text_len >= 250:
             if is_korean:
@@ -420,20 +439,23 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
             else:
                 logger.info(f"  - 내용 길이({text_len}) >= 250. 번역 및 타이틀 & 요약을 생성 진행합니다.")
                 translation_prompt = (
-                    f"Translate the following English text to Korean. "
+                    f"Translate the following text into Korean. {KOREAN_ONLY_INSTRUCTION} "
                     f"Provide only the Korean translation itself, "
-                    f"without any introductory sentence, notes, explanations, or separator lines.\n\n"
-                    f"---\n{original_text}\n---")
+                    f"without any introductory sentence, notes, explanations, or separator lines."
+                    f"{_wrap_original_text(original_text)}")
                 field_prompts.append(('translated_text', translation_prompt))
 
-            title_prompt = (f"Create a concise and representative title in Korean for the following English text. "
-                            f"Provide only the title text without any quotation marks or extra words.\n\n---\n{original_text}\n---")
+            title_prompt = (
+                f"Create a concise and representative title in Korean for the following text. {language_instruction} "
+                f"Provide only the title text without any quotation marks or extra words."
+                f"{_wrap_original_text(original_text, language_reminder)}")
             field_prompts.append(('title', title_prompt))
 
             summary_prompt = (
-                f"Summarize the following English text into a 3-point bullet list in most natural and modern Korean. "
-                f"Do not provide any other explanations or the original English text.:\n\n"
-                f"---\n{original_text}\n---")
+                f"Summarize the following text into a 3-point bullet list in most natural and modern Korean. "
+                f"{language_instruction} "
+                f"Do not provide any other explanations or the original text.:"
+                f"{_wrap_original_text(original_text, language_reminder)}")
             field_prompts.append(('summary', summary_prompt))
 
         elif 15 <= text_len < 250:
@@ -441,9 +463,13 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 logger.info(f"  - 내용 길이({text_len}) < 250. 한국어 원문이라 번역을 생략합니다.")
             else:
                 logger.info(f"  - 내용 길이({text_len}) < 250. 번역만 진행합니다.")
+                # 한 문장으로 만들라고 하면 여러 문장·링크 안내가 빠지므로 모든 문장을 옮기게 하고,
+                # 번역 후보를 여러 개 나열하지 않도록 번역문 하나만 요청한다.
                 translation_prompt = (
-                    f"Translate the following English text into a single, most natural and modern Korean sentence. "
-                    f"Do not provide any other options or labels.:\n\n---\n{original_text}\n---")
+                    f"Translate the following text into most natural and modern Korean. {KOREAN_ONLY_INSTRUCTION} "
+                    f"Translate every sentence without omitting any, and provide only one translation "
+                    f"without any other options or labels.:"
+                    f"{_wrap_original_text(original_text)}")
                 field_prompts.append(('translated_text', translation_prompt))
 
         else:

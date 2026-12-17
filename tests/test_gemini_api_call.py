@@ -41,8 +41,11 @@ def test_call_gemini_api():
 @pytest.mark.skip('need API KEY')
 def test_translate_call_gemini_api():
     original_text = "xAI $200bn valuation ? It can be bigger than Tesla at this rate."
-    translation_prompt = (f"Translate the following English text into a single, most natural and modern Korean sentence. "
-                          f"Do not provide any other options or labels.:\n\n---\n{original_text}\n---")
+    translation_prompt = (f"Translate the following text into most natural and modern Korean. "
+                          f"Write only in Korean (Hangul), never in the original language of the text. "
+                          f"Translate every sentence without omitting any, and provide only one translation "
+                          f"without any other options or labels.:\n\n---\n{original_text}\n---\n"
+                          f"Answer only in Korean, never in the original language of the text.")
     response = client.models.generate_content(
         model=model_name,
         contents=translation_prompt,
@@ -57,9 +60,11 @@ def test_translate_call_gemini_api():
 def test_summary_call_gemini_api():
     original_text = "$NVDA China restart faces production obstacles reported by Reuters, citing The Information The U.S. government's April ban on sales of the H20 chips had forced Nvidia to void customer orders and cancel manufacturing capacity it had booked at $TSM, said the report in tech publication The Information, citing two people with knowledge of the matter. TSMC had shifted its H20 production lines to produce other chips for other customers, and manufacturing new chips from scratch could take nine months, Nvidia CEO Jensen Huang said at a media event in Beijing this week, according to the report. The report also said Nvidia did not plan to restart production, without citing any sources or giving details. *any surprise here?"
     summary_prompt = (
-        f"Summarize the following English text into a 3-point bullet list in most natural and modern Korean. "
-        f"Do not provide any other explanations or the original English text.:\n\n"
-        f"---\n{original_text}\n---")
+        f"Summarize the following text into a 3-point bullet list in most natural and modern Korean. "
+        f"Write only in Korean (Hangul), never in the original language of the text. "
+        f"Do not provide any other explanations or the original text.:\n\n"
+        f"---\n{original_text}\n---\n"
+        f"Answer only in Korean, never in the original language of the text.")
 
     response = client.models.generate_content(
         model=model_name,
