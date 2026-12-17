@@ -8,6 +8,8 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
   fix-korean   : 한국어 게시글의 translated_text 를 빈 문자열("")로 바꿉니다. (Gemini 호출 없음)
   retry-errors : 번역·제목·요약 중 API 실패 문구(Error during API call.)가 든 값만 다시 요약해 채웁니다.
   summarize    : {user}_posts.json 에 있고 같은 일자 누적 파일에 없는 게시글을 요약해 누적 파일 끝에 추가합니다.
+  resummarize  : 대상 파일(한 줄에 "yyyymmdd url")로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해
+                 그 자리의 translated_text·title·summary 를 바꿉니다. 한국어가 아닌 결과는 쓰지 않습니다.
 
 요약은 일일 배치와 같은 tweet_summarizer.process_posts() 로 합니다. 프롬프트와 길이 기준은 이 파일에 두지 않습니다.
 
@@ -22,6 +24,7 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
 GCS 접근은 실행 환경(GCP VM)의 서비스 계정을 씁니다. Gemini API 키는 tweet_summarizer 가 config.json 에서 읽습니다.
 """
 import os
+import re
 import sys
 import site
 import json
@@ -80,6 +83,8 @@ RESULT_PREVIEW = "preview"
 RESULT_NO_TARGET = "no_target"
 RESULT_NO_CHANGE = "no_change"   # --execute 에서 대상은 있었지만 성공한 게시글이 없어 쓰지 않음
 RESULT_BAD_FILE = "bad_file"
+RESULT_EXCLUDED = "excluded"     # (resummarize) 처리 제외 일자(UTC 오늘·어제)라 읽지 않음
+RESULT_NO_AGG_FILE = "no_agg_file"  # (resummarize) 대상 일자에 누적 파일이 없음
 
 
 # ============================================================
@@ -97,6 +102,7 @@ class RunSummary:
     changed: list = field(default_factory=list)               # 바꾸거나 추가해 올린 게시글 {"date", "url", ...}
     failed: list = field(default_factory=list)                # 요약에 실패한 게시글 {"date", "url", ...}
     bad_files: list = field(default_factory=list)             # 형식이 잘못돼 건너뛴 파일 {"date", "file", "reason"}
+    pending: list = field(default_factory=list)               # (resummarize) 중단돼 처리하지 않은 대상 {"date", "url"}
     gemini_calls: int = 0
 
 
@@ -760,10 +766,330 @@ def run_summarize(store, dates: list, usernames, execute: bool = False, stop_req
 
 
 # ============================================================
+# ④ resummarize
+# ============================================================
+
+# 결과가 한국어가 아닐 때 그 게시글을 요약하는 최대 횟수 (처음 포함).
+# 고친 프롬프트로도 일본어 짧은 글은 가끔 일본어로 나온다. (2026-12 시험에서 39회 중 3회)
+RESUMMARIZE_MAX_ATTEMPTS = 3
+
+# 대상을 처리하지 못한 사유 (summary.failed 의 reason)
+REASON_EXCLUDED_DATE = "excluded_date"                # UTC 오늘·어제 (일일 배치가 쓰는 중일 수 있음)
+REASON_NO_AGG_FILE = "no_agg_file"                    # 그 일자에 누적 파일이 없음
+REASON_BAD_AGG_FILE = "bad_agg_file"                  # 누적 파일 형식이 잘못됨
+REASON_NOT_FOUND = "not_found"                        # 누적 파일에 url 이 없음
+REASON_DUPLICATE_URL = "duplicate_url"                # 누적 파일에 같은 url 이 둘 이상 (어느 것을 바꿀지 정할 수 없음)
+REASON_KOREAN_POST = "korean_post"                    # 한국어 원문 (번역하지 않는 글. 한국어 정리는 fix-korean 이 맡는다)
+REASON_NOTHING_TO_SUMMARIZE = "nothing_to_summarize"  # 원문이 15자 미만이거나 비어 있어 일일 배치도 요약하지 않는 글
+REASON_SUMMARY_FAILED = "summary_failed"              # 요약 실패 (API 오류 등)
+REASON_NON_KOREAN = "non_korean"                      # RESUMMARIZE_MAX_ATTEMPTS 번 모두 한국어가 아닌 결과
+REASON_CHECK_FAILED = "check_failed"                  # 세 필드 외의 값이나 키가 바뀌는 결과
+
+# 가나(히라가나·가타카나·가타카나 음성 확장·반각 가타카나), 일본어 반복 부호(々〆), 한자(CJK 통합 한자·확장 A·호환 한자)
+_KANA_KANJI_PATTERN = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f\u3005\u3006\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+# 한글 음절과 호환 자모 (ㅋㅋ 처럼 자모만 쓴 표현도 한글로 센다)
+_HANGUL_PATTERN = re.compile(r"[\uac00-\ud7a3\u3131-\u318e]")
+
+
+def looks_non_korean(text: str) -> bool:
+    """
+    요약 결과 값이 한국어가 아닌 것으로 보이는지 판정합니다.
+    URL·@계정·#태그·$티커를 지운 나머지(tweet_summarizer.is_korean_text 와 같은 제외 규칙)에서 글자(str.isalpha())만 셉니다.
+      - 가나·한자가 한글보다 많으면 한국어가 아님 (일본어·중국어로 나온 결과)
+      - 한글이 하나도 없는데 글자가 있으면 한국어가 아님 (번역하지 않은 영어 등)
+      - 숫자·기호·링크·@·#·$티커뿐이면 번역할 글자가 없으므로 통과
+    한국어 문장 안에 일본어 표기를 인용한 결과('原'은 'はる'로 읽는다)는 한글이 더 많아 통과합니다.
+    가나·한자와 한글 수가 같으면 통과로 봅니다. (인용이 많은 정상 번역을 막지 않도록)
+
+    원문이 고유명사뿐이라 한글 없는 결과가 맞을 수 있는 경우(예: "NVIDIA GTC 2026")도 한국어가 아닌 것으로 봅니다.
+    결과 값만으로는 번역하지 않은 영어 문장과 구별할 수 없기 때문입니다. 이 판정은 resummarize 가 지정한 몇 건에만 쓰므로,
+    잘못 걸리면 기존 값을 그대로 두고 실패로 남겨(실행 보고서의 rejected) 사람이 확인하면 되지만,
+    놓치면 고치려던 것과 같은 잘못된 값을 다시 쓰게 됩니다. 그래서 놓치지 않는 쪽을 택합니다. (일일 배치는 이 판정을 쓰지 않는다)
+    """
+    if not isinstance(text, str):
+        return False
+    letters = [ch for ch in tweet_summarizer._KOREAN_RATIO_EXCLUDE_PATTERN.sub("", text) if ch.isalpha()]
+    hangul_cnt = sum(1 for ch in letters if _HANGUL_PATTERN.match(ch))
+    kana_kanji_cnt = sum(1 for ch in letters if _KANA_KANJI_PATTERN.match(ch))
+    if kana_kanji_cnt > hangul_cnt:
+        return True
+    return hangul_cnt == 0 and len(letters) > 0
+
+
+def non_korean_fields(post: dict) -> list:
+    """요약 필드 중 값이 한국어가 아닌 것으로 보이는 필드 이름 (looks_non_korean)"""
+    return [name for name in SUMMARY_FIELDS if name in post and looks_non_korean(post[name])]
+
+
+def summary_values(post: dict) -> dict:
+    """게시글에 있는 요약 필드 값 (실행 보고서에 이전 값·새 값으로 남긴다)"""
+    return {name: post[name] for name in SUMMARY_FIELDS if name in post}
+
+
+def parse_targets(lines) -> list:
+    """
+    대상 파일 내용(줄 목록)을 (일자, url) 목록으로 읽습니다. 파일에 처음 나온 순서이며 같은 (일자, url) 은 한 번만 넣습니다.
+    한 줄은 "yyyymmdd url" (공백으로 구분) 이고, 빈 줄과 # 으로 시작하는 줄(앞 공백 무시)은 건너뜁니다.
+    :raise ValueError: 형식이 틀린 줄이 있거나 대상이 0개
+    """
+    targets, seen = [], set()
+    for line_no, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) != 2:
+            raise ValueError(f"{line_no}번째 줄이 'yyyymmdd url' 형식이 아닙니다: {stripped}")
+        ymd, target_url = parts
+        try:
+            if not re.fullmatch(r"\d{8}", ymd):
+                raise ValueError(ymd)
+            parse_ymd(ymd)
+        except ValueError:
+            raise ValueError(f"{line_no}번째 줄의 일자가 잘못됐습니다 (yyyymmdd): {ymd}")
+        if not target_url.startswith(("https://", "http://")):
+            raise ValueError(f"{line_no}번째 줄의 url 이 http(s):// 로 시작하지 않습니다: {target_url}")
+        if (ymd, target_url) in seen:
+            continue
+        seen.add((ymd, target_url))
+        targets.append((ymd, target_url))
+    if not targets:
+        raise ValueError("대상이 없습니다 (빈 줄과 # 주석만 있음)")
+    return targets
+
+
+def read_targets_file(path: str) -> list:
+    """
+    대상 파일을 읽어 (일자, url) 목록을 돌려줍니다. (parse_targets)
+    :raise OSError: 파일을 읽지 못함
+    :raise ValueError: 형식 오류, 대상 0개, UTF-8 이 아님
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        return parse_targets(f.read().splitlines())
+
+
+def find_target_index(agg_posts: list, target_url: str) -> tuple:
+    """
+    누적 파일에서 url 이 같은 항목을 찾습니다.
+    :return: (인덱스, None) 또는 (None, 사유). 없음·중복·한국어 원문은 사유를 돌려준다
+    """
+    indices = [index for index, post in enumerate(agg_posts) if post.get("url") == target_url]
+    if not indices:
+        return None, REASON_NOT_FOUND
+    if len(indices) > 1:
+        return None, REASON_DUPLICATE_URL
+    if is_korean_post(agg_posts[indices[0]]):
+        return None, REASON_KOREAN_POST
+    return indices[0], None
+
+
+def check_only_fields_resummarized(original: list, updated: list, changed: set) -> tuple:
+    """
+    updated 가 original 에서 changed 항목의 요약 필드(translated_text, title, summary) 값만 바뀐 것인지 확인합니다.
+    changed 에 든 항목: url 이 original 안에서 하나뿐이고, 한국어 원문이 아니며, 요약 필드가 하나 이상 있고,
+                       키와 키 순서가 같고, 요약 필드는 모두 쓸 수 있는 한국어 값이며, 나머지 값은 그대로.
+    나머지 항목: 원본과 같음
+    :return: (통과 여부, 실패 사유)
+    """
+    if len(original) != len(updated):
+        return False, f"게시글 수가 다름 ({len(original)} -> {len(updated)})"
+    url_counts = Counter(post.get("url") for post in original)
+    for index, (before, after) in enumerate(zip(original, updated)):
+        if index in changed:
+            before_url = before.get("url")
+            if not isinstance(before_url, str) or not before_url:
+                return False, f"{index}번 게시글에 url 이 없음"
+            if url_counts[before_url] != 1:
+                return False, f"{index}번 게시글의 url 이 누적 파일 안에서 겹침: {before_url}"
+            if is_korean_post(before):
+                return False, f"{index}번 게시글은 한국어 원문임"
+            if not any(name in before for name in SUMMARY_FIELDS):
+                return False, f"{index}번 게시글에 요약 필드가 없음"
+            if list(after) != list(before):
+                return False, f"{index}번 게시글의 키 또는 키 순서가 바뀜"
+            for key in before:
+                if key in SUMMARY_FIELDS:
+                    value = tweet_summarizer._get_reusable_value(after, key)
+                    if value is None:
+                        return False, f"{index}번 게시글의 {key} 가 실패 문구이거나 비어 있음"
+                    if looks_non_korean(value):
+                        return False, f"{index}번 게시글의 {key} 가 한국어가 아님"
+                elif after[key] != before[key]:
+                    return False, f"{index}번 게시글의 {key} 가 바뀜 (요약 필드가 아님)"
+        elif after != before or list(after) != list(before):
+            return False, f"{index}번 게시글이 바뀜 (지정한 대상이 아님)"
+    return True, None
+
+
+def resummarize_post(post: dict, stats) -> tuple:
+    """
+    게시글 1건을 저장된 값을 재사용하지 않고 다시 요약합니다. (summarize_post, reuse 없음)
+    결과의 요약 필드 중 하나라도 한국어가 아니면(non_korean_fields) 처음부터 다시 요약하며, 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다.
+    요약 자체가 실패하면(API 오류 등) 다시 시도하지 않습니다. (call_gemini_api 가 이미 재시도한다)
+    :return: (결과 또는 None, 시도 횟수, 실패 사유 또는 None, 마지막으로 거절한 결과의 요약 필드 값 또는 None)
+    """
+    post_url = post.get("url")
+    rejected = None
+    for attempt in range(1, RESUMMARIZE_MAX_ATTEMPTS + 1):
+        result = summarize_post(post, stats)
+        if result is None:
+            return None, attempt, REASON_SUMMARY_FAILED, None
+        bad_fields = non_korean_fields(result)
+        if not bad_fields:
+            return result, attempt, None, None
+        rejected = summary_values(result)
+        logger.warning(f"  한국어가 아닌 결과 ({', '.join(bad_fields)}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
+    return None, RESUMMARIZE_MAX_ATTEMPTS, REASON_NON_KOREAN, rejected
+
+
+def run_resummarize(store, targets: list, execute: bool = False, stop_requested=lambda: False,
+                    summary: RunSummary = None, today: dt.date = None) -> RunSummary:
+    """
+    대상 (일자, url) 의 게시글만 저장된 값을 재사용하지 않고 다시 요약해 누적 파일의 그 자리에서 바꿉니다.
+    - 오래된 일자부터, 일자 안에서는 대상 목록 순서대로 처리한다. 바뀌는 것은 요약 필드 값뿐이고 다른 값·항목 순서·키 순서는 그대로.
+    - 처리 제외 일자(UTC 오늘·어제)는 읽지 않는다. 누적 파일이 없거나 형식이 잘못됐거나, url 이 없거나 겹치거나,
+      한국어 원문이거나, 요약할 필드가 없는 대상은 실패(summary.failed)로 남긴다.
+    - 요약 실패·한국어가 아닌 결과(RESUMMARIZE_MAX_ATTEMPTS 번)·게시글 단위 검사 실패는 쓰지 않고 기존 값을 둔다.
+      같은 일자의 다른 대상은 그대로 반영한다.
+    - execute=False 이면 Gemini 를 부르지 않고 찾은 대상과 예상 호출 수만 센다. (중단 규칙 미적용)
+    - 중단 규칙(StopRules)에 걸리면 그 일자에서 완성한 게시글까지 반영하고 끝낸다. 남은 대상은 summary.pending 에 남긴다.
+    """
+    summary = summary if summary is not None else RunSummary()
+    rules = StopRules(summary, stop_requested)
+    by_date = {}
+    for ymd, target_url in targets:
+        by_date.setdefault(ymd, [])
+        if target_url not in by_date[ymd]:
+            by_date[ymd].append(target_url)
+    dates = sorted(by_date)
+    allowed_dates = set(select_dates(dates, today=today))
+    logger.info(f"resummarize ({'실행' if execute else '미리보기'}): 대상 {sum(len(urls) for urls in by_date.values())}건, "
+                f"일자 {len(dates)}개 {dates[0] + '~' + dates[-1] if dates else ''}")
+    totals = Counter()
+    done = set()   # 바꿨거나 실패로 남겼거나 미리보기로 확인한 (일자, url)
+
+    def record_unresolved(ymd, target_url, reason):
+        done.add((ymd, target_url))
+        summary.failed.append({"date": ymd, "url": target_url, "reason": reason})
+        logger.error(f"[{ymd}] 처리할 수 없는 대상입니다 ({reason}): {target_url}")
+
+    for ymd in dates:
+        urls = by_date[ymd]
+        if rules.signal_received():
+            break
+        if ymd not in allowed_dates:
+            summary.dates[ymd] = {"targets": len(urls), "unresolved": len(urls), "result": RESULT_EXCLUDED}
+            totals.update(targets=len(urls), unresolved=len(urls))
+            for target_url in urls:
+                record_unresolved(ymd, target_url, REASON_EXCLUDED_DATE)
+            continue
+
+        agg = read_agg_or_skip(store, ymd, summary)
+        if agg is None:
+            bad_file = summary.dates.get(ymd, {}).get("result") == RESULT_BAD_FILE
+            summary.dates[ymd] = {"targets": len(urls), "unresolved": len(urls),
+                                  "result": RESULT_BAD_FILE if bad_file else RESULT_NO_AGG_FILE}
+            totals.update(targets=len(urls), unresolved=len(urls))
+            for target_url in urls:
+                record_unresolved(ymd, target_url, REASON_BAD_AGG_FILE if bad_file else REASON_NO_AGG_FILE)
+            continue
+
+        found = []   # (인덱스, url)
+        expected_calls = 0
+        for target_url in urls:
+            index, reason = find_target_index(agg.posts, target_url)
+            calls = estimate_gemini_calls(agg.posts[index]) if index is not None else 0
+            if index is not None and calls == 0:
+                reason = REASON_NOTHING_TO_SUMMARIZE
+            if reason:
+                record_unresolved(ymd, target_url, reason)
+                continue
+            found.append((index, target_url))
+            expected_calls += calls
+            logger.info(f"[{ymd}] 대상: {target_url} ({index}번 게시글, 예상 Gemini 호출 {calls}회)")
+        row = {"posts": len(agg.posts), "targets": len(urls), "found": len(found),
+               "unresolved": len(urls) - len(found), "expected_calls": expected_calls}
+        summary.dates[ymd] = row
+        totals.update(targets=row["targets"], found=row["found"], unresolved=row["unresolved"],
+                      expected_calls=expected_calls)
+        if not found:
+            row["result"] = RESULT_NO_TARGET
+            continue
+        if not execute:
+            done.update((ymd, target_url) for _, target_url in found)
+            row["result"] = RESULT_PREVIEW
+            continue
+
+        updated = list(agg.posts)
+        changed, changed_items, failed_cnt, retries = set(), [], 0, 0
+        for index, target_url in found:
+            if rules.signal_received():
+                break
+            post = agg.posts[index]
+            stats = Counter()
+            result, attempts, reason, rejected = resummarize_post(post, stats)
+            summary.gemini_calls += stats["gemini_calls"]
+            retries += attempts - 1
+            if result is not None:
+                ok, check_reason = check_only_fields_resummarized([post], [result], {0})
+                if not ok:
+                    logger.error(f"[{ymd}] 요약 필드 외에 다른 값이 바뀌어 쓰지 않습니다: {target_url} ({check_reason})")
+                    result, reason, rejected = None, REASON_CHECK_FAILED, summary_values(result)
+            done.add((ymd, target_url))
+            if result is None:
+                failed_cnt += 1
+                item = {"date": ymd, "url": target_url, "reason": reason, "attempts": attempts,
+                        "old": summary_values(post)}
+                if rejected is not None:
+                    item["rejected"] = rejected
+                summary.failed.append(item)
+                logger.warning(f"[{ymd}] 다시 요약하지 못해 기존 값을 둡니다 ({reason}): {target_url}")
+                if rules.record_failure():
+                    break
+                continue
+            rules.record_success(stats["gemini_calls"])
+            updated[index] = result
+            changed.add(index)
+            changed_items.append({"date": ymd, "url": target_url, "attempts": attempts,
+                                  "old": summary_values(post), "new": summary_values(result)})
+            logger.info(f"[{ymd}] 다시 요약 완료 (시도 {attempts}회): {target_url}")
+
+        row["replaced"], row["failed"], row["retries"] = len(changed), failed_cnt, retries
+        totals.update(replaced=len(changed), failed=failed_cnt, retries=retries)
+        if changed:
+            result = apply_date(store, ymd, agg, updated,
+                                lambda: check_only_fields_resummarized(agg.posts, updated, changed))
+            record_apply_result(summary, ymd, result, changed_items)
+        else:
+            row["result"] = RESULT_NO_CHANGE
+
+        if summary.stop_reason:
+            break
+
+    if summary.stop_reason:
+        summary.pending = [{"date": ymd, "url": target_url}
+                           for ymd in dates for target_url in by_date[ymd] if (ymd, target_url) not in done]
+    finish_summary(summary)
+    log_run_end("resummarize", execute, summary,
+                f"대상 {totals['targets']}건, 찾음 {totals['found']}건, 처리할 수 없음 {totals['unresolved']}건"
+                + (f", 예상 Gemini 호출 {totals['expected_calls']}회 "
+                   f"(한국어가 아닌 결과로 다시 시도하면 최대 {totals['expected_calls'] * RESUMMARIZE_MAX_ATTEMPTS}회)"
+                   if not execute else
+                   f", 교체 {totals['replaced']}건, 실패 {totals['failed']}건, "
+                   f"한국어가 아니어서 다시 시도 {totals['retries']}회"))
+    for item in summary.failed:
+        logger.warning(f"  처리하지 못한 대상 [{item['date']}] {item['url']} ({item['reason']})")
+    if summary.pending:
+        logger.warning(f"  중단돼 처리하지 않은 대상 {len(summary.pending)}건: "
+                       f"{[item['date'] + ' ' + item['url'] for item in summary.pending]}")
+    return summary
+
+
+# ============================================================
 # CLI
 # ============================================================
 
-COMMANDS = ("fix-korean", "retry-errors", "summarize")
+COMMANDS = ("fix-korean", "retry-errors", "summarize", "resummarize")
 
 
 def _ymd_arg(value: str) -> str:
@@ -796,6 +1122,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_summarize)
     p_summarize.add_argument("--usernames", type=_usernames_arg, default=DEFAULT_USERNAMES,
                              help=f"쉼표로 구분한 계정 (기본: {','.join(DEFAULT_USERNAMES)})")
+    # 일자는 대상 파일에서 정해지므로 --start-ymd/--end-ymd 를, 대상을 url 로 지정하므로 --usernames 를 받지 않는다
+    p_resummarize = sub.add_parser("resummarize", help="대상 파일로 지정한 게시글만 다시 요약해 그 자리에서 바꿈")
+    p_resummarize.add_argument("--targets", required=True,
+                               help="대상 파일 (한 줄에 'yyyymmdd url', 빈 줄과 # 으로 시작하는 줄은 무시)")
+    p_resummarize.add_argument("--execute", action="store_true", help="GCS 에 반영 (없으면 미리보기)")
     return parser
 
 
@@ -809,16 +1140,18 @@ def sum_date_rows(rows: dict) -> dict:
     return dict(totals)
 
 
-def write_run_report(args, summary: RunSummary, started_at: dt.datetime) -> str:
+def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets: list = None) -> str:
     """
     실행 보고서를 로컬 {LOCAL_WORK_DIR}/reports/{YYYYmmdd_HHMMSS}_{command}.json 에 씁니다. (GCS 에는 쓰지 않는다)
+    resummarize 는 대상 파일 경로·대상 수·중단돼 처리하지 않은 대상(pending)을 더 남긴다.
+    :param targets: (resummarize) 대상 파일에서 읽은 (일자, url) 목록
     :return: 저장한 경로
     """
     report = {
         "command": args.command,
         "execute": args.execute,
-        "start_ymd": args.start_ymd,
-        "end_ymd": args.end_ymd,
+        "start_ymd": getattr(args, "start_ymd", None),     # resummarize 에는 일자 범위 인자가 없다
+        "end_ymd": getattr(args, "end_ymd", None),
         "usernames": list(args.usernames) if args.command == "summarize" else None,
         "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "finished_at": utc_timestamp(),
@@ -834,6 +1167,10 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime) -> str:
         "changed": summary.changed,
         "dates": summary.dates,
     }
+    if args.command == "resummarize":
+        report["targets_file"] = args.targets
+        report["target_count"] = len(targets) if targets is not None else None
+        report["pending"] = summary.pending
     file_name = f"{started_at.strftime('%Y%m%d_%H%M%S')}_{args.command}.json"
     # save_local_json 의 기본 폴더는 image_urls 보완 배치의 것이므로 반드시 이 배치의 폴더를 넘긴다
     return save_local_json(os.path.join("reports", file_name), report, local_dir=LOCAL_WORK_DIR)
@@ -846,8 +1183,15 @@ def main(argv=None, store=None) -> int:
     """
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.start_ymd and args.end_ymd and args.start_ymd > args.end_ymd:
+    if getattr(args, "start_ymd", None) and getattr(args, "end_ymd", None) and args.start_ymd > args.end_ymd:
         parser.error("--start-ymd 가 --end-ymd 보다 늦습니다.")
+    targets = None
+    if args.command == "resummarize":
+        # 대상 파일 오류는 인자 오류로 거부한다 (저장소를 만들기 전)
+        try:
+            targets = read_targets_file(args.targets)
+        except (OSError, ValueError) as e:
+            parser.error(f"대상 파일을 읽지 못했습니다 ({args.targets}): {e}")
 
     logger.info(f"==== tweet_summary_backfill {args.command} ({'실행' if args.execute else '미리보기'}) ====")
     logger.info(f"args => {vars(args)}")
@@ -862,7 +1206,8 @@ def main(argv=None, store=None) -> int:
 
     try:
         store = store or create_store()
-        dates = select_dates(store.list_agg_dates(), args.start_ymd, args.end_ymd)
+        if args.command != "resummarize":
+            dates = select_dates(store.list_agg_dates(), args.start_ymd, args.end_ymd)
         stop_requested = lambda: stop_flag["stop"]
         previous_handlers = {sig: signal.signal(sig, handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
@@ -870,9 +1215,11 @@ def main(argv=None, store=None) -> int:
                 run_fix_korean(store, dates, execute=args.execute, stop_requested=stop_requested, summary=summary)
             elif args.command == "retry-errors":
                 run_retry_errors(store, dates, execute=args.execute, stop_requested=stop_requested, summary=summary)
-            else:
+            elif args.command == "summarize":
                 run_summarize(store, dates, args.usernames, execute=args.execute,
                               stop_requested=stop_requested, summary=summary)
+            else:
+                run_resummarize(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
@@ -886,7 +1233,7 @@ def main(argv=None, store=None) -> int:
     finally:
         finish_summary(summary)
         try:
-            logger.info(f"실행 보고서: {write_run_report(args, summary, started_at)}")
+            logger.info(f"실행 보고서: {write_run_report(args, summary, started_at, targets)}")
         except Exception:
             logger.error("실행 보고서를 쓰지 못했습니다", exc_info=True)
             summary.exit_code = 1
