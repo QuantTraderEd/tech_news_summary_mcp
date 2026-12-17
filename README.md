@@ -55,6 +55,39 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
 - **산출물**: 로그(`logs/`), 미리보기 결과(`preview/{yyyymmdd}.json`), inventory·pilot 결과는 VM 의 `data/backfill_image_urls/` 에 남습니다. inventory·pilot 결과는 `gs://gcs-private-pjt-data/news_data_backfill/image_urls/` 에도 저장됩니다.
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
+## 과거 트윗 요약 보완 (1회성 배치)
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(`config.json` 의 Gemini API 키 필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
+
+```bash
+./scripts/run_tweet_summary_backfill.sh fix-korean                                       # 미리보기 (GCS 에 쓰지 않음)
+./scripts/run_tweet_summary_backfill.sh fix-korean --execute                             # 반영
+./scripts/run_tweet_summary_backfill.sh retry-errors --start-ymd 20260604 --end-ymd 20260604 --execute
+nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --execute > /dev/null 2>&1 &
+```
+
+| 명령 | 옵션 | 내용 |
+|---|---|---|
+| `fix-korean` | `--start-ymd`, `--end-ymd`, `--execute` | 원문이 15자 이상인 한국어 게시글(`is_korean_text()`)의 `translated_text` 를 `""` 로 바꿉니다. 키가 없으면 만들지 않습니다. Gemini 를 호출하지 않습니다. |
+| `retry-errors` | `--start-ymd`, `--end-ymd`, `--execute` | `translated_text`·`title`·`summary` 중 값이 `Error during API call.` 인 것만 다시 요약해 그 자리에서 채웁니다. 다른 값과 항목 순서는 그대로입니다. |
+| `summarize` | `--start-ymd`, `--end-ymd`, `--execute`, `--usernames`(기본 `kakashiii111,mems6934,news2082680`) | `news_data/{yyyymmdd}/{user}_posts.json` 에 있고 같은 일자 누적 파일에 url 이 없는 게시글을 요약해 누적 파일 끝에 추가합니다. 일자 안에서는 계정 순서, 파일 안 순서대로 추가합니다. |
+
+- **실행 순서**: `fix-korean` → `retry-errors` → `summarize`. `retry-errors` 는 한국어 정리가 필요한 항목을 건너뛰므로 `fix-korean` 을 먼저 합니다. 각 `--execute` 전에 미리보기로 대상 수를 확인합니다.
+- **미리보기**: `--execute` 가 없으면 대상만 세고 GCS 에 쓰지 않습니다. `summarize` 미리보기는 Gemini 를 부르지 않고 예상 호출 수를 셉니다.
+- **대상 일자**: 일자 범위(양 끝 포함)를 주지 않으면 전체 일자를 처리합니다. UTC 기준 오늘·어제는 일일 배치가 쓰는 중일 수 있어 항상 제외합니다.
+- **실패한 결과는 쓰지 않음**: 세 필드 중 하나라도 실패한 게시글은 추가하거나 바꾸지 않습니다. 누적 파일에 없거나 실패 문구가 남아 있는 것 자체가 "아직 안 함"이므로, 같은 명령을 다시 실행하면 남은 것만 처리합니다.
+- **중단**: 요약에 실패했을 때 Gemini 쿨다운이 걸려 있거나, 20건 연속 실패하거나, 종료 신호를 받으면 처리 중인 일자에서 완성한 게시글까지 반영하고 멈춥니다. 같은 게시글들에서 계속 멈추면 `--start-ymd` 를 멈춘 일자로 옮겨 이어갑니다.
+- **반영 전 검사**: 명령마다 정해진 변경(한국어 항목의 `translated_text` 비우기 / 실패 값 채우기 / 끝에 추가)만 있는지 검사하고, 아니면 그 일자는 올리지 않습니다. 읽은 뒤 누적 파일이 바뀌었으면(일일 배치·`tweet_rerun` 과 겹친 경우) 그 일자를 건너뛰며, 다시 실행하면 처리됩니다.
+- **백업**: 처음 덮어쓰기 전에 원본을 `gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json` 으로 복사합니다. 이미 있으면 덮어쓰지 않으므로 세 명령 중 무엇을 먼저 하든 이 배치를 하기 전 상태가 남습니다.
+- **롤백**: 해당 일자의 백업을 원래 위치로 복사합니다. 세 명령의 변경이 모두 되돌아가므로, 일부만 되돌리려면 복사한 뒤 남길 명령을 그 일자에 위 실행 순서대로 다시 실행합니다(`fix-korean` 이 항상 먼저).
+
+  ```bash
+  gcloud storage cp gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json \
+    gs://gcs-private-pjt-data/news_data/{yyyymmdd}/summarized_posts_agg.json
+  ```
+- **종료 코드**: 모두 처리했으면 0, 중간에 멈췄거나 실패한 게시글·건너뛴 일자·형식이 잘못된 파일이 하나라도 있거나 예외가 나면 1 입니다.
+- **산출물**: 로그(`logs/`)와 실행 보고서(`reports/{YYYYmmdd_HHMMSS}_{명령}.json`: 일자별 건수, 바꾸거나 추가한 url, 실패한 url)는 VM 의 `data/backfill_summary/` 에만 남습니다. 실행 스크립트는 같은 VM 에서 겹쳐 실행되지 않게 막습니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_summary_backfill.py -q` (Gemini 와 GCS 를 실제로 호출하지 않습니다. `config.json` 이 없으면 건너뜁니다).
+
 ## 트위터 유저별 과거 일자 범위 수집 (수동 배치)
 지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
 
@@ -160,6 +193,7 @@ tech_news_summary_mcp/
 │   ├── run_all_batch.sh           # news 수집+요약+메일링 일괄 배치 스크립트
 │   ├── run_all_tweet_batch.sh     # tweets 스크래핑+요약+메일링 배치 스크립트
 │   ├── run_tweet_image_url_backfill.sh  # (1회성, GCP VM) 과거 트윗 image_urls 보완 배치 실행 스크립트
+│   ├── run_tweet_summary_backfill.sh    # (1회성, GCP VM) 과거 트윗 요약 보완 배치 실행 스크립트
 │   ├── run_tweet_scrapper_history.sh    # (수동 실행용) 트위터 유저별 과거 일자 범위 수집 배치 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
@@ -180,7 +214,8 @@ tech_news_summary_mcp/
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
-│       └── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
+│       ├── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
+│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약)
 ├── tests                          # 단위테스트 
 ├── requirements-dev.txt           # 개발·테스트 전용 의존성 (pytest, pytest-mock, httpx)
 └── requirements.txt    

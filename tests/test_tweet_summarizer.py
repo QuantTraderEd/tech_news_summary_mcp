@@ -1074,10 +1074,14 @@ class FakeGcs:
 
 
 class FakeGemini:
-    """call_gemini_api 대역. 호출을 (필드, 원문) 으로 기록한다. interrupt_on 원문을 만나면 KeyboardInterrupt 를 던진다."""
+    """
+    call_gemini_api 대역. 호출을 (필드, 원문) 으로 기록하고, 받은 프롬프트 원문은 prompts 에 같은 순서로 기록한다.
+    interrupt_on 원문을 만나면 KeyboardInterrupt 를 던진다.
+    """
 
     def __init__(self):
         self.calls = []
+        self.prompts = []
         self.interrupt_on = None
 
     def __call__(self, prompt):
@@ -1085,6 +1089,7 @@ class FakeGemini:
         if self.interrupt_on is not None and text == self.interrupt_on:
             raise KeyboardInterrupt()
         self.calls.append((kind, text))
+        self.prompts.append(prompt)
         return _gen(kind, text)
 
 
@@ -1637,6 +1642,20 @@ def test_process_posts_length_thresholds_without_candidate(pp_env, text, expecte
     assert len(gemini.calls) == expected_calls
     assert len(out) == 1
     assert stats['gemini_calls'] == expected_calls
+
+
+def test_process_posts_long_translation_prompt_asks_for_translation_only(pp_env):
+    """250자 이상 비한국어 글의 번역 프롬프트는 안내 문구·설명·구분선 없이 번역문만 달라고 요청한다."""
+    gemini, run = pp_env
+    text = _long_text('1a')
+
+    run([_make_post('1a', text)], {})
+
+    assert gemini.calls[0] == ('translated_text', text)
+    assert gemini.prompts[0] == (
+        "Translate the following English text to Korean. Provide only the Korean translation itself, "
+        "without any introductory sentence, notes, explanations, or separator lines."
+        f"\n\n---\n{text}\n---")
 
 
 def test_process_posts_tiny_post_with_candidate_is_not_counted_as_reused(pp_env):
