@@ -2120,3 +2120,721 @@ def test_resummarize_report_keeps_findings_of_last_attempt(gemini):
     findings = failed["mixed_script"]["translated_text"]
     assert any("ตร" in f for f in findings) and not any("グ" in f or "ア" in f for f in findings)
     assert store.agg_posts(D1)[0]["translated_text"] == "日本語の訳"
+
+
+# ==================================================================
+# 작업 7: patch (사람이 검토한 수정 목록대로 깨진 부분만 바꾸기, Gemini 호출 없음)
+# ==================================================================
+
+import logging  # noqa: E402
+
+BROKEN_TT = "도쿄일렉ตร론의 장비는 전자显미경으로 검사한다"
+FIXED_TT = "도쿄일렉트론의 장비는 전자현미경으로 검사한다"
+BROKEN_SUMMARY = "- 전자显미경 검사\n- 극저온 에처"
+FIXED_SUMMARY = "- 전자현미경 검사\n- 극저온 에처"
+PATCH_KEYS = ["ymd", "url", "field", "old", "new"]
+GOOD_PATCH = {"ymd": D1, "url": post_url(1), "field": "translated_text", "old": "显", "new": "현"}
+
+
+def patch_item(ymd, post_id, field, old, new, **extra):
+    item = {"ymd": ymd, "url": post_url(post_id), "field": field, "old": old, "new": new}
+    item.update(extra)
+    return item
+
+
+def fix_all(ymd, post_id):
+    """broken_post 의 깨진 곳 세 군데를 고치는 수정 목록"""
+    return [patch_item(ymd, post_id, "translated_text", "ตร", "트"),
+            patch_item(ymd, post_id, "translated_text", "显", "현"),
+            patch_item(ymd, post_id, "summary", "显", "현")]
+
+
+def broken_post(post_id, **overrides):
+    """단어 일부가 다른 문자로 깨진 기존 항목 (원문은 250자 이상 영어)"""
+    fields = {"translated_text": BROKEN_TT, "title": "도쿄일렉트론 장비", "summary": BROKEN_SUMMARY}
+    fields.update(overrides)
+    return agg_post(post_id, EN_LONG, **fields)
+
+
+def write_patches(tmp_path, items, name="patches.json"):
+    path = tmp_path / name
+    path.write_text(items if isinstance(items, str) else json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    return str(path)
+
+
+# ------------------------------------------------------------------ 수정 목록 읽기
+
+def test_parse_patches_keeps_required_keys_in_file_order():
+    items = [patch_item(D1, 1, "translated_text", "显", "현", source="mixed_script_more.txt", note="메모", confidence=0.9),
+             patch_item(D1, 2, "summary", " 군더더기", ""),                       # 지우는 수정
+             patch_item(D2, 1, "title", "a\nb", "c\n"),
+             # 완전히 같지 않은 항목(new 만 다름)은 인자 오류가 아니다 (적용할 때 구간 겹침으로 거부)
+             patch_item(D1, 1, "translated_text", "显", "헌")]
+    patches = sb.parse_patches(items)
+    assert patches == [{key: item[key] for key in PATCH_KEYS} for item in items]
+    assert all(list(patch) == PATCH_KEYS for patch in patches)
+
+
+@pytest.mark.parametrize("items", [
+    {"patches": [GOOD_PATCH]},                                          # 목록이 아님
+    GOOD_PATCH,
+    [],                                                                 # 빈 목록
+    [GOOD_PATCH, "문자열"],                                              # 항목이 객체가 아님
+    [{key: value for key, value in GOOD_PATCH.items() if key != "new"}],  # 필수 키 없음
+    [{key: value for key, value in GOOD_PATCH.items() if key != "old"}],
+    [dict(GOOD_PATCH, ymd=20260101)],                                   # 문자열이 아님
+    [dict(GOOD_PATCH, new=None)],
+    [dict(GOOD_PATCH, old=["显"])],
+    [dict(GOOD_PATCH, ymd="")],                                         # 빈 문자열 (new 만 허용)
+    [dict(GOOD_PATCH, url="")],
+    [dict(GOOD_PATCH, field="")],
+    [dict(GOOD_PATCH, old="")],
+    [dict(GOOD_PATCH, ymd="2026-01-01")],                               # 잘못된 일자
+    [dict(GOOD_PATCH, ymd="20260230")],
+    [dict(GOOD_PATCH, ymd="2026010")],
+    [dict(GOOD_PATCH, url="x.com/user/status/1")],                      # http(s):// 가 아님
+    [dict(GOOD_PATCH, field="text")],                                   # 요약 필드가 아님
+    [dict(GOOD_PATCH, field="url")],
+    [dict(GOOD_PATCH, new="显")],                                       # old == new
+    [GOOD_PATCH, dict(GOOD_PATCH, note="메모만 다름")],                   # 완전히 같은 항목 (무시하는 키 제외)
+])
+def test_parse_patches_rejects_bad_format(items):
+    with pytest.raises(ValueError):
+        sb.parse_patches(items)
+
+
+def test_parse_patches_error_names_item_number():
+    with pytest.raises(ValueError, match="2번째"):
+        sb.parse_patches([GOOD_PATCH, dict(GOOD_PATCH, field="text")])
+    with pytest.raises(ValueError, match="1번째.*3번째|3번째.*1번째"):
+        sb.parse_patches([GOOD_PATCH, dict(GOOD_PATCH, new="헌"), GOOD_PATCH])
+
+
+def test_read_patches_file(tmp_path):
+    path = write_patches(tmp_path, [dict(GOOD_PATCH, note="무시")])
+    assert sb.read_patches_file(path) == [GOOD_PATCH]
+    with pytest.raises(OSError):
+        sb.read_patches_file(str(tmp_path / "missing.json"))
+    with pytest.raises(ValueError):
+        sb.read_patches_file(write_patches(tmp_path, "[{", name="broken.json"))
+    non_utf8 = tmp_path / "non_utf8.json"
+    non_utf8.write_bytes(b"\xff\xfe" + json.dumps([GOOD_PATCH], ensure_ascii=False).encode("utf-8"))
+    with pytest.raises(ValueError):
+        sb.read_patches_file(str(non_utf8))
+
+
+# ------------------------------------------------------------------ 적용 규칙
+
+def test_patch_applies_several_patches_in_one_post_in_place(gemini):
+    # 키 순서가 일일 배치와 다른 항목도 키 순서를 그대로 둔다
+    odd_order = {"url": post_url(1), "translated_text": BROKEN_TT, "id": "1", "text": EN_LONG,
+                 "title": "도쿄일렉ตร론 장비", "created_at": "2026-01-01T01:00:00.000Z", "summary": BROKEN_SUMMARY,
+                 "image_urls": ["https://pbs.twimg.com/media/A?format=jpg&name=large"], "extra": {"k": [1, 2]}}
+    store = FakeStore({D1: [odd_order, broken_post(2), long_post(3)], D2: [broken_post(4)]})
+    original = store.agg_posts(D1)
+    original_bytes = store.agg_bytes(D1)
+    d2_bytes = store.agg_bytes(D2)
+    patches = [patch_item(D1, 1, "summary", "显", "현"),
+               patch_item(D1, 1, "translated_text", "ตร", "트"),
+               patch_item(D1, 1, "title", "ตร", "트"),
+               patch_item(D1, 1, "translated_text", "显", "현")]
+
+    summary = sb.run_patch(store, sb.parse_patches(patches), execute=True)
+
+    assert summary.exit_code == 0 and summary.failed == [] and summary.stop_reason is None
+    assert summary.uploaded_dates == [D1]
+    posts = store.agg_posts(D1)
+    assert posts[0] == dict(original[0], translated_text=FIXED_TT, title="도쿄일렉트론 장비", summary=FIXED_SUMMARY)
+    assert list(posts[0]) == list(original[0])
+    assert posts[1:] == original[1:]
+    assert store.backups[D1] == original_bytes
+    assert store.agg_bytes(D2) == d2_bytes and D2 not in store.backups
+    assert gemini.count == 0 and summary.gemini_calls == 0
+    # 실행 보고서용: 바꾼 필드와 이전 값·새 값 (resummarize 의 changed 와 같은 old/new 형식)
+    assert summary.changed == [{
+        "date": D1, "url": post_url(1), "fields": ["translated_text", "title", "summary"],
+        "old": {"translated_text": BROKEN_TT, "title": "도쿄일렉ตร론 장비", "summary": BROKEN_SUMMARY},
+        "new": {"translated_text": FIXED_TT, "title": "도쿄일렉트론 장비", "summary": FIXED_SUMMARY}}]
+    row = summary.dates[D1]
+    assert row["targets"] == 1 and row["patches"] == 4 and row["found"] == 1 and row["to_change"] == 1
+    assert row["failed"] == 0 and row["already_applied"] == 0 and row["result"] == "uploaded"
+
+
+def test_patch_post_with_one_unmatched_patch_is_left_unchanged_and_other_posts_apply():
+    store = FakeStore({D1: [broken_post(1), broken_post(2)]})
+    original = store.agg_posts(D1)
+    patches = [patch_item(D1, 1, "translated_text", "ตร", "트"),
+               patch_item(D1, 1, "translated_text", "없는 문구", "다른 문구"),
+               patch_item(D1, 1, "summary", "显", "현")] + fix_all(D1, 2)
+
+    summary = sb.run_patch(store, patches, execute=True)
+
+    posts = store.agg_posts(D1)
+    assert posts[0] == original[0]                                        # 한 글의 수정은 전부 적용하거나 전부 안 함
+    assert posts[1] == dict(original[1], translated_text=FIXED_TT, summary=FIXED_SUMMARY)
+    assert summary.uploaded_dates == [D1] and summary.exit_code == 1
+    assert [item["url"] for item in summary.changed] == [post_url(2)]
+    [failed] = summary.failed
+    assert failed["date"] == D1 and failed["url"] == post_url(1) and failed["reason"] == "old_not_found"
+    assert [p["result"] for p in failed["patches"]] == ["ok", "old_not_found", "ok"]
+    assert failed["patches"][1]["old"] == "없는 문구"
+    assert failed["old"] == sb.summary_values(original[0])
+    assert summary.dates[D1]["failed"] == 1 and summary.dates[D1]["to_change"] == 1
+
+
+def test_patch_old_appearing_more_than_once_fails():
+    store = FakeStore({D1: [broken_post(1, summary="- 전자显미경 검사\n- 전자显미경 판독"),
+                            broken_post(2, title="웃음 ㅋㅋㅋ")]})
+    before = store.agg_bytes(D1)
+    patches = [patch_item(D1, 1, "summary", "显", "현"),
+               patch_item(D1, 2, "title", "ㅋㅋ", "ㅎㅎ")]                  # 겹쳐 나오는 것도 여러 번으로 센다
+
+    summary = sb.run_patch(store, patches, execute=True)
+
+    assert [(item["url"], item["reason"]) for item in summary.failed] == [(post_url(1), "old_multiple"),
+                                                                           (post_url(2), "old_multiple")]
+    assert store.agg_bytes(D1) == before and store.ops("upload_agg") == []
+    assert summary.dates[D1]["result"] == "no_change" and summary.exit_code == 1
+
+
+def test_patch_overlapping_patches_in_same_field_fail():
+    store = FakeStore({D1: [broken_post(1), broken_post(2), broken_post(3)]})
+    original = store.agg_posts(D1)
+    patches = [
+        # 1번: "일렉ตร" 와 "ตร론" 의 구간이 겹침
+        patch_item(D1, 1, "translated_text", "일렉ตร", "일렉트"),
+        patch_item(D1, 1, "translated_text", "ตร론", "트론"),
+        # 2번: 같은 old 를 다르게 바꾸는 두 수정
+        patch_item(D1, 2, "translated_text", "ตร", "트"),
+        patch_item(D1, 2, "translated_text", "ตร", "뜨"),
+        # 3번: 맞닿은 구간("도쿄일렉" 끝 = "ตร" 시작)은 겹치지 않는다
+        patch_item(D1, 3, "translated_text", "도쿄일렉", "도쿄 일렉"),
+        patch_item(D1, 3, "translated_text", "ตร", "트"),
+        patch_item(D1, 3, "translated_text", "显", "현"),
+        patch_item(D1, 3, "summary", "显", "현"),
+    ]
+
+    summary = sb.run_patch(store, patches, execute=True)
+
+    failed = {item["url"]: item for item in summary.failed}
+    assert set(failed) == {post_url(1), post_url(2)}
+    assert failed[post_url(1)]["reason"] == "overlap" and failed[post_url(2)]["reason"] == "overlap"
+    assert [p["result"] for p in failed[post_url(2)]["patches"]] == ["overlap", "overlap"]
+    posts = store.agg_posts(D1)
+    assert posts[0] == original[0] and posts[1] == original[1]
+    assert posts[2]["translated_text"] == "도쿄 일렉트론의 장비는 전자현미경으로 검사한다"
+
+
+def test_patch_positions_are_found_in_original_value():
+    store = FakeStore({D1: [broken_post(1), broken_post(2)]})
+    patches = [
+        # 1번: 뒤 수정의 old("검사")가 앞 수정의 new 안에 생겨도 원래 값의 위치만 바꾼다
+        patch_item(D1, 1, "translated_text", "장비는", "검사 장비는"),
+        patch_item(D1, 1, "translated_text", "검사", "점검"),
+        patch_item(D1, 1, "translated_text", "ตร", "트"),
+        patch_item(D1, 1, "translated_text", "显", "현"),
+        patch_item(D1, 1, "summary", "显", "현"),
+        # 2번: 앞 수정의 결과에만 있는 문구는 찾지 않는다 (차례로 적용하면 맞았을 수정)
+        patch_item(D1, 2, "translated_text", "ตร", "트"),
+        patch_item(D1, 2, "translated_text", "트론의", "트론이"),
+    ]
+
+    summary = sb.run_patch(store, patches, execute=True)
+
+    posts = store.agg_posts(D1)
+    assert posts[0]["translated_text"] == "도쿄일렉트론의 검사 장비는 전자현미경으로 점검한다"
+    assert [(item["url"], item["reason"]) for item in summary.failed] == [(post_url(2), "old_not_found")]
+    assert posts[1]["translated_text"] == BROKEN_TT
+
+
+def test_patch_empty_new_deletes_phrase():
+    store = FakeStore({D1: [broken_post(1, translated_text=FIXED_TT, summary="- 전자현미경 검사显\n- 극저온 에처")]})
+
+    summary = sb.run_patch(store, [patch_item(D1, 1, "summary", "显", "")], execute=True)
+
+    assert summary.exit_code == 0 and summary.uploaded_dates == [D1]
+    assert store.agg_posts(D1)[0]["summary"] == FIXED_SUMMARY
+
+
+def test_patch_replaces_whole_field():
+    store = FakeStore({D1: [broken_post(1, translated_text=FIXED_TT, summary=FIXED_SUMMARY, title="도쿄일렉ตร론")]})
+
+    summary = sb.run_patch(store, [patch_item(D1, 1, "title", "도쿄일렉ตร론", "도쿄일렉트론의 극저온 에처")],
+                           execute=True)
+
+    assert summary.exit_code == 0
+    assert store.agg_posts(D1)[0]["title"] == "도쿄일렉트론의 극저온 에처"
+
+
+def test_patch_old_and_new_with_newlines():
+    store = FakeStore({D1: [broken_post(1, translated_text=FIXED_TT)]})
+    patch = patch_item(D1, 1, "summary", "显미경 검사\n- 극저온", "현미경 검사\n\n- 극저온")
+
+    summary = sb.run_patch(store, [patch], execute=True)
+
+    assert summary.exit_code == 0
+    assert store.agg_posts(D1)[0]["summary"] == "- 전자현미경 검사\n\n- 극저온 에처"
+
+
+def test_patch_rerun_marks_already_applied_without_writing():
+    store = FakeStore({D1: [broken_post(1), long_post(2)]})
+    patches = fix_all(D1, 1)
+    first = sb.run_patch(store, patches, execute=True)
+    after_first = store.agg_bytes(D1)
+
+    second = sb.run_patch(store, patches, execute=True)
+
+    assert first.uploaded_dates == [D1]
+    assert second.exit_code == 0 and second.failed == [] and second.changed == [] and second.uploaded_dates == []
+    assert second.already_applied == [{"date": D1, "url": post_url(1), "fields": ["translated_text", "summary"]}]
+    assert second.dates[D1]["already_applied"] == 1 and second.dates[D1]["result"] == "no_change"
+    assert store.agg_bytes(D1) == after_first
+    assert len(store.ops("upload_agg")) == 1 and len(store.ops("backup_agg")) == 1
+
+
+def test_patch_rerun_that_cannot_be_told_apart_fails_without_writing():
+    store = FakeStore({D1: [
+        broken_post(1, translated_text=FIXED_TT, summary="- 전자현미경 검사显\n- 극저온 에처"),
+        broken_post(2, translated_text=FIXED_TT, summary=FIXED_SUMMARY, title="도쿄일렉ตร론 장비"),
+        broken_post(3),
+    ]})
+    first_patches = [
+        patch_item(D1, 1, "summary", "显", ""),                       # 지우는 수정: 지운 뒤에는 흔적이 없다
+        patch_item(D1, 2, "title", "ตร", "트"),
+        patch_item(D1, 2, "title", "장비", "극저온 장비"),              # new 안에 old 가 들어 있음
+        patch_item(D1, 3, "translated_text", "ตร", "트"),
+    ]
+    # 3번은 처음에 ตร 만 고쳐도 다른 깨진 곳이 남아 결과 검사에 걸리므로, 첫 실행은 1·2번만 확인한다
+    first = sb.run_patch(store, first_patches, execute=True)
+    assert [item["url"] for item in first.changed] == [post_url(1), post_url(2)]
+    assert store.agg_posts(D1)[1]["title"] == "도쿄일렉트론 극저온 장비"
+    partly_fixed = dict(broken_post(3), translated_text=BROKEN_TT.replace("ตร", "트"))
+    store.put_agg(D1, bf.serialize_agg(store.agg_posts(D1)[:2] + [partly_fixed]))
+    before = store.agg_bytes(D1)
+
+    second_patches = first_patches + [patch_item(D1, 3, "translated_text", "显", "현"),
+                                      patch_item(D1, 3, "summary", "显", "현")]
+    second = sb.run_patch(store, second_patches, execute=True)
+
+    reasons = {item["url"]: item["reason"] for item in second.failed}
+    assert reasons == {post_url(1): "old_not_found",            # new 가 빈 문자열이라 이미 적용됐는지 알 수 없음
+                       post_url(2): "ambiguous_applied",        # old 가 new 안에서 다시 나옴
+                       post_url(3): "old_not_found"}            # 일부만 적용된 글
+    assert [p["result"] for p in {i["url"]: i for i in second.failed}[post_url(3)]["patches"]] == [
+        "old_not_found", "ok", "ok"]
+    assert second.already_applied == [] and second.exit_code == 1
+    assert store.agg_bytes(D1) == before                          # "극저온 극저온 장비" 처럼 두 번 바꾸지 않는다
+
+
+def test_patch_unresolved_targets_are_failed_and_excluded_dates_are_not_read():
+    today = dt.datetime.now(dt.timezone.utc).date()
+    yesterday, today_ymd = [(today - dt.timedelta(days=d)).strftime("%Y%m%d") for d in (1, 0)]
+    store = FakeStore({
+        D1: [broken_post(1), broken_post(2), broken_post(2), agg_post(3, JA_SHORT, translated_text="번역显"),
+             long_post(4, translated_text=None)],
+        yesterday: [broken_post(10)],
+        today_ymd: [broken_post(11)],
+    })
+    store.put_agg(D3, b"{broken")
+    before = {ymd: store.agg_bytes(ymd) for ymd in (yesterday, today_ymd)}
+    patches = (fix_all(D1, 1) + fix_all(D1, 2)
+               + [patch_item(D1, 3, "title", "显", "현"),                 # 필드 없음
+                  patch_item(D1, 4, "translated_text", "显", "현"),       # 값이 문자열이 아님
+                  patch_item(D1, 99, "title", "显", "현"),
+                  patch_item(D2, 20, "title", "显", "현"),
+                  patch_item(D3, 30, "title", "显", "현")]
+               + fix_all(yesterday, 10) + fix_all(today_ymd, 11))
+
+    summary = sb.run_patch(store, patches, execute=True)
+
+    assert store.agg_posts(D1)[0]["translated_text"] == FIXED_TT and summary.uploaded_dates == [D1]
+    reasons = {(item["date"], item["url"]): item["reason"] for item in summary.failed}
+    assert reasons == {
+        (D1, post_url(2)): "duplicate_url",
+        (D1, post_url(3)): "no_field",
+        (D1, post_url(4)): "no_field",
+        (D1, post_url(99)): "not_found",
+        (D2, post_url(20)): "no_agg_file",
+        (D3, post_url(30)): "bad_agg_file",
+        (yesterday, post_url(10)): "excluded_date",
+        (today_ymd, post_url(11)): "excluded_date",
+    }
+    assert store.ops("read_agg", yesterday) == [] and store.ops("read_agg", today_ymd) == []
+    assert {ymd: store.agg_bytes(ymd) for ymd in (yesterday, today_ymd)} == before
+    assert [item["date"] for item in summary.bad_files] == [D3]
+    assert summary.dates[D1]["unresolved"] == 2 and summary.dates[D1]["found"] == 3
+    assert summary.dates[yesterday]["result"] == "excluded" and summary.exit_code == 1
+
+
+def test_patch_result_that_fails_checks_is_not_written():
+    store = FakeStore({D1: [
+        broken_post(1),                                                   # 다른 깨진 곳(显)이 남음
+        long_post(2, title="도쿄일렉ตร론"),                                # 결과가 한국어가 아님
+        long_post(3, title="도쿄일렉ตร론"),                                # 결과가 빈 값
+        long_post(4, title="도쿄일렉ตร론"),                                # 결과가 API 실패 문구
+        long_post(5, translated_text="전자显미경", summary="블룸버グ에 따르면"),  # 수정하지 않는 필드는 검사하지 않음
+    ]})
+    original = store.agg_posts(D1)
+    patches = [patch_item(D1, 1, "translated_text", "ตร", "트"),
+               patch_item(D1, 2, "title", "도쿄일렉ตร론", "Tokyo Electron"),
+               patch_item(D1, 3, "title", "도쿄일렉ตร론", ""),
+               patch_item(D1, 4, "title", "도쿄일렉ตร론", API_ERR),
+               patch_item(D1, 5, "translated_text", "显", "현")]
+
+    summary = sb.run_patch(store, patches, execute=True)
+
+    failed = {item["url"]: item for item in summary.failed}
+    assert {url: item["reason"] for url, item in failed.items()} == {
+        post_url(n): "check_failed" for n in (1, 2, 3, 4)}
+    assert failed[post_url(1)]["rejected"] == {"translated_text": BROKEN_TT.replace("ตร", "트")}
+    assert "显" in failed[post_url(1)]["detail"]
+    assert failed[post_url(2)]["rejected"] == {"title": "Tokyo Electron"}
+    posts = store.agg_posts(D1)
+    assert posts[:4] == original[:4]
+    assert posts[4] == dict(original[4], translated_text="전자현미경")
+    assert summary.uploaded_dates == [D1] and summary.exit_code == 1
+
+
+def test_patch_upload_bytes_differ_only_in_target_field_lines():
+    """올린 바이트를 원본 바이트와 줄 단위로 비교한다 (구현의 검사 함수를 쓰지 않는 판정)."""
+    import difflib
+    tricky = {"url": post_url(1), "id": "1", "created_at": "2026-01-01T01:00:00.000Z",
+              "text": 'EN "quote" \\ back\nslash 😀 $NVDA ' * 10, "image_urls": ["https://a/b?x=1&y=2"],
+              "translated_text": "번역 1", "title": "제목 \"1\"", "summary": "- 요약\n- 둘", "score": 1.5,
+              "count": 3, "flag": True, "none": None, "nested": {"k": [1, {"z": "ㅋ"}]}}
+    original = [tricky, broken_post(2), dict(tricky, url=post_url(3)), broken_post(4), agg_post(5, TINY)]
+    original_bytes = json.dumps(original, ensure_ascii=False, indent=4).encode("utf-8")
+    store = FakeStore()
+    store.put_agg(D1, original_bytes)
+
+    summary = sb.run_patch(store, fix_all(D1, 2) + fix_all(D1, 4), execute=True)
+
+    assert summary.uploaded_dates == [D1] and summary.exit_code == 0
+    old_lines, new_lines = original_bytes.decode().split("\n"), store.agg_bytes(D1).decode().split("\n")
+    changed = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        assert tag == "replace" and i2 - i1 == j2 - j1, (tag, i1, i2, j1, j2)
+        changed.extend(zip(old_lines[i1:i2], new_lines[j1:j2]))
+    # 글마다 translated_text 1줄 + summary 1줄만 바뀌고, 각 줄의 키는 그대로
+    assert len(changed) == 4
+    for old_line, new_line in changed:
+        old_key = re.match(r'^        "(translated_text|summary)": ', old_line)
+        new_key = re.match(r'^        "(translated_text|summary)": ', new_line)
+        assert old_key and new_key and old_key.group(1) == new_key.group(1), (old_line, new_line)
+        assert "显" in old_line and "显" not in new_line and "현" in new_line
+
+
+def test_patch_keeps_existing_backup():
+    store = FakeStore({D1: [broken_post(1)]})
+    store.backups[D1] = b"earlier original"
+
+    summary = sb.run_patch(store, fix_all(D1, 1), execute=True)
+
+    assert summary.uploaded_dates == [D1]
+    assert store.backups[D1] == b"earlier original"
+    assert len(store.ops("backup_agg", D1)) == 1 and len(store.ops("upload_agg", D1)) == 1
+
+
+def test_patch_after_fix_korean_keeps_first_backup():
+    store = FakeStore({D1: [agg_post(1, KO, translated_text="이미 한국어입니다."), broken_post(2)]})
+    original_bytes = store.agg_bytes(D1)
+
+    sb.run_fix_korean(store, [D1], execute=True)
+    summary = sb.run_patch(store, fix_all(D1, 2), execute=True)
+
+    assert summary.uploaded_dates == [D1] and store.backups[D1] == original_bytes
+    posts = store.agg_posts(D1)
+    assert posts[0]["translated_text"] == "" and posts[1]["translated_text"] == FIXED_TT
+
+
+def test_patch_does_not_overwrite_concurrent_write():
+    """읽은 뒤 다른 실행이 파일을 바꾸면(generation 불일치) 그 일자를 올리지 않고 다른 실행의 결과를 남긴다."""
+    store = FakeStore({D1: [broken_post(1), long_post(2)]})
+    real_read = store.read_agg
+    concurrent = bf.serialize_agg([broken_post(1), long_post(2), long_post(3)])
+
+    def read_then_change(ymd):
+        agg = real_read(ymd)
+        store.put_agg(ymd, concurrent)
+        return agg
+
+    store.read_agg = read_then_change
+    summary = sb.run_patch(store, fix_all(D1, 1), execute=True)
+
+    assert summary.conflict_dates == [D1] and summary.uploaded_dates == [] and summary.exit_code == 1
+    assert summary.changed == [] and summary.dates[D1]["result"] == "conflict"
+    assert store.agg_bytes(D1) == concurrent and store.backups == {}
+
+
+def test_patch_upload_conflict_skips_date_and_continues():
+    store = FakeStore({D1: [broken_post(1)], D2: [broken_post(2)]})
+    store.conflict_dates.add(D1)
+    d1_before = store.agg_bytes(D1)
+
+    summary = sb.run_patch(store, fix_all(D1, 1) + fix_all(D2, 2), execute=True)
+
+    assert summary.conflict_dates == [D1] and summary.uploaded_dates == [D2]
+    assert store.agg_bytes(D1) == d1_before
+    assert [item["url"] for item in summary.changed] == [post_url(2)]
+    assert summary.exit_code == 1
+
+
+def test_patch_does_not_upload_when_date_level_check_fails(monkeypatch):
+    store = FakeStore({D1: [broken_post(1), long_post(2)]})
+    before = store.agg_bytes(D1)
+    monkeypatch.setattr(sb, "check_only_patches_applied", lambda original, updated, changed: (False, "test"))
+
+    summary = sb.run_patch(store, fix_all(D1, 1), execute=True)
+
+    assert summary.verify_failed_dates == [D1] and summary.uploaded_dates == []
+    assert summary.changed == [] and summary.exit_code == 1
+    assert store.agg_bytes(D1) == before and store.backups == {} and store.ops("upload_agg") == []
+
+
+def test_check_only_patches_applied_rejects_other_changes():
+    post, other = broken_post(1), long_post(2)
+    original = [post, other]
+    patches = fix_all(D1, 1)
+    good = dict(post, translated_text=FIXED_TT, summary=FIXED_SUMMARY)
+    assert sb.check_only_patches_applied(original, [good, other], {0: patches}) == (True, None)
+
+    def rejected(updated, changed=None):
+        ok, reason = sb.check_only_patches_applied(original, updated, {0: patches} if changed is None else changed)
+        return ok is False and bool(reason)
+
+    # 수정 목록을 적용한 값과 다름 (더 바꿈 / 덜 바꿈 / 지정하지 않은 필드를 바꿈)
+    assert rejected([dict(good, translated_text=FIXED_TT + "."), other])
+    assert rejected([dict(good, summary=BROKEN_SUMMARY), other])
+    assert rejected([dict(good, title="다른 제목"), other])
+    # 요약 필드가 아닌 값 변경, 키 순서 변경, 키 추가
+    assert rejected([dict(good, text="다른 원문"), other])
+    assert rejected([{key: good[key] for key in reversed(list(good))}, other])
+    assert rejected([dict(good, extra=1), other])
+    # 지정하지 않은 글 변경, 항목 추가·삭제·순서 변경
+    assert rejected([good, dict(other, title="다른 제목")])
+    assert rejected([good, other, long_post(3)])
+    assert rejected([good])
+    assert rejected([other, good], {1: patches})
+    # 수정 목록이 맞지 않는 글 (old 없음), 결과 검사에 걸리는 글, url 이 겹치는 글
+    assert rejected([dict(good), other], {0: [patch_item(D1, 1, "title", "없는 문구", "x")]})
+    assert rejected([dict(post, translated_text=BROKEN_TT.replace("ตร", "트")), other],
+                    {0: [patch_item(D1, 1, "translated_text", "ตร", "트")]})
+    dup = [post, dict(post, title="같은 url")]
+    ok, _ = sb.check_only_patches_applied(dup, [good, dup[1]], {0: patches})
+    assert ok is False
+
+
+def test_patch_context_shows_surrounding_text():
+    assert sb.patch_context("0123456789", 4, 6, "X", width=2) == ("…23⟦45⟧67…", "…23⟦X⟧67…")
+    assert sb.patch_context("0123", 0, 4, "", width=2) == ("⟦0123⟧", "⟦⟧")
+    assert sb.patch_context("가\n나", 1, 2, " ", width=5) == ("가⟦\\n⟧나", "가⟦ ⟧나")
+
+
+# ------------------------------------------------------------------ 미리보기·중단·CLI
+
+def test_patch_preview_writes_nothing_and_shows_changes_with_context(gemini, caplog):
+    caplog.set_level(logging.INFO)
+    store = FakeStore({D1: [broken_post(1), broken_post(2)], D2: [broken_post(3)]})
+    before = {ymd: store.agg_bytes(ymd) for ymd in (D1, D2)}
+    patches = fix_all(D1, 1) + [patch_item(D1, 2, "translated_text", "없는 문구", "x")] + fix_all(D2, 3)
+
+    summary = sb.run_patch(store, patches, execute=False)
+
+    assert gemini.count == 0 and summary.gemini_calls == 0
+    assert store.backups == {} and store.ops("upload_agg") == [] and store.ops("backup_agg") == []
+    assert {ymd: store.agg_bytes(ymd) for ymd in (D1, D2)} == before
+    assert summary.changed == [] and summary.uploaded_dates == []
+    assert [(item["url"], item["reason"]) for item in summary.failed] == [(post_url(2), "old_not_found")]
+    assert summary.exit_code == 1
+    assert [item["url"] for item in summary.planned] == [post_url(1), post_url(3)]
+    assert summary.planned[0]["new"]["translated_text"] == FIXED_TT
+    assert summary.dates[D1]["result"] == "preview" and summary.dates[D2]["result"] == "preview"
+    # 수정 전후를 앞뒤 문맥과 함께 보여 주고, 실패할 항목과 사유도 보여 준다
+    assert "도쿄일렉⟦ตร⟧론의" in caplog.text and "도쿄일렉⟦트⟧론의" in caplog.text
+    assert "old_not_found" in caplog.text and post_url(2) in caplog.text
+
+
+def test_patch_preview_without_failures_returns_0(gemini):
+    store = FakeStore({D1: [broken_post(1)]})
+    summary = sb.run_patch(store, fix_all(D1, 1), execute=False)
+    assert summary.exit_code == 0 and summary.failed == [] and gemini.count == 0
+    assert store.ops("upload_agg") == []
+
+
+def test_patch_signal_stops_before_next_date():
+    store = FakeStore({D1: [broken_post(1)], D2: [broken_post(2)]})
+
+    summary = sb.run_patch(store, fix_all(D1, 1) + fix_all(D2, 2), execute=True,
+                           stop_requested=lambda: len(store.ops("upload_agg")) >= 1)
+
+    assert summary.stop_reason == "signal" and summary.exit_code == 1
+    assert summary.uploaded_dates == [D1] and store.ops("read_agg", D2) == []
+    assert summary.pending == [{"date": D2, "url": post_url(2)}]
+
+
+def test_main_patch_preview_and_report(tmp_path, gemini):
+    ymd = old_ymd()
+    store = FakeStore({ymd: [broken_post(1), broken_post(2)]})
+    before = store.agg_bytes(ymd)
+    items = [dict(p, source="mixed_script_more.txt", note="검토함") for p in fix_all(ymd, 1)]
+    items.append(patch_item(ymd, 2, "title", "없는 문구", "x"))
+    path = write_patches(tmp_path, items)
+
+    assert sb.main(["patch", "--patches", path], store=store) == 1
+
+    assert gemini.count == 0 and store.backups == {} and store.agg_bytes(ymd) == before
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "patch")
+    report = reports[0]
+    assert report["command"] == "patch" and report["execute"] is False
+    assert report["patches_file"] == path and report["patch_count"] == 4
+    assert report["start_ymd"] is None and report["usernames"] is None
+    assert [item["url"] for item in report["planned"]] == [post_url(1)]
+    assert [(item["url"], item["reason"]) for item in report["failed"]] == [(post_url(2), "old_not_found")]
+    assert report["changed"] == [] and report["gemini_calls"] == 0 and report["exit_code"] == 1
+
+
+def test_main_patch_execute_report_has_old_and_new_and_rerun_returns_0(tmp_path):
+    ymd = old_ymd()
+    store = FakeStore({ymd: [broken_post(1), long_post(2)]})
+    path = write_patches(tmp_path, fix_all(ymd, 1))
+
+    assert sb.main(["patch", "--patches", path, "--execute"], store=store) == 0
+
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "patch")
+    assert reports[0]["changed"] == [{
+        "date": ymd, "url": post_url(1), "fields": ["translated_text", "summary"],
+        "old": {"translated_text": BROKEN_TT, "title": "도쿄일렉트론 장비", "summary": BROKEN_SUMMARY},
+        "new": {"translated_text": FIXED_TT, "title": "도쿄일렉트론 장비", "summary": FIXED_SUMMARY}}]
+    assert reports[0]["uploaded_dates"] == [ymd] and reports[0]["already_applied"] == []
+
+    # 같은 파일로 다시 실행하면 이미 적용된 글로 남기고 쓰지 않는다
+    for report_path in (Path(sb.LOCAL_WORK_DIR) / "reports").glob("*_patch.json"):
+        report_path.unlink()
+    assert sb.main(["patch", "--patches", path, "--execute"], store=store) == 0
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "patch")
+    assert reports[0]["changed"] == [] and reports[0]["uploaded_dates"] == []
+    assert reports[0]["already_applied"] == [{"date": ymd, "url": post_url(1),
+                                              "fields": ["translated_text", "summary"]}]
+    assert len(store.ops("upload_agg")) == 1
+
+
+def test_main_patch_signal_stops_and_restores_handlers(tmp_path):
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    d1, d2 = old_ymd(11), old_ymd(10)
+    store = FakeStore({d1: [broken_post(1)], d2: [broken_post(2)]})
+    real_read = store.read_agg
+
+    def read_and_signal(ymd):
+        assert signal.getsignal(signal.SIGTERM) is not before[signal.SIGTERM]
+        if ymd == d1:
+            signal.raise_signal(signal.SIGTERM)
+        return real_read(ymd)
+
+    store.read_agg = read_and_signal
+    path = write_patches(tmp_path, fix_all(d1, 1) + fix_all(d2, 2))
+
+    assert sb.main(["patch", "--patches", path, "--execute"], store=store) == 1
+
+    assert store.agg_posts(d1)[0]["translated_text"] == FIXED_TT          # 읽던 일자는 반영
+    assert store.ops("read_agg", d2) == [] and store.agg_posts(d2)[0]["translated_text"] == BROKEN_TT
+    assert {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)} == before
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "patch")
+    assert reports[0]["stop_reason"] == "signal" and reports[0]["pending"] == [{"date": d2, "url": post_url(2)}]
+
+
+@pytest.mark.parametrize("content", [
+    "",
+    "[]",
+    "[{",
+    json.dumps(GOOD_PATCH),
+    json.dumps([dict(GOOD_PATCH, field="text")]),
+    json.dumps([GOOD_PATCH, GOOD_PATCH]),
+    json.dumps([dict(GOOD_PATCH, new="显")]),
+    json.dumps([dict(GOOD_PATCH, ymd="20260230")]),
+])
+def test_main_patch_rejects_bad_patches_file(tmp_path, content):
+    path = write_patches(tmp_path, content)
+    store = FakeStore({D1: [broken_post(1)]})
+    with pytest.raises(SystemExit) as exc:
+        sb.main(["patch", "--patches", path, "--execute"], store=store)
+    assert exc.value.code == 2
+    assert store.calls == []
+
+
+@pytest.mark.parametrize("extra", [
+    [],                                                       # --patches 없음
+    ["--patches", "MISSING"],                                 # 파일 없음
+    ["--patches", "DIR"],                                     # 폴더
+    ["--patches", "NON_UTF8"],                                # UTF-8 이 아님
+    ["--patches", "PATCHES", "--start-ymd", D1],              # 일자는 수정 목록에서 정해진다
+    ["--patches", "PATCHES", "--targets", "PATCHES"],
+    ["--patches", "PATCHES", "--usernames", KAKA],
+])
+def test_main_patch_rejects_bad_arguments(tmp_path, extra):
+    patches = write_patches(tmp_path, [GOOD_PATCH])
+    (tmp_path / "dir").mkdir()
+    non_utf8 = tmp_path / "non_utf8.json"
+    non_utf8.write_bytes(b"\xff\xfe" + json.dumps([GOOD_PATCH], ensure_ascii=False).encode("utf-8"))
+    names = {"PATCHES": patches, "MISSING": str(tmp_path / "missing.json"), "DIR": str(tmp_path / "dir"),
+             "NON_UTF8": str(non_utf8)}
+    store = FakeStore({D1: [broken_post(1)]})
+    with pytest.raises(SystemExit) as exc:
+        sb.main(["patch"] + [names.get(a, a) for a in extra], store=store)
+    assert exc.value.code == 2
+    assert store.calls == []
+
+
+# ------------------------------------------------------------------ patch 독립 검증 (tester 추가)
+
+def test_patch_result_check_covers_every_patched_field():
+    """결과 검사는 수정한 필드마다 한다. 어느 필드든 걸리면 그 글의 수정은 하나도 쓰지 않는다."""
+    store = FakeStore({D1: [
+        # translated_text 는 다 고쳐지지만 summary 에 다른 문자(ตร)가 남음 (뒤쪽 필드가 걸림)
+        broken_post(1, summary="- 도쿄일렉ตร론 전자显미경 검사"),
+        # summary 는 다 고쳐지지만 translated_text 에 显 가 남음 (앞쪽 필드가 걸림)
+        broken_post(2),
+        broken_post(3),                                    # 같은 일자의 다른 글은 반영됨
+    ]})
+    original = store.agg_posts(D1)
+    patches = [patch_item(D1, 1, "translated_text", "ตร", "트"),
+               patch_item(D1, 1, "translated_text", "显", "현"),
+               patch_item(D1, 1, "summary", "显", "현"),
+               patch_item(D1, 2, "translated_text", "ตร", "트"),
+               patch_item(D1, 2, "summary", "显", "현")] + fix_all(D1, 3)
+
+    summary = sb.run_patch(store, sb.parse_patches(patches), execute=True)
+
+    failed = {item["url"]: item for item in summary.failed}
+    assert set(failed) == {post_url(1), post_url(2)}
+    assert {item["reason"] for item in failed.values()} == {"check_failed"}
+    assert "summary" in failed[post_url(1)]["detail"] and "ตร" in failed[post_url(1)]["detail"]
+    assert "translated_text" in failed[post_url(2)]["detail"] and "显" in failed[post_url(2)]["detail"]
+    assert failed[post_url(1)]["rejected"] == {"translated_text": FIXED_TT, "summary": "- 도쿄일렉ตร론 전자현미경 검사"}
+    posts = store.agg_posts(D1)
+    assert posts[:2] == original[:2]
+    assert posts[2] == dict(original[2], translated_text=FIXED_TT, summary=FIXED_SUMMARY)
+    assert summary.uploaded_dates == [D1] and summary.exit_code == 1
+
+
+def test_check_only_patches_applied_rejects_patches_of_another_post():
+    """같은 내용의 글이라도 수정 목록의 url 과 다른 글에 적용한 결과는 거부한다."""
+    post1, post2 = broken_post(1), broken_post(2)
+    good1 = dict(post1, translated_text=FIXED_TT, summary=FIXED_SUMMARY)
+    assert sb.check_only_patches_applied([post1, post2], [good1, post2], {0: fix_all(D1, 1)}) == (True, None)
+    ok, reason = sb.check_only_patches_applied([post1, post2], [good1, post2], {0: fix_all(D1, 2)})
+    assert ok is False and reason
+    # 한 글의 수정 목록에 다른 글의 수정이 섞여 있어도 거부한다
+    mixed = fix_all(D1, 1)[:2] + [patch_item(D1, 2, "summary", "显", "현")]
+    ok, reason = sb.check_only_patches_applied([post1, post2], [good1, post2], {0: mixed})
+    assert ok is False and reason
+
+
+def test_check_only_patches_applied_rejects_key_order_change_of_untouched_post():
+    post, other = broken_post(1), long_post(2)
+    good = dict(post, translated_text=FIXED_TT, summary=FIXED_SUMMARY)
+    reordered = {key: other[key] for key in reversed(list(other))}
+    assert reordered == other and list(reordered) != list(other)
+    ok, reason = sb.check_only_patches_applied([post, other], [good, reordered], {0: fix_all(D1, 1)})
+    assert ok is False and reason

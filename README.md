@@ -64,6 +64,7 @@ GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을
 ./scripts/run_tweet_summary_backfill.sh retry-errors --start-ymd 20260604 --end-ymd 20260604 --execute
 nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --execute > /dev/null 2>&1 &
 ./scripts/run_tweet_summary_backfill.sh resummarize --targets data/backfill_summary/fix18/targets18.txt   # 미리보기
+./scripts/run_tweet_summary_backfill.sh patch --patches data/backfill_summary/fix18/patches37_final.json       # 미리보기
 ```
 
 | 명령 | 옵션 | 내용 |
@@ -72,16 +73,28 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
 | `retry-errors` | `--start-ymd`, `--end-ymd`, `--execute` | `translated_text`·`title`·`summary` 중 값이 `Error during API call.` 인 것만 다시 요약해 그 자리에서 채웁니다. 다른 값과 항목 순서는 그대로입니다. |
 | `summarize` | `--start-ymd`, `--end-ymd`, `--execute`, `--usernames`(기본 `kakashiii111,mems6934,news2082680`) | `news_data/{yyyymmdd}/{user}_posts.json` 에 있고 같은 일자 누적 파일에 url 이 없는 게시글을 요약해 누적 파일 끝에 추가합니다. 일자 안에서는 계정 순서, 파일 안 순서대로 추가합니다. |
 | `resummarize` | `--targets <파일>`(필수), `--execute` | 대상 파일(한 줄에 `yyyymmdd url`, 빈 줄과 `#` 주석 무시, 같은 줄은 한 번만)로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해 그 자리의 `translated_text`·`title`·`summary` 를 바꿉니다. 일자는 파일에서 정해지므로 일자 범위·계정 옵션은 받지 않습니다. |
+| `patch` | `--patches <파일>`(필수), `--execute` | 사람이 검토한 수정 목록(UTF-8 JSON 배열, 항목은 `{"ymd", "url", "field", "old", "new"}`)대로 지정한 글의 `translated_text`·`title`·`summary` 중 지정한 필드에서 `old` 부분만 `new` 로 바꿉니다. 다시 요약하지 않으므로 나머지 문장은 그대로이고 Gemini 를 호출하지 않습니다. 일자 범위·계정 옵션은 받지 않습니다. |
 
 - **실행 순서**: `fix-korean` → `retry-errors` → `summarize`. `retry-errors` 는 한국어 정리가 필요한 항목을 건너뛰므로 `fix-korean` 을 먼저 합니다. 각 `--execute` 전에 미리보기로 대상 수를 확인합니다.
 - **미리보기**: `--execute` 가 없으면 대상만 세고 GCS 에 쓰지 않습니다. `summarize` 미리보기는 Gemini 를 부르지 않고 예상 호출 수를 셉니다.
 - **대상 일자**: 일자 범위(양 끝 포함)를 주지 않으면 전체 일자를 처리합니다. UTC 기준 오늘·어제는 일일 배치가 쓰는 중일 수 있어 항상 제외합니다.
 - **실패한 결과는 쓰지 않음**: 세 필드 중 하나라도 실패한 게시글은 추가하거나 바꾸지 않습니다. 누적 파일에 없거나 실패 문구가 남아 있는 것 자체가 "아직 안 함"이므로, 같은 명령을 다시 실행하면 남은 것만 처리합니다.
 - **중단**: 요약에 실패했을 때 Gemini 쿨다운이 걸려 있거나, 20건 연속 실패하거나, 종료 신호를 받으면 처리 중인 일자에서 완성한 게시글까지 반영하고 멈춥니다. 같은 게시글들에서 계속 멈추면 `--start-ymd` 를 멈춘 일자로 옮겨 이어갑니다.
-- **반영 전 검사**: 명령마다 정해진 변경(한국어 항목의 `translated_text` 비우기 / 실패 값 채우기 / 끝에 추가 / 지정한 항목의 세 필드 바꾸기)만 있는지 검사하고, 아니면 그 일자는 올리지 않습니다. 읽은 뒤 누적 파일이 바뀌었으면(일일 배치·`tweet_rerun` 과 겹친 경우) 그 일자를 건너뛰며, 다시 실행하면 처리됩니다.
+- **반영 전 검사**: 명령마다 정해진 변경(한국어 항목의 `translated_text` 비우기 / 실패 값 채우기 / 끝에 추가 / 지정한 항목의 세 필드 바꾸기 / 지정한 필드에 수정 목록 적용)만 있는지 검사하고, 아니면 그 일자는 올리지 않습니다. 읽은 뒤 누적 파일이 바뀌었으면(일일 배치·`tweet_rerun` 과 겹친 경우) 그 일자를 건너뛰며, 다시 실행하면 처리됩니다.
 - **`resummarize` 주의점**: 요약 필드 중 하나라도 한국어가 아닌 것으로 보이면(링크·`@`·`#`·`$티커`를 뺀 글자 중 가나·한자가 한글보다 많거나, 한글 없이 글자가 있음) 그 글을 처음 포함 3회까지 다시 요약하고, 그래도 한국어가 아니면 쓰지 않고 기존 값을 둡니다. 고유명사만으로 된 결과처럼 한글이 없는 정상 결과도 실패로 남으니 실행 보고서의 `rejected` 값을 보고 판단합니다. 값 전체는 한국어여도 단어 일부가 다른 문자로 깨진 결과(`도쿄일렉ตร론`, `블룸버グ`, `전자显미경`, `네ocloud들은` 처럼 한글 바로 뒤에 붙은 가나·한자·로마자 소문자, 원문에 없는 문자 체계나 괄호·따옴표 밖의 한자어)도 원문과 대조해 같은 방식으로 다시 시도하고, 끝내 섞이면 사유 `mixed_script` 로 남기며 걸린 글자는 로그와 실행 보고서의 `mixed_script` 에 남습니다. 누적 파일에 없거나 같은 url 이 둘 이상인 대상, 처리 제외 일자(UTC 오늘·어제), 한국어 원문, 15자 미만 글, 요약 실패는 실패로 남기고(종료 코드 1) 같은 일자의 나머지 대상은 반영합니다. 실행 보고서에는 바꾼 글의 이전 값과 새 값(`changed` 의 `old`·`new`)이 남고, 요약을 시도했지만 쓰지 않은 글은 이전 값(`failed` 의 `old`)이, 그중 결과가 있던 글은 그 결과(`rejected`)도 남습니다. 같은 파일로 다시 실행하면 이미 고친 글까지 모두 다시 요약해 값을 바꿉니다. 실패한 글만 다시 하거나 중단된 뒤 이어서 할 때는 실행 보고서의 `failed`·`pending` 에 있는 글만 남긴 대상 파일을 쓰세요.
+- **`patch` 주의점**:
+  - 수정 목록: 다섯 키는 모두 문자열이고 `new` 만 빈 문자열(문구 지우기)을 허용합니다. 그 밖의 키(`source`, `note`, `confidence` 등)는 무시합니다. `field` 는 `translated_text`·`title`·`summary` 중 하나, `url` 은 `http(s)://` 로 시작해야 합니다. 형식 오류, 잘못된 일자, 빈 목록, `old` 와 `new` 가 같은 항목, 완전히 같은 항목의 중복은 GCS 에 접속하기 전에 인자 오류(종료 코드 2)로 거부합니다.
+  - 적용 규칙: `old` 는 지금 값의 그 필드에 정확히 한 번 나와야 합니다(겹쳐 나오는 것도 셉니다). 같은 필드의 수정이 여러 개면 모두 원래 값에서 위치를 찾으므로 앞 수정의 결과에 뒤 수정이 걸리지 않고, 바꿀 구간이 겹치면 거부합니다. 한 글의 수정은 전부 적용하거나 전부 적용하지 않습니다. 하나라도 맞지 않으면 그 글은 그대로 두고 실패로 남기며, 같은 일자의 다른 글은 반영합니다.
+  - 결과 검사: 바꾼 필드만 `resummarize` 와 같은 기준(빈 값·실패 문구, 한국어가 아님, 다른 문자가 섞임)으로 검사하고 걸리면 쓰지 않습니다. 같은 필드에 다른 깨진 곳이 남아 있어도 걸리므로, 한 필드의 깨진 곳은 모두 수정 목록에 넣습니다.
+  - 다시 실행: 모든 수정에서 `old` 가 없고 `new` 가 있는 글은 "이미 적용됨"(`already_applied`)으로 남기고 실패로 치지 않습니다. 이미 적용됐는지 판단할 수 없는 다음 경우는 실패로 남깁니다.
+    - 지우는 수정(`new` 가 `""`)에서 `old` 가 없음: 지운 뒤에는 흔적이 없습니다 (`old_not_found`)
+    - `new` 안에 `old` 가 들어 있는 수정(`장비` → `극저온 장비`)에서 값에 `new` 가 이미 있음: 다시 바꾸면 두 번 바뀝니다 (`ambiguous_applied`)
+    - 한 글의 수정 중 일부만 이미 적용된 것처럼 보임: 수정 목록을 만든 뒤 값이 바뀐 것입니다 (이미 적용된 것처럼 보이는 수정을 `old_not_found` 로)
+  - 실패 사유: `excluded_date`(UTC 오늘·어제), `no_agg_file`, `bad_agg_file`, `not_found`, `duplicate_url`, `no_field`(필드가 없거나 문자열이 아님), `old_not_found`, `old_multiple`, `overlap`, `ambiguous_applied`, `check_failed`. 글 단위 실패에는 수정마다의 판정(`patches[].result`)과 이전 값(`old`)이, `check_failed` 에는 적용했지만 쓰지 않은 값(`rejected`)과 걸린 곳(`detail`)이 남습니다.
+  - 미리보기: 글마다 필드와 수정 전후를 앞뒤 20자 문맥과 함께 로그에 보여 주고(바꾸는 부분은 `⟦ ⟧`, 줄바꿈은 `\n`), 실패할 글과 사유도 보여 줍니다. 실행 보고서의 `planned` 에 바꿀 글의 이전 값·새 값이 남습니다. 실패할 글이 있으면 종료 코드 1 입니다.
+  - 실행 보고서에는 바꾼 글의 이전 값과 새 값(`changed` 의 `old`·`new`, 바꾼 필드는 `fields`)이 남습니다.
 - **백업**: 처음 덮어쓰기 전에 원본을 `gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json` 으로 복사합니다. 이미 있으면 덮어쓰지 않으므로 어느 명령을 먼저 하든 이 배치를 하기 전 상태가 남습니다.
-- **롤백**: 해당 일자의 백업을 원래 위치로 복사합니다. 네 명령의 변경이 모두 되돌아가므로, 일부만 되돌리려면 복사한 뒤 남길 명령을 그 일자에 위 실행 순서대로 다시 실행합니다(`fix-korean` 이 항상 먼저, `resummarize` 는 대상 파일에서 그 일자의 줄만 남겨 맨 나중에).
+- **롤백**: 해당 일자의 백업을 원래 위치로 복사합니다. 다섯 명령의 변경이 모두 되돌아가므로, 일부만 되돌리려면 복사한 뒤 남길 명령을 그 일자에 위 실행 순서대로 다시 실행합니다(`fix-korean` 이 항상 먼저, `resummarize` 는 대상 파일에서 그 일자의 줄만 남겨 그 뒤에, `patch` 는 수정 목록에서 그 일자의 항목만 남겨 맨 나중에. `resummarize` 를 다시 하면 값이 바뀌므로 그 글의 `patch` 수정 목록은 새 값에 맞게 다시 만들어야 합니다).
 
   ```bash
   gcloud storage cp gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json \
@@ -218,7 +231,7 @@ tech_news_summary_mcp/
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
 │       ├── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
-│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약)
+│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정)
 ├── tests                          # 단위테스트 
 ├── requirements-dev.txt           # 개발·테스트 전용 의존성 (pytest, pytest-mock, httpx)
 └── requirements.txt    

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 과거 트윗 요약 보완 배치 (1회성, GCP VM 에서 실행)
-# 사용: ./scripts/run_tweet_summary_backfill.sh <fix-korean|retry-errors|summarize|resummarize> [옵션...]
+# 사용: ./scripts/run_tweet_summary_backfill.sh <fix-korean|retry-errors|summarize|resummarize|patch> [옵션...]
 #   예) ./scripts/run_tweet_summary_backfill.sh fix-korean                                              (미리보기)
 #       ./scripts/run_tweet_summary_backfill.sh fix-korean --start-ymd 20261008 --end-ymd 20261008 --execute
 #       ./scripts/run_tweet_summary_backfill.sh retry-errors --execute
@@ -8,6 +8,8 @@
 #       nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --execute > /dev/null 2>&1 &
 #       ./scripts/run_tweet_summary_backfill.sh resummarize --targets data/backfill_summary/fix18/targets18.txt     (미리보기)
 #       ./scripts/run_tweet_summary_backfill.sh resummarize --targets data/backfill_summary/fix18/targets18.txt --execute
+#       ./scripts/run_tweet_summary_backfill.sh patch --patches data/backfill_summary/fix18/patches37_final.json            (미리보기)
+#       ./scripts/run_tweet_summary_backfill.sh patch --patches data/backfill_summary/fix18/patches37_final.json --execute
 
 PJT_HOME="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PJT_HOME" || exit 1

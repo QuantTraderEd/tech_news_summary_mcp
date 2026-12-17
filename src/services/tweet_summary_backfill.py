@@ -10,6 +10,8 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
   summarize    : {user}_posts.json 에 있고 같은 일자 누적 파일에 없는 게시글을 요약해 누적 파일 끝에 추가합니다.
   resummarize  : 대상 파일(한 줄에 "yyyymmdd url")로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해
                  그 자리의 translated_text·title·summary 를 바꿉니다. 한국어가 아닌 결과는 쓰지 않습니다.
+  patch        : 사람이 검토한 수정 목록(JSON, 항목은 {"ymd", "url", "field", "old", "new"})대로 지정한 글의 필드에서
+                 old 부분만 new 로 바꿉니다. 한 글의 수정은 전부 적용하거나 전부 적용하지 않습니다. (Gemini 호출 없음)
 
 요약은 일일 배치와 같은 tweet_summarizer.process_posts() 로 합니다. 프롬프트와 길이 기준은 이 파일에 두지 않습니다.
 
@@ -103,7 +105,9 @@ class RunSummary:
     changed: list = field(default_factory=list)               # 바꾸거나 추가해 올린 게시글 {"date", "url", ...}
     failed: list = field(default_factory=list)                # 요약에 실패한 게시글 {"date", "url", ...}
     bad_files: list = field(default_factory=list)             # 형식이 잘못돼 건너뛴 파일 {"date", "file", "reason"}
-    pending: list = field(default_factory=list)               # (resummarize) 중단돼 처리하지 않은 대상 {"date", "url"}
+    pending: list = field(default_factory=list)               # (resummarize, patch) 중단돼 처리하지 않은 대상 {"date", "url"}
+    planned: list = field(default_factory=list)               # (patch 미리보기) 바꿀 게시글 {"date", "url", "fields", "old", "new"}
+    already_applied: list = field(default_factory=list)       # (patch) 이미 적용돼 바꾸지 않은 게시글 {"date", "url", "fields"}
     gemini_calls: int = 0
 
 
@@ -212,7 +216,9 @@ def record_apply_result(summary: RunSummary, ymd: str, result: str, changed_item
         summary.verify_failed_dates.append(ymd)
 
 
-def log_run_end(name: str, execute: bool, summary: RunSummary, totals: str):
+def log_run_end(name: str, execute: bool, summary: RunSummary, totals: str,
+                failed_message: str = "요약에 실패한 게시글 {count}건 (다시 실행하면 다시 시도합니다)"):
+    """:param failed_message: 실패한 게시글이 있을 때의 안내 문구 ({count} 에 건수)"""
     mode = "실행" if execute else "미리보기"
     logger.info("=" * 50)
     logger.info(f"{name} ({mode}) 종료: 일자 {len(summary.dates)}개, {totals}")
@@ -220,7 +226,7 @@ def log_run_end(name: str, execute: bool, summary: RunSummary, totals: str):
         logger.info(f"  반영한 일자 {len(summary.uploaded_dates)}개, 바꾸거나 추가한 게시글 {len(summary.changed)}건, "
                     f"Gemini 호출 {summary.gemini_calls}회")
     if summary.failed:
-        logger.warning(f"  요약에 실패한 게시글 {len(summary.failed)}건 (다시 실행하면 다시 시도합니다)")
+        logger.warning("  " + failed_message.format(count=len(summary.failed)))
     if summary.conflict_dates:
         logger.warning(f"  동시 수정으로 건너뛴 일자: {summary.conflict_dates} (다시 실행하면 처리됩니다)")
     if summary.verify_failed_dates:
@@ -1044,19 +1050,72 @@ def read_targets_file(path: str) -> list:
         return parse_targets(f.read().splitlines())
 
 
-def find_target_index(agg_posts: list, target_url: str) -> tuple:
+def group_targets_by_date(targets) -> dict:
+    """(일자, url) 목록을 {일자: [url, ...]} 로 묶습니다. 일자 안에서는 처음 나온 순서이고 같은 url 은 한 번만 넣습니다."""
+    by_date = {}
+    for ymd, target_url in targets:
+        by_date.setdefault(ymd, [])
+        if target_url not in by_date[ymd]:
+            by_date[ymd].append(target_url)
+    return by_date
+
+
+def find_url_index(agg_posts: list, target_url: str) -> tuple:
     """
     누적 파일에서 url 이 같은 항목을 찾습니다.
-    :return: (인덱스, None) 또는 (None, 사유). 없음·중복·한국어 원문은 사유를 돌려준다
+    :return: (인덱스, None) 또는 (None, 사유). 없음·중복은 사유를 돌려준다
     """
     indices = [index for index, post in enumerate(agg_posts) if post.get("url") == target_url]
     if not indices:
         return None, REASON_NOT_FOUND
     if len(indices) > 1:
         return None, REASON_DUPLICATE_URL
-    if is_korean_post(agg_posts[indices[0]]):
-        return None, REASON_KOREAN_POST
     return indices[0], None
+
+
+def find_target_index(agg_posts: list, target_url: str) -> tuple:
+    """
+    (resummarize) 누적 파일에서 url 이 같은 항목을 찾습니다. (find_url_index + 한국어 원문 거부)
+    :return: (인덱스, None) 또는 (None, 사유). 없음·중복·한국어 원문은 사유를 돌려준다
+    """
+    index, reason = find_url_index(agg_posts, target_url)
+    if index is not None and is_korean_post(agg_posts[index]):
+        return None, REASON_KOREAN_POST
+    return index, reason
+
+
+def unresolved_recorder(summary: RunSummary, done: set):
+    """
+    (resummarize, patch) 처리할 수 없는 대상을 summary.failed 에 남기는 함수 record(일자, url, 사유) 를 만듭니다.
+    남긴 (일자, url) 은 done 에 더한다. (중단됐을 때 처리하지 않은 대상을 가려내는 데 쓴다)
+    """
+    def record(ymd, target_url, reason):
+        done.add((ymd, target_url))
+        summary.failed.append({"date": ymd, "url": target_url, "reason": reason})
+        logger.error(f"[{ymd}] 처리할 수 없는 대상입니다 ({reason}): {target_url}")
+    return record
+
+
+def read_target_agg(store, ymd: str, target_urls: list, allowed_dates: set, summary: RunSummary, record_unresolved):
+    """
+    (resummarize, patch) 대상 일자의 누적 파일을 읽습니다. 처리 제외 일자(UTC 오늘·어제)는 읽지 않습니다.
+    제외 일자이거나 누적 파일이 없거나 형식이 잘못됐으면 그 일자의 대상을 모두 record_unresolved(일자, url, 사유) 로 남기고
+    summary.dates[ymd] 에 일자 결과({"targets", "unresolved", "result"})를 쓴 뒤 None 을 돌려줍니다. GCS 접근 오류는 그대로 올린다.
+    """
+    if ymd not in allowed_dates:
+        summary.dates[ymd] = {"targets": len(target_urls), "unresolved": len(target_urls), "result": RESULT_EXCLUDED}
+        for target_url in target_urls:
+            record_unresolved(ymd, target_url, REASON_EXCLUDED_DATE)
+        return None
+
+    agg = read_agg_or_skip(store, ymd, summary)
+    if agg is None:
+        bad_file = summary.dates.get(ymd, {}).get("result") == RESULT_BAD_FILE
+        summary.dates[ymd] = {"targets": len(target_urls), "unresolved": len(target_urls),
+                              "result": RESULT_BAD_FILE if bad_file else RESULT_NO_AGG_FILE}
+        for target_url in target_urls:
+            record_unresolved(ymd, target_url, REASON_BAD_AGG_FILE if bad_file else REASON_NO_AGG_FILE)
+    return agg
 
 
 def check_only_fields_resummarized(original: list, updated: list, changed: set) -> tuple:
@@ -1144,42 +1203,22 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
     """
     summary = summary if summary is not None else RunSummary()
     rules = StopRules(summary, stop_requested)
-    by_date = {}
-    for ymd, target_url in targets:
-        by_date.setdefault(ymd, [])
-        if target_url not in by_date[ymd]:
-            by_date[ymd].append(target_url)
+    by_date = group_targets_by_date(targets)
     dates = sorted(by_date)
     allowed_dates = set(select_dates(dates, today=today))
     logger.info(f"resummarize ({'실행' if execute else '미리보기'}): 대상 {sum(len(urls) for urls in by_date.values())}건, "
                 f"일자 {len(dates)}개 {dates[0] + '~' + dates[-1] if dates else ''}")
     totals = Counter()
     done = set()   # 바꿨거나 실패로 남겼거나 미리보기로 확인한 (일자, url)
-
-    def record_unresolved(ymd, target_url, reason):
-        done.add((ymd, target_url))
-        summary.failed.append({"date": ymd, "url": target_url, "reason": reason})
-        logger.error(f"[{ymd}] 처리할 수 없는 대상입니다 ({reason}): {target_url}")
+    record_unresolved = unresolved_recorder(summary, done)
 
     for ymd in dates:
         urls = by_date[ymd]
         if rules.signal_received():
             break
-        if ymd not in allowed_dates:
-            summary.dates[ymd] = {"targets": len(urls), "unresolved": len(urls), "result": RESULT_EXCLUDED}
-            totals.update(targets=len(urls), unresolved=len(urls))
-            for target_url in urls:
-                record_unresolved(ymd, target_url, REASON_EXCLUDED_DATE)
-            continue
-
-        agg = read_agg_or_skip(store, ymd, summary)
+        agg = read_target_agg(store, ymd, urls, allowed_dates, summary, record_unresolved)
         if agg is None:
-            bad_file = summary.dates.get(ymd, {}).get("result") == RESULT_BAD_FILE
-            summary.dates[ymd] = {"targets": len(urls), "unresolved": len(urls),
-                                  "result": RESULT_BAD_FILE if bad_file else RESULT_NO_AGG_FILE}
             totals.update(targets=len(urls), unresolved=len(urls))
-            for target_url in urls:
-                record_unresolved(ymd, target_url, REASON_BAD_AGG_FILE if bad_file else REASON_NO_AGG_FILE)
             continue
 
         found = []   # (인덱스, url)
@@ -1276,10 +1315,409 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
 
 
 # ============================================================
+# ⑤ patch
+# ============================================================
+
+# 수정 목록 항목의 필수 키 (그 밖의 키는 무시한다)
+PATCH_KEYS = ("ymd", "url", "field", "old", "new")
+# 미리보기·로그에서 바꾸는 부분 앞뒤로 보여 줄 글자 수
+PATCH_CONTEXT_WIDTH = 20
+
+# 수정 1건의 판정 (실행 보고서 failed 의 patches[].result). 실패면 아래 사유 중 하나
+PATCH_OK = "ok"                                 # old 가 원래 값에 정확히 한 번 나옴 (바꿀 수 있음)
+PATCH_ALREADY_APPLIED = "already_applied"       # old 가 없고 new 가 있음
+REASON_NO_FIELD = "no_field"                    # 지정한 필드가 없거나 값이 문자열이 아님
+REASON_OLD_NOT_FOUND = "old_not_found"          # old 가 없음 (이미 적용됐다고 볼 수 없는 경우 포함, plan_post_patches)
+REASON_OLD_MULTIPLE = "old_multiple"            # old 가 두 번 이상 나옴 (겹쳐 나오는 것도 센다)
+REASON_OVERLAP = "overlap"                      # 같은 필드의 다른 수정과 바꿀 구간이 겹침
+REASON_AMBIGUOUS_APPLIED = "ambiguous_applied"  # old 가 new 안에 들어 있고 값에 new 가 이미 있어 이미 적용됐는지 알 수 없음
+# 결과 검사 실패는 resummarize 와 같은 REASON_CHECK_FAILED
+
+# 한 글에 대한 판정 (PatchPlan.status)
+PLAN_APPLY = "apply"
+PLAN_ALREADY_APPLIED = "already_applied"
+PLAN_FAILED = "failed"
+
+
+def parse_patches(items) -> list:
+    """
+    수정 목록(JSON 에서 읽은 값)을 확인해 필수 키만 남긴 dict 목록으로 돌려줍니다. 파일 순서 그대로입니다.
+    항목은 {"ymd", "url", "field", "old", "new"} 객체이고 모두 문자열이며, new 만 빈 문자열("", 문구를 지움)을 허용합니다.
+    그 밖의 키(source, note, confidence 등)는 무시합니다.
+    :raise ValueError: 목록이 아니거나 비었음, 항목 형식 오류, 잘못된 일자, url 이 http(s):// 로 시작하지 않음,
+                       field 가 요약 필드가 아님, old == new, 완전히 같은 항목(무시하는 키 제외)의 중복
+    """
+    if not isinstance(items, list):
+        raise ValueError("수정 목록은 JSON 배열이어야 합니다")
+    if not items:
+        raise ValueError("수정 목록이 비어 있습니다")
+    patches, first_seen = [], {}
+    for item_no, item in enumerate(items, start=1):
+        where = f"{item_no}번째 항목"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}이 객체가 아닙니다")
+        for key in PATCH_KEYS:
+            if key not in item:
+                raise ValueError(f"{where}에 {key} 가 없습니다")
+            if not isinstance(item[key], str):
+                raise ValueError(f"{where}의 {key} 가 문자열이 아닙니다")
+            if key != "new" and not item[key]:
+                raise ValueError(f"{where}의 {key} 가 비어 있습니다")
+        patch = {key: item[key] for key in PATCH_KEYS}
+        try:
+            if not re.fullmatch(r"\d{8}", patch["ymd"]):
+                raise ValueError(patch["ymd"])
+            parse_ymd(patch["ymd"])
+        except ValueError:
+            raise ValueError(f"{where}의 일자가 잘못됐습니다 (yyyymmdd): {patch['ymd']}")
+        if not patch["url"].startswith(("https://", "http://")):
+            raise ValueError(f"{where}의 url 이 http(s):// 로 시작하지 않습니다: {patch['url']}")
+        if patch["field"] not in SUMMARY_FIELDS:
+            raise ValueError(f"{where}의 field 는 {', '.join(SUMMARY_FIELDS)} 중 하나여야 합니다: {patch['field']}")
+        if patch["old"] == patch["new"]:
+            raise ValueError(f"{where}의 old 와 new 가 같습니다")
+        key = tuple(patch.values())
+        if key in first_seen:
+            raise ValueError(f"{first_seen[key]}번째 항목과 {item_no}번째 항목이 같습니다")
+        first_seen[key] = item_no
+        patches.append(patch)
+    return patches
+
+
+def read_patches_file(path: str) -> list:
+    """
+    수정 목록 파일(UTF-8 JSON)을 읽어 parse_patches 결과를 돌려줍니다.
+    :raise OSError: 파일을 읽지 못함
+    :raise ValueError: JSON 형식 오류, UTF-8 이 아님, parse_patches 의 형식 오류
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        try:
+            items = json.load(f)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"JSON 형식 오류: {e}") from e
+    return parse_patches(items)
+
+
+def find_all(text: str, sub: str) -> list:
+    """text 에서 sub 가 나오는 모든 시작 위치. 겹쳐 나오는 것도 센다 ("ㅋㅋ" 는 "ㅋㅋㅋ" 안에 두 번)"""
+    positions = []
+    start = text.find(sub)
+    while start != -1:
+        positions.append(start)
+        start = text.find(sub, start + 1)
+    return positions
+
+
+def locate_patch(value, patch: dict) -> tuple:
+    """
+    수정 1건을 지금 값(value)에서 찾아 판정합니다.
+    :return: (판정, 시작 위치 또는 None, 설명 또는 None). 판정은 PATCH_OK, PATCH_ALREADY_APPLIED 또는 실패 사유
+    """
+    if not isinstance(value, str):
+        return REASON_NO_FIELD, None, "필드가 없거나 값이 문자열이 아님"
+    old, new = patch["old"], patch["new"]
+    positions = find_all(value, old)
+    new_found = new != "" and new in value
+    if len(positions) > 1:
+        return REASON_OLD_MULTIPLE, None, f"old 가 {len(positions)}번 나옴"
+    if len(positions) == 1:
+        # new 안에 old 가 들어 있으면("장비" -> "극저온 장비") 적용한 뒤에도 old 가 new 안에 남는다.
+        # 값에 new 가 이미 있으면 이미 적용한 글인지 원래 그런 글인지 구별할 수 없고, 다시 바꾸면
+        # "극저온 극저온 장비" 처럼 두 번 바뀌므로 실패로 둔다 (애매하면 실패)
+        if old in new and new_found:
+            return (REASON_AMBIGUOUS_APPLIED, positions[0],
+                    "old 가 new 안에 들어 있고 값에 new 가 이미 있어 이미 적용됐는지 알 수 없음")
+        return PATCH_OK, positions[0], None
+    if new_found:
+        return PATCH_ALREADY_APPLIED, None, None
+    if new == "":
+        # 지우는 수정은 적용한 뒤에 흔적이 남지 않아, 이미 적용한 것인지 old 를 잘못 적었거나 다른 실행이 값을 바꾼 것인지
+        # 구별할 수 없다. 그래서 이미 적용됨으로 보지 않고 실패로 둔다 (애매하면 실패)
+        return REASON_OLD_NOT_FOUND, None, "old 가 없음 (new 가 빈 문자열이라 이미 적용됐는지 알 수 없음)"
+    return REASON_OLD_NOT_FOUND, None, "old 와 new 가 모두 없음"
+
+
+def patched_value_problem(name: str, value: str, source) -> str:
+    """
+    수정 목록을 적용한 필드 값을 쓸 수 없으면 사유, 쓸 수 있으면 None.
+    resummarize 결과와 같은 검사: 빈 값·실패 문구, 한국어가 아님(looks_non_korean), 다른 문자가 섞임(find_mixed_script, 원문 source 와 대조)
+    """
+    if tweet_summarizer._get_reusable_value({name: value}, name) is None:
+        return f"{name} 가 실패 문구이거나 비어 있음"
+    if looks_non_korean(value):
+        return f"{name} 가 한국어가 아님"
+    findings = find_mixed_script(value, source)
+    if findings:
+        return f"{name} 에 다른 문자가 섞임 ({'; '.join(findings)})"
+    return None
+
+
+@dataclass
+class PatchPlan:
+    """한 글에 대한 수정 목록의 판정 (plan_post_patches)"""
+    status: str                                   # PLAN_APPLY | PLAN_ALREADY_APPLIED | PLAN_FAILED
+    results: list                                 # 수정마다 {"field", "old", "new", "result", ["detail"]} (수정 목록 순서)
+    starts: list                                  # 수정마다 원래 값에서 old 의 시작 위치 (찾지 못했으면 None)
+    reason: str = None                            # (실패) 글의 실패 사유: 수정 목록 순서로 처음 걸린 사유
+    detail: str = None                            # (결과 검사 실패) 걸린 곳 설명
+    values: dict = field(default_factory=dict)    # (적용, 결과 검사 실패) 수정한 필드 -> 수정 목록을 적용한 값
+
+    @property
+    def fields(self) -> list:
+        """수정하는 필드 이름 (SUMMARY_FIELDS 순서)"""
+        return [name for name in SUMMARY_FIELDS if any(item["field"] == name for item in self.results)]
+
+
+def plan_post_patches(post: dict, patches: list) -> PatchPlan:
+    """
+    한 글에 대한 수정 목록을 판정하고, 모두 적용할 수 있으면 적용한 값을 만듭니다. post 는 바꾸지 않습니다.
+      - 수정마다 old 를 원래 값에서 찾는다(locate_patch). 앞 수정의 결과에 뒤 수정이 걸리지 않는다
+      - 같은 필드에서 바꿀 구간이 겹치면 겹친 수정을 모두 overlap 으로 본다. 맞닿은 구간은 겹치지 않는다
+      - 하나라도 실패면 글 전체를 실패로 본다 (전부 적용하거나 전부 적용하지 않음)
+      - 모든 수정이 이미 적용됨이면 이미 적용된 글로 본다
+      - 일부만 이미 적용됨이고 나머지는 바꿀 수 있으면, 수정 목록을 만든 뒤에 값이 바뀐 것이어서 이미 적용됐다고 볼 수 없다.
+        이미 적용됨이던 수정을 old_not_found 로 바꿔 실패로 둔다 (애매하면 실패)
+      - 적용한 값은 수정한 필드만 검사한다(patched_value_problem). 걸리면 사유 check_failed
+    """
+    results, starts = [], []
+    for patch in patches:
+        verdict, start, detail = locate_patch(post.get(patch["field"]), patch)
+        item = {"field": patch["field"], "old": patch["old"], "new": patch["new"], "result": verdict}
+        if detail:
+            item["detail"] = detail
+        results.append(item)
+        starts.append(start)
+
+    ok = [k for k, item in enumerate(results) if item["result"] == PATCH_OK]
+    for a_pos, a in enumerate(ok):
+        for b in ok[a_pos + 1:]:
+            if results[a]["field"] != results[b]["field"]:
+                continue
+            if starts[a] < starts[b] + len(results[b]["old"]) and starts[b] < starts[a] + len(results[a]["old"]):
+                for k, other in ((a, b), (b, a)):
+                    results[k]["result"] = REASON_OVERLAP
+                    results[k]["detail"] = f"같은 글의 {other + 1}번째 수정과 바꿀 구간이 겹침"
+
+    verdicts = [item["result"] for item in results]
+    if all(v == PATCH_ALREADY_APPLIED for v in verdicts):
+        return PatchPlan(PLAN_ALREADY_APPLIED, results, starts)
+    failures = [v for v in verdicts if v not in (PATCH_OK, PATCH_ALREADY_APPLIED)]
+    if not failures and PATCH_ALREADY_APPLIED in verdicts:
+        for item in results:
+            if item["result"] == PATCH_ALREADY_APPLIED:
+                item["result"] = REASON_OLD_NOT_FOUND
+                item["detail"] = "old 가 없고 new 는 있지만 같은 글의 다른 수정이 적용 전이라 이미 적용됐다고 볼 수 없음"
+        failures = [item["result"] for item in results if item["result"] != PATCH_OK]
+    if failures:
+        return PatchPlan(PLAN_FAILED, results, starts, reason=failures[0])
+
+    # 모두 바꿀 수 있음: 필드마다 원래 값에서 뒤쪽 구간부터 바꾼다 (구간이 겹치지 않으므로 앞쪽 위치는 그대로다)
+    values = {}
+    for name in SUMMARY_FIELDS:
+        located = sorted((k for k, item in enumerate(results) if item["field"] == name),
+                         key=lambda k: starts[k], reverse=True)
+        if not located:
+            continue
+        value = post[name]
+        for k in located:
+            value = value[:starts[k]] + results[k]["new"] + value[starts[k] + len(results[k]["old"]):]
+        values[name] = value
+    problems = [problem for name, value in values.items()
+                if (problem := patched_value_problem(name, value, post.get("text")))]
+    if problems:
+        return PatchPlan(PLAN_FAILED, results, starts, reason=REASON_CHECK_FAILED, detail="; ".join(problems),
+                         values=values)
+    return PatchPlan(PLAN_APPLY, results, starts, values=values)
+
+
+def check_only_patches_applied(original: list, updated: list, changed: dict) -> tuple:
+    """
+    updated 가 original 에서 changed 항목의 지정한 필드만 수정 목록을 적용한 값으로 바뀐 것인지 확인합니다.
+    :param changed: {인덱스: 그 글의 수정 목록}
+    changed 에 든 항목: url 이 original 안에서 하나뿐이고 수정 목록의 url 과 같으며, 원래 값에 수정 목록을 모두 적용할 수 있고
+                       (plan_post_patches 의 판정이 적용, 결과 검사 포함), 지정한 필드는 적용한 값과 정확히 같고,
+                       키·키 순서와 나머지 값은 그대로.
+    나머지 항목: 원본과 같음
+    :return: (통과 여부, 실패 사유)
+    """
+    if len(original) != len(updated):
+        return False, f"게시글 수가 다름 ({len(original)} -> {len(updated)})"
+    url_counts = Counter(post.get("url") for post in original)
+    for index, (before, after) in enumerate(zip(original, updated)):
+        if index in changed:
+            patches = changed[index]
+            before_url = before.get("url")
+            if not isinstance(before_url, str) or not before_url:
+                return False, f"{index}번 게시글에 url 이 없음"
+            if url_counts[before_url] != 1:
+                return False, f"{index}번 게시글의 url 이 누적 파일 안에서 겹침: {before_url}"
+            if not patches or any(patch["url"] != before_url for patch in patches):
+                return False, f"{index}번 게시글의 url 이 수정 목록의 url 과 다름"
+            plan = plan_post_patches(before, patches)
+            if plan.status != PLAN_APPLY:
+                return False, f"{index}번 게시글에 수정 목록을 적용할 수 없음 ({plan.reason})"
+            if list(after) != list(before):
+                return False, f"{index}번 게시글의 키 또는 키 순서가 바뀜"
+            for key in before:
+                if key in plan.values:
+                    if after[key] != plan.values[key]:
+                        return False, f"{index}번 게시글의 {key} 가 수정 목록을 적용한 값과 다름"
+                elif after[key] != before[key]:
+                    return False, f"{index}번 게시글의 {key} 가 바뀜 (수정하지 않는 값)"
+        elif after != before or list(after) != list(before):
+            return False, f"{index}번 게시글이 바뀜 (수정 대상이 아님)"
+    return True, None
+
+
+def _show_text(text: str) -> str:
+    """로그에 한 줄로 보이도록 줄바꿈을 \\n 으로 바꿉니다"""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def patch_context(value: str, start: int, end: int, replacement: str, width: int = PATCH_CONTEXT_WIDTH) -> tuple:
+    """
+    value[start:end] 를 replacement 로 바꾸는 수정을 앞뒤 width 글자의 문맥과 함께 보여 줄 (수정 전, 수정 후) 문자열.
+    바꾸는 부분은 ⟦ ⟧ 로 감싸고, 줄바꿈은 \\n 으로, 잘린 문맥은 … 로 표시합니다.
+    """
+    head = _show_text(value[max(0, start - width):start])
+    tail = _show_text(value[end:end + width])
+    prefix = "…" if start - width > 0 else ""
+    suffix = "…" if end + width < len(value) else ""
+    return (f"{prefix}{head}⟦{_show_text(value[start:end])}⟧{tail}{suffix}",
+            f"{prefix}{head}⟦{_show_text(replacement)}⟧{tail}{suffix}")
+
+
+def log_patch_plan(ymd: str, target_url: str, index: int, post: dict, plan: PatchPlan):
+    """한 글의 판정과 수정마다의 수정 전후(앞뒤 문맥 포함)를 로그로 보여 줍니다. (미리보기와 실행 공통)"""
+    if plan.status == PLAN_APPLY:
+        logger.info(f"[{ymd}] 수정 대상: {target_url} ({index}번 게시글, 수정 {len(plan.results)}개)")
+    elif plan.status == PLAN_ALREADY_APPLIED:
+        logger.info(f"[{ymd}] 이미 적용된 글이라 바꾸지 않습니다: {target_url} ({index}번 게시글)")
+    else:
+        logger.warning(f"[{ymd}] 수정할 수 없는 글이라 그대로 둡니다 ({plan.reason}): {target_url} ({index}번 게시글)"
+                       + (f" - {plan.detail}" if plan.detail else ""))
+    for item, start in zip(plan.results, plan.starts):
+        log = logger.info if item["result"] in (PATCH_OK, PATCH_ALREADY_APPLIED) else logger.warning
+        label = "" if item["result"] == PATCH_OK else f" [{item['result']}]"
+        if start is None:
+            log(f"    {item['field']}{label}: old '{_show_text(item['old'])}' -> new '{_show_text(item['new'])}'"
+                + (f" ({item['detail']})" if item.get("detail") else ""))
+            continue
+        before, after = patch_context(post[item["field"]], start, start + len(item["old"]), item["new"])
+        log(f"    {item['field']}{label}: {before}"
+            + (f" ({item['detail']})" if item.get("detail") else ""))
+        log(f"    {' ' * len(item['field'] + label)}  -> {after}")
+
+
+def run_patch(store, patches: list, execute: bool = False, stop_requested=lambda: False,
+              summary: RunSummary = None, today: dt.date = None) -> RunSummary:
+    """
+    사람이 검토한 수정 목록(parse_patches)대로 지정한 글의 지정한 필드에서 old 부분만 new 로 바꿉니다. (Gemini 호출 없음)
+    - 오래된 일자부터, 일자 안에서는 수정 목록에 글이 처음 나온 순서대로 판정한다. 같은 글의 수정은 파일 안 위치와 관계없이 함께 본다.
+      바뀌는 것은 지정한 필드의 old 부분뿐이고 다른 값·항목 순서·키 순서는 그대로.
+    - 한 글의 수정은 전부 적용하거나 전부 적용하지 않는다(plan_post_patches). 적용하지 못한 글은 실패(summary.failed)로 남기고
+      같은 일자의 다른 글은 반영한다. 이미 적용된 글은 summary.already_applied 에 남기고 실패로 치지 않는다.
+    - 처리 제외 일자(UTC 오늘·어제)는 읽지 않는다. 누적 파일이 없거나 형식이 잘못됐거나, url 이 없거나 겹치는 글은 실패로 남긴다.
+      한국어 원문 글도 거부하지 않는다 (지정한 필드만 바꾸고 결과를 검사하므로).
+    - execute=False 이면 쓰지 않고, 바꿀 글(summary.planned)과 실패할 글·사유를 보여 준다.
+    - 종료 신호는 일자를 시작할 때마다 확인한다. (일자 안의 처리는 Gemini 를 부르지 않아 금방 끝난다) 남은 글은 summary.pending 에 남긴다.
+    """
+    summary = summary if summary is not None else RunSummary()
+    by_date = group_targets_by_date((patch["ymd"], patch["url"]) for patch in patches)
+    post_patches = {}
+    for patch in patches:
+        post_patches.setdefault((patch["ymd"], patch["url"]), []).append(patch)
+    dates = sorted(by_date)
+    allowed_dates = set(select_dates(dates, today=today))
+    logger.info(f"patch ({'실행' if execute else '미리보기'}): 수정 {len(patches)}개, "
+                f"게시글 {sum(len(urls) for urls in by_date.values())}건, "
+                f"일자 {len(dates)}개 {dates[0] + '~' + dates[-1] if dates else ''}")
+    totals = Counter()
+    done = set()   # 바꿨거나 실패·이미 적용됨으로 남겼거나 미리보기로 확인한 (일자, url)
+    record_unresolved = unresolved_recorder(summary, done)
+
+    for ymd in dates:
+        urls = by_date[ymd]
+        if stop_requested():
+            summary.stop_reason = "signal"
+            logger.info(f"[{ymd}] 종료 신호를 받아 이 일자부터 처리하지 않습니다.")
+            break
+        patch_cnt = sum(len(post_patches[(ymd, target_url)]) for target_url in urls)
+        agg = read_target_agg(store, ymd, urls, allowed_dates, summary, record_unresolved)
+        if agg is None:
+            summary.dates[ymd]["patches"] = patch_cnt
+            totals.update(targets=len(urls), patches=patch_cnt, unresolved=len(urls))
+            continue
+
+        row = {"posts": len(agg.posts), "targets": len(urls), "patches": patch_cnt, "found": 0, "unresolved": 0,
+               "to_change": 0, "already_applied": 0, "failed": 0}
+        summary.dates[ymd] = row
+        updated = list(agg.posts)
+        changed, changed_items = {}, []
+        for target_url in urls:
+            index, reason = find_url_index(agg.posts, target_url)
+            if reason:
+                row["unresolved"] += 1
+                record_unresolved(ymd, target_url, reason)
+                continue
+            row["found"] += 1
+            done.add((ymd, target_url))
+            post = agg.posts[index]
+            plan = plan_post_patches(post, post_patches[(ymd, target_url)])
+            log_patch_plan(ymd, target_url, index, post, plan)
+            if plan.status == PLAN_ALREADY_APPLIED:
+                row["already_applied"] += 1
+                summary.already_applied.append({"date": ymd, "url": target_url, "fields": plan.fields})
+            elif plan.status == PLAN_FAILED:
+                row["failed"] += 1
+                item = {"date": ymd, "url": target_url, "reason": plan.reason, "patches": plan.results,
+                        "old": summary_values(post)}
+                if plan.reason == REASON_CHECK_FAILED:
+                    item["rejected"] = dict(plan.values)     # 수정 목록을 적용했지만 검사에 걸린 값
+                    item["detail"] = plan.detail
+                summary.failed.append(item)
+            else:
+                new_post = {**post, **plan.values}            # 있는 키만 바꾸므로 키 순서는 그대로
+                updated[index] = new_post
+                changed[index] = post_patches[(ymd, target_url)]
+                changed_items.append({"date": ymd, "url": target_url, "fields": plan.fields,
+                                      "old": summary_values(post), "new": summary_values(new_post)})
+        row["to_change"] = len(changed)
+        totals.update(targets=row["targets"], patches=patch_cnt, found=row["found"], unresolved=row["unresolved"],
+                      to_change=row["to_change"], already_applied=row["already_applied"], failed=row["failed"])
+
+        if not execute:
+            row["result"] = RESULT_PREVIEW
+            summary.planned.extend(changed_items)
+        elif changed:
+            result = apply_date(store, ymd, agg, updated,
+                                lambda: check_only_patches_applied(agg.posts, updated, changed))
+            record_apply_result(summary, ymd, result, changed_items)
+        else:
+            row["result"] = RESULT_NO_CHANGE
+
+    if summary.stop_reason:
+        summary.pending = [{"date": ymd, "url": target_url}
+                           for ymd in dates for target_url in by_date[ymd] if (ymd, target_url) not in done]
+    finish_summary(summary)
+    log_run_end("patch", execute, summary,
+                f"게시글 {totals['targets']}건(수정 {totals['patches']}개), 찾음 {totals['found']}건, "
+                f"처리할 수 없음 {totals['unresolved']}건, {'바꿀' if not execute else '바꾸려 한'} 글 {totals['to_change']}건, "
+                f"이미 적용됨 {totals['already_applied']}건, 수정할 수 없음 {totals['failed']}건",
+                failed_message="수정하지 못한 게시글 {count}건 (기존 값을 그대로 둡니다. 수정 목록을 확인하세요)")
+    for item in summary.failed:
+        logger.warning(f"  처리하지 못한 대상 [{item['date']}] {item['url']} ({item['reason']})")
+    if summary.pending:
+        logger.warning(f"  중단돼 처리하지 않은 대상 {len(summary.pending)}건: "
+                       f"{[item['date'] + ' ' + item['url'] for item in summary.pending]}")
+    return summary
+
+
+# ============================================================
 # CLI
 # ============================================================
 
-COMMANDS = ("fix-korean", "retry-errors", "summarize", "resummarize")
+COMMANDS = ("fix-korean", "retry-errors", "summarize", "resummarize", "patch")
 
 
 def _ymd_arg(value: str) -> str:
@@ -1317,6 +1755,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_resummarize.add_argument("--targets", required=True,
                                help="대상 파일 (한 줄에 'yyyymmdd url', 빈 줄과 # 으로 시작하는 줄은 무시)")
     p_resummarize.add_argument("--execute", action="store_true", help="GCS 에 반영 (없으면 미리보기)")
+    # resummarize 와 같은 이유로 일자 범위·계정 옵션을 받지 않는다
+    p_patch = sub.add_parser("patch", help="수정 목록(JSON)대로 지정한 글의 필드에서 깨진 부분만 바꿈 (Gemini 호출 없음)")
+    p_patch.add_argument("--patches", required=True,
+                         help='수정 목록 파일 (UTF-8 JSON 배열, 항목은 {"ymd", "url", "field", "old", "new"})')
+    p_patch.add_argument("--execute", action="store_true", help="GCS 에 반영 (없으면 미리보기)")
     return parser
 
 
@@ -1334,7 +1777,8 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
     """
     실행 보고서를 로컬 {LOCAL_WORK_DIR}/reports/{YYYYmmdd_HHMMSS}_{command}.json 에 씁니다. (GCS 에는 쓰지 않는다)
     resummarize 는 대상 파일 경로·대상 수·중단돼 처리하지 않은 대상(pending)을 더 남긴다.
-    :param targets: (resummarize) 대상 파일에서 읽은 (일자, url) 목록
+    patch 는 수정 목록 파일 경로·수정 수·pending·이미 적용된 글(already_applied)·미리보기에서 바꿀 글(planned)을 더 남긴다.
+    :param targets: (resummarize) 대상 파일에서 읽은 (일자, url) 목록, (patch) 수정 목록 파일에서 읽은 수정 목록
     :return: 저장한 경로
     """
     report = {
@@ -1361,6 +1805,12 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
         report["targets_file"] = args.targets
         report["target_count"] = len(targets) if targets is not None else None
         report["pending"] = summary.pending
+    elif args.command == "patch":
+        report["patches_file"] = args.patches
+        report["patch_count"] = len(targets) if targets is not None else None
+        report["pending"] = summary.pending
+        report["already_applied"] = summary.already_applied
+        report["planned"] = summary.planned
     file_name = f"{started_at.strftime('%Y%m%d_%H%M%S')}_{args.command}.json"
     # save_local_json 의 기본 폴더는 image_urls 보완 배치의 것이므로 반드시 이 배치의 폴더를 넘긴다
     return save_local_json(os.path.join("reports", file_name), report, local_dir=LOCAL_WORK_DIR)
@@ -1382,6 +1832,12 @@ def main(argv=None, store=None) -> int:
             targets = read_targets_file(args.targets)
         except (OSError, ValueError) as e:
             parser.error(f"대상 파일을 읽지 못했습니다 ({args.targets}): {e}")
+    elif args.command == "patch":
+        # 수정 목록 오류도 인자 오류로 거부한다 (저장소를 만들기 전)
+        try:
+            targets = read_patches_file(args.patches)
+        except (OSError, ValueError) as e:
+            parser.error(f"수정 목록 파일을 읽지 못했습니다 ({args.patches}): {e}")
 
     logger.info(f"==== tweet_summary_backfill {args.command} ({'실행' if args.execute else '미리보기'}) ====")
     logger.info(f"args => {vars(args)}")
@@ -1396,7 +1852,7 @@ def main(argv=None, store=None) -> int:
 
     try:
         store = store or create_store()
-        if args.command != "resummarize":
+        if args.command not in ("resummarize", "patch"):
             dates = select_dates(store.list_agg_dates(), args.start_ymd, args.end_ymd)
         stop_requested = lambda: stop_flag["stop"]
         previous_handlers = {sig: signal.signal(sig, handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -1408,8 +1864,10 @@ def main(argv=None, store=None) -> int:
             elif args.command == "summarize":
                 run_summarize(store, dates, args.usernames, execute=args.execute,
                               stop_requested=stop_requested, summary=summary)
-            else:
+            elif args.command == "resummarize":
                 run_resummarize(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
+            else:
+                run_patch(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
