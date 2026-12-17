@@ -419,7 +419,11 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 logger.info(f"  - 내용 길이({text_len}) >= 250. 한국어 원문이라 번역은 생략하고 타이틀 & 요약을 생성 진행합니다.")
             else:
                 logger.info(f"  - 내용 길이({text_len}) >= 250. 번역 및 타이틀 & 요약을 생성 진행합니다.")
-                translation_prompt = f"Translate the following English text to Korean:\n\n---\n{original_text}\n---"
+                translation_prompt = (
+                    f"Translate the following English text to Korean. "
+                    f"Provide only the Korean translation itself, "
+                    f"without any introductory sentence, notes, explanations, or separator lines.\n\n"
+                    f"---\n{original_text}\n---")
                 field_prompts.append(('translated_text', translation_prompt))
 
             title_prompt = (f"Create a concise and representative title in Korean for the following English text. "
