@@ -1644,18 +1644,145 @@ def test_process_posts_length_thresholds_without_candidate(pp_env, text, expecte
     assert stats['gemini_calls'] == expected_calls
 
 
-def test_process_posts_long_translation_prompt_asks_for_translation_only(pp_env):
-    """250자 이상 비한국어 글의 번역 프롬프트는 안내 문구·설명·구분선 없이 번역문만 달라고 요청한다."""
+# 프롬프트 4개에 공통으로 들어가는 언어 지시 (원문 앞의 지시문 안, 원문 뒤)
+_KOREAN_ONLY = "Write only in Korean (Hangul), never in the original language of the text."
+_KOREAN_ONLY_REMINDER = "Answer only in Korean, never in the original language of the text."
+
+# 250자 이상 일본어 원문 (번역 + 제목 + 요약 대상)
+_JA_LONG_TEXT = "ジャパンディスプレイの前身は日立製作所・茂原工場です。" * 10
+# 15자 이상 250자 미만 일본어 원문 (번역만 대상)
+_JA_MID_TEXT = "ジャパンディスプレイの前身は日立製作所・茂原工場です。ブラウン管が源流です。"
+
+
+def _expected_long_prompts(text):
+    """250자 이상 비한국어 글의 프롬프트 (번역, 제목, 요약 순서)"""
+    return [
+        ("Translate the following text into Korean. "
+         "Write only in Korean (Hangul), never in the original language of the text. "
+         "Provide only the Korean translation itself, "
+         "without any introductory sentence, notes, explanations, or separator lines."
+         f"\n\n---\n{text}\n---\n"
+         "Answer only in Korean, never in the original language of the text."),
+        ("Create a concise and representative title in Korean for the following text. "
+         "Write only in Korean (Hangul), never in the original language of the text. "
+         "Provide only the title text without any quotation marks or extra words."
+         f"\n\n---\n{text}\n---\n"
+         "Answer only in Korean, never in the original language of the text."),
+        ("Summarize the following text into a 3-point bullet list in most natural and modern Korean. "
+         "Write only in Korean (Hangul), never in the original language of the text. "
+         "Do not provide any other explanations or the original text.:"
+         f"\n\n---\n{text}\n---\n"
+         "Answer only in Korean, never in the original language of the text."),
+    ]
+
+
+def _expected_mid_translation_prompt(text):
+    """15자 이상 250자 미만 비한국어 글의 번역 프롬프트"""
+    return ("Translate the following text into most natural and modern Korean. "
+            "Write only in Korean (Hangul), never in the original language of the text. "
+            "Translate every sentence without omitting any, and provide only one translation "
+            "without any other options or labels.:"
+            f"\n\n---\n{text}\n---\n"
+            "Answer only in Korean, never in the original language of the text.")
+
+
+@pytest.mark.parametrize("text", [_long_text('1a'), _JA_LONG_TEXT], ids=["english", "japanese"])
+def test_process_posts_long_translation_prompt_asks_for_translation_only(pp_env, text):
+    """
+    250자 이상 비한국어 글의 번역 프롬프트는 안내 문구·설명·구분선 없이 번역문만 달라고 요청한다.
+    원문을 영어로 단정하지 않고, 원문 앞뒤에서 한국어로만 쓰라고 요청한다. (일본어 원문도 같은 프롬프트)
+    """
     gemini, run = pp_env
-    text = _long_text('1a')
 
     run([_make_post('1a', text)], {})
 
     assert gemini.calls[0] == ('translated_text', text)
-    assert gemini.prompts[0] == (
-        "Translate the following English text to Korean. Provide only the Korean translation itself, "
-        "without any introductory sentence, notes, explanations, or separator lines."
-        f"\n\n---\n{text}\n---")
+    assert gemini.prompts[0] == _expected_long_prompts(text)[0]
+
+
+@pytest.mark.parametrize("text", [_long_text('1a'), _JA_LONG_TEXT], ids=["english", "japanese"])
+def test_process_posts_long_title_and_summary_prompts_ask_for_korean(pp_env, text):
+    """250자 이상 비한국어 글의 제목·요약 프롬프트는 원문을 영어로 단정하지 않고, 원문 앞뒤에서 한국어로만 쓰라고 요청한다."""
+    gemini, run = pp_env
+
+    run([_make_post('1a', text)], {})
+
+    assert [kind for kind, _ in gemini.calls] == ['translated_text', 'title', 'summary']
+    assert gemini.prompts == _expected_long_prompts(text)
+
+
+def _expected_korean_long_prompts(text):
+    """250자 이상 한국어 글의 프롬프트 (제목, 요약 순서). 원문이 한국어이므로 '원문의 언어로 쓰지 말라'는 지시를 넣지 않는다."""
+    return [
+        ("Create a concise and representative title in Korean for the following text. "
+         "Write only in Korean (Hangul). "
+         "Provide only the title text without any quotation marks or extra words."
+         f"\n\n---\n{text}\n---\n"
+         "Answer only in Korean."),
+        ("Summarize the following text into a 3-point bullet list in most natural and modern Korean. "
+         "Write only in Korean (Hangul). "
+         "Do not provide any other explanations or the original text.:"
+         f"\n\n---\n{text}\n---\n"
+         "Answer only in Korean."),
+    ]
+
+
+def test_process_posts_long_korean_post_prompts_do_not_forbid_original_language(pp_env):
+    """
+    250자 이상 한국어 글은 번역 없이 제목·요약만 요청하고, 한국어로 쓰라는 지시와 모순되는
+    'never in the original language of the text' 를 지시문 안에도 원문 뒤에도 넣지 않는다.
+    """
+    gemini, run = pp_env
+    text = "메모리 가격이 내년에도 계속 오른다고 합니다. " * 12
+
+    run([_make_post('1a', text)], {})
+
+    assert gemini.calls == [('title', text), ('summary', text)]
+    assert gemini.prompts == _expected_korean_long_prompts(text)
+    for prompt in gemini.prompts:
+        assert "original language" not in prompt
+
+
+def test_process_posts_korean_and_non_korean_prompts_in_same_run(pp_env):
+    """같은 실행에서 한국어 글 다음에 오는 비한국어 글은 기존(v5) 프롬프트를 그대로 쓴다."""
+    gemini, run = pp_env
+    ko_text = "메모리 가격이 내년에도 계속 오른다고 합니다. " * 12
+    en_text = _long_text('1b')
+
+    run([_make_post('1a', ko_text), _make_post('1b', en_text)], {})
+
+    assert gemini.prompts == _expected_korean_long_prompts(ko_text) + _expected_long_prompts(en_text)
+
+
+@pytest.mark.parametrize("text", [_mid_text('1a'), _JA_MID_TEXT,
+                                  "First sentence.\n\nSecond sentence $NVDA.\nRead more:\nexample.com/p/x\n…"],
+                         ids=["english", "japanese", "multi_sentence"])
+def test_process_posts_mid_translation_prompt_asks_for_every_sentence_in_one_translation(pp_env, text):
+    """
+    15자 이상 250자 미만 비한국어 글의 번역 프롬프트는 한 문장으로 줄이라고 하지 않고 모든 문장을 옮기게 하되,
+    번역 후보를 여러 개 내지 않도록 번역문 하나만 요청한다. 원문 앞뒤에서 한국어로만 쓰라고 요청한다.
+    """
+    gemini, run = pp_env
+
+    run([_make_post('1a', text)], {})
+
+    assert gemini.calls == [('translated_text', text)]
+    assert gemini.prompts == [_expected_mid_translation_prompt(text)]
+
+
+def test_process_posts_prompts_do_not_call_original_english(pp_env):
+    """원문 언어를 단정하는 'English text' 표현과 한 문장으로 줄이라는 지시가 프롬프트에 남아 있지 않다."""
+    gemini, run = pp_env
+
+    run([_make_post('1a', _long_text('1a')), _make_post('1b', _mid_text('1b'))], {})
+
+    assert len(gemini.prompts) == 4
+    for prompt in gemini.prompts:
+        instruction = prompt.split("\n\n---\n", 1)[0]
+        assert "English" not in instruction
+        assert "single" not in instruction and "sentence." not in instruction
+        assert _KOREAN_ONLY in instruction
+        assert prompt.endswith("\n---\n" + _KOREAN_ONLY_REMINDER)
 
 
 def test_process_posts_tiny_post_with_candidate_is_not_counted_as_reused(pp_env):
