@@ -1606,3 +1606,1048 @@ def test_scrape_user_post_three_out_of_range_does_not_stop_scroll(scraper):
     """구간 밖 게시글이 3건이면(4건 미만) 스크롤을 멈추지 않는다."""
     _, _, _, scrolls = run_scrape_with_fake_statuses(scraper, [(tsp.POST_STATUS_OUT_OF_RANGE, None)] * 3)
     assert scrolls == tsp.SCROLL_COUNT
+
+
+# ---------------------------------------------------------------------------
+# 원문 읽기 지정 계정(SHOW_ORIGINAL_USERNAMES): 자동 번역 게시글의 "Show original" 버튼 누르기
+# (가짜 화면 요소만 사용하며, 실제 브라우저·x.com 에 접근하지 않는다)
+# ---------------------------------------------------------------------------
+
+JP_USER = "mems6934"
+JP_URL = f"https://x.com/{JP_USER}/status/123"
+JP_TRANSLATED = "Translated English text"
+JP_ORIGINAL = "日本語の原文です"
+
+
+class FakePost:
+    """
+    자동 번역 상태를 흉내 낸 가짜 게시글(article).
+    - translated=True 이면 처음에는 번역 상태: 게시글 자체의 "Show original" 버튼이 있고 본문은 번역문이다.
+      버튼을 누르면(click 또는 스크립트 클릭) 원문 표시로 바뀌어 본문은 원문, "Show translation" 버튼만 남는다.
+    - translated=False 이면 번역되지 않은 글: "Show original" 버튼 없이 "Show translation" 버튼만 있고 본문은 원문이다.
+    - click_works=False 이면 눌러도 번역 상태가 그대로다.
+    - buttons=False 이면 어느 상태에서도 게시글 자체의 번역 버튼("Show original"/"Show translation")이 없다.
+      (화면 언어나 버튼 문구가 바뀌어 버튼을 못 찾는 경우, 또는 버튼 없이 원문이 보이는 글)
+    - 본문 요소의 lang 속성은 번역문이면 "en", 원문이면 "ja" 다. lang_error 를 주면 lang 을 읽을 때 그 예외를 낸다.
+    - long_when_translated / long_when_original: 각 상태에서 'Show more' 가 보이는지
+    - 처리 순서를 events 에 남긴다. 모르는 XPath 로 find_elements 를 부르면 AssertionError 를 낸다.
+    """
+
+    def __init__(self, username=JP_USER, status_id=123, created_at=EPD_CREATED_AT,
+                 translated_text=JP_TRANSLATED, original_text=JP_ORIGINAL, translated=True,
+                 long_when_translated=False, long_when_original=False, img_srcs=None,
+                 click_works=True, click_error=None, events=None, buttons=True, lang_error=None):
+        self.url = f"https://x.com/{username}/status/{status_id}"
+        self.translated = translated
+        self.original_shown = not translated
+        self.translated_text = translated_text
+        self.original_text = original_text
+        self.long_when_translated = long_when_translated
+        self.long_when_original = long_when_original
+        self.click_works = click_works
+        self.click_error = click_error
+        self.buttons = buttons
+        self.lang_error = lang_error
+        self.events = events if events is not None else []
+        self.imgs = [make_img(s) for s in (img_srcs or [])]
+
+        time_el = MagicMock()
+        time_el.get_attribute.return_value = created_at
+        self.link = MagicMock()
+        self.link.get_attribute.return_value = self.url
+        self.link.find_element.return_value = time_el
+
+        self.button = MagicMock(name="show_original_button")
+        self.button.fake_post = self
+        self.button.click.side_effect = self._click
+
+        self.article = MagicMock(name="article")
+        self.article.find_element.side_effect = self._find_element
+        self.article.find_elements.side_effect = self._find_elements
+
+    def press(self):
+        self.events.append("click")
+        if self.click_works:
+            self.original_shown = True
+
+    def _click(self):
+        if self.click_error is not None:
+            self.events.append("click_blocked")
+            raise self.click_error
+        self.press()
+
+    def _find_element(self, by, xpath):
+        if ".//a[time]" in xpath:
+            return self.link
+        if "tweetText" in xpath:
+            text = self.original_text if self.original_shown else self.translated_text
+            lang = "ja" if self.original_shown else "en"
+            self.events.append(f"read_text:{text}")
+            el = MagicMock()
+            el.text = text
+            if self.lang_error is not None:
+                el.get_attribute.side_effect = self.lang_error
+            else:
+                el.get_attribute.side_effect = lambda name: lang if name == 'lang' else None
+            return el
+        if "Show more" in xpath:
+            self.events.append("check_long")
+            if self.long_when_original if self.original_shown else self.long_when_translated:
+                return MagicMock()
+        raise NoSuchElementException("no element")
+
+    def _find_elements(self, by, xpath):
+        if xpath == tsp.SHOW_ORIGINAL_BUTTON_XPATH:
+            return [self.button] if self.buttons and not self.original_shown else []
+        if xpath == tsp.SHOW_TRANSLATION_BUTTON_XPATH:
+            return [MagicMock(name="show_translation_button")] if self.buttons and self.original_shown else []
+        if xpath == tsp.TWEET_PHOTO_IMG_XPATH:
+            self.events.append("images")
+            return self.imgs
+        raise AssertionError(f"예상하지 않은 XPath 조회: {xpath}")
+
+
+def install_fake_js(scraper, events):
+    """driver.execute_script 대역: 스크롤은 기록만 하고, 스크립트 클릭은 버튼의 게시글을 원문 표시로 바꾼다."""
+    def execute_script(script, *args):
+        if "scrollIntoView" in script:
+            events.append("scroll")
+        elif "click()" in script:
+            events.append("js_click")
+            args[0].fake_post.press()
+    scraper.driver.execute_script.side_effect = execute_script
+
+
+@pytest.fixture
+def no_sleep():
+    with patch('src.services.tweet_scrapper_post.time.sleep') as mock_sleep:
+        yield mock_sleep
+
+
+def assert_no_translation_lookup(post):
+    """원문 보기 버튼 조회·클릭이 한 번도 없었는지 확인한다."""
+    looked_up = [c.args[1] for c in post.article.find_elements.call_args_list]
+    assert tsp.SHOW_ORIGINAL_BUTTON_XPATH not in looked_up
+    assert tsp.SHOW_TRANSLATION_BUTTON_XPATH not in looked_up
+    post.button.click.assert_not_called()
+
+
+# --- 상수 / 대상 판정 ---
+
+def test_show_original_usernames_are_the_two_user_specified_accounts():
+    """사용자가 직접 확인해 지정한 두 계정만 들어 있다."""
+    assert tuple(tsp.SHOW_ORIGINAL_USERNAMES) == ("semi_journal_jp", "mems6934")
+    assert tsp.SHOW_ORIGINAL_BUTTON_LABELS == ("Show original",)
+    assert tsp.SHOW_TRANSLATION_BUTTON_LABELS == ("Show translation",)
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://x.com/mems6934/status/1", True),
+    ("https://x.com/semi_journal_jp/status/2", True),
+    ("https://x.com/MEMS6934/status/1", True),           # 대소문자 무시
+    ("https://x.com/Semi_Journal_JP/status/2", True),
+    ("https://x.com/mems6934/status/1/photo/1", True),
+    ("https://x.com/kakashiii111/status/1", False),       # 다른 계정
+    ("https://x.com/mems69345/status/1", False),         # 이름이 겹치기만 하는 계정
+    ("https://x.com/mems6934", False),                   # 게시글 url 이 아님
+    ("https://x.com/i/web/status/1", False),
+    ("", False),
+    (None, False),
+    (123, False),
+])
+def test_is_show_original_target(url, expected):
+    assert tsp.is_show_original_target(url) is expected
+
+
+def test_show_original_button_xpaths_are_relative_and_exclude_quoted_post():
+    """버튼 XPath 는 article 기준 상대 경로이고, 사진 XPath 와 같은 조건으로 인용한 글 영역을 제외한다."""
+    for xpath, label in ((tsp.SHOW_ORIGINAL_BUTTON_XPATH, "Show original"),
+                         (tsp.SHOW_TRANSLATION_BUTTON_XPATH, "Show translation")):
+        assert xpath.startswith(".//button[")
+        assert f"@aria-label='{label}'" in xpath
+        assert xpath.endswith(tsp.NOT_IN_QUOTED_POST_PREDICATE)
+    assert tsp.NOT_IN_QUOTED_POST_PREDICATE in tsp.TWEET_PHOTO_IMG_XPATH
+    assert tsp.build_button_xpath(("A", "B")) == (
+        ".//button[@aria-label='A' or @aria-label='B']" + tsp.NOT_IN_QUOTED_POST_PREDICATE)
+
+
+# 2026-12-18 실제 화면 구조(타임라인·상세 화면)를 줄여 옮긴 HTML.
+# 게시글 자체: tweetText 바로 앞 형제 div[dir=ltr] 안에 "Translated from Japanese" 표시와 버튼이 있다.
+# 인용한 글: article 안의 div[@role='link'] 안에 있고, "Translated from Japanese" 표시가 있다. (실제 화면에는 버튼이 없었지만
+# XPath 가 인용한 글의 버튼에 걸리지 않는지 보려고 일부러 넣는다)
+TRANSLATED_ARTICLE_HTML = """
+<article data-testid="tweet" tabindex="0"><div><div><div>
+  <div dir="ltr"><span><span>Translated from Japanese</span></span>
+    <button role="button" aria-label="Show original"><span>Show original</span></button></div>
+  <div dir="auto" lang="en" data-testid="tweetText"><span>Translated English text</span></div>
+  <button role="button" data-testid="tweet-text-show-more-link"><span>Show more</span></button>
+  <div><div tabindex="0" role="link"><div><div>
+    <div dir="ltr"><span>Translated from Japanese</span>
+      <button role="button" aria-label="Show original"><span>Show original</span></button>
+      <button role="button" aria-label="Show translation"><span>Show translation</span></button></div>
+    <div dir="auto" lang="en" data-testid="tweetText"><span>quoted translation</span></div>
+  </div></div></div></div>
+</div></div></div></article>
+"""
+ORIGINAL_ARTICLE_HTML = """
+<article data-testid="tweet" tabindex="-1"><div><div><div>
+  <div dir="ltr"><button role="button" aria-label="Show translation"><span>Show translation</span></button>
+    <button role="button" aria-label="About automatic translation"></button></div>
+  <div dir="auto" lang="ja" data-testid="tweetText"><span>日本語の原文です</span></div>
+  <div><div tabindex="0" role="link"><div><div>
+    <div dir="ltr"><span>Translated from Japanese</span>
+      <button role="button" aria-label="Show original"><span>Show original</span></button></div>
+    <div dir="auto" lang="en" data-testid="tweetText"><span>quoted translation</span></div>
+  </div></div></div></div>
+</div></div></div></article>
+"""
+
+
+def test_show_original_button_xpaths_evaluated_on_real_like_html():
+    """실제 화면 구조를 본뜬 HTML 에서 XPath 를 실제로 평가한다. 인용한 글 안의 버튼은 고르지 않는다."""
+    lxml_html = pytest.importorskip("lxml.html", reason="XPath 평가에 lxml 이 필요합니다 (requirements 에 없음)")
+
+    translated = lxml_html.fromstring(TRANSLATED_ARTICLE_HTML)
+    show_original = translated.xpath(tsp.SHOW_ORIGINAL_BUTTON_XPATH)
+    assert len(show_original) == 1
+    # 고른 버튼은 게시글 자체 본문(tweetText) 바로 앞 형제 안에 있다.
+    assert show_original[0].getparent().getnext().get("lang") == "en"
+    assert translated.xpath(tsp.SHOW_TRANSLATION_BUTTON_XPATH) == []
+
+    original = lxml_html.fromstring(ORIGINAL_ARTICLE_HTML)
+    assert original.xpath(tsp.SHOW_ORIGINAL_BUTTON_XPATH) == []
+    assert len(original.xpath(tsp.SHOW_TRANSLATION_BUTTON_XPATH)) == 1
+    assert len(original.xpath(tsp.DETAIL_ARTICLE_XPATH)) == 1
+
+
+# --- extract_post_data: 지정 계정 ---
+
+def test_extract_post_data_target_with_button_saves_original_text(scraper, no_sleep, caplog):
+    """지정 계정 + 번역 상태: 버튼을 화면 가운데로 스크롤한 뒤 누르고, 누른 뒤의 원문을 저장한다."""
+    epd_scraper(scraper)
+    post = FakePost(img_srcs=[f"{MEDIA}A?format=jpg&name=small"])
+    install_fake_js(scraper, post.events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data == {
+        'url': JP_URL,
+        'id': '123',
+        'created_at': EPD_CREATED_AT,
+        'text': JP_ORIGINAL,
+        'image_urls': [f"{MEDIA}A?format=jpg&name=large"],
+    }
+    assert list(post_data.keys()) == ['url', 'id', 'created_at', 'text', 'image_urls']
+    # 스크롤 -> 클릭 -> 원문 본문 읽기 -> 이미지 -> 긴 글 판정 순서
+    assert post.events == ["scroll", "click", f"read_text:{JP_ORIGINAL}", "images", "check_long"]
+    scroll_call = scraper.driver.execute_script.call_args_list[0]
+    assert "scrollIntoView" in scroll_call.args[0] and "center" in scroll_call.args[0]
+    assert scroll_call.args[1] is post.button
+    post.button.click.assert_called_once_with()
+    scraper.driver.switch_to.new_window.assert_not_called()
+    assert any("Show original" in m and JP_URL in m for m in messages(caplog, logging.INFO))
+    assert not messages(caplog, logging.ERROR)
+
+
+def test_extract_post_data_target_without_button_does_not_click(scraper, no_sleep):
+    """지정 계정이지만 번역되지 않은 글(Show original 버튼 없음)은 누르지 않고 그대로 읽는다."""
+    epd_scraper(scraper)
+    post = FakePost(translated=False)
+    install_fake_js(scraper, post.events)
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_ORIGINAL
+    post.button.click.assert_not_called()
+    scraper.driver.execute_script.assert_not_called()
+    assert post.events == [f"read_text:{JP_ORIGINAL}", "images", "check_long"]
+
+
+@pytest.mark.parametrize("username", ["semi_journal_jp", "MEMS6934", "Semi_Journal_JP"])
+def test_extract_post_data_target_is_case_insensitive(scraper, no_sleep, username):
+    """작성 계정의 대소문자가 달라도 지정 계정으로 보고 버튼을 누른다."""
+    epd_scraper(scraper)
+    post = FakePost(username=username)
+    install_fake_js(scraper, post.events)
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_ORIGINAL
+    post.button.click.assert_called_once()
+
+
+def test_extract_post_data_other_account_with_button_is_unchanged(scraper, no_sleep):
+    """지정 계정이 아닌 글은 Show original 버튼이 있어도 조회·클릭하지 않고 화면의 본문을 그대로 읽는다."""
+    epd_scraper(scraper)
+    post = FakePost(username="kakashiii111", img_srcs=[f"{MEDIA}A?name=small"])
+    install_fake_js(scraper, post.events)
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_TRANSLATED
+    assert_no_translation_lookup(post)
+    # 추가 조회 없음: find_elements 는 사진 XPath 한 번뿐, find_element 는 기존의 세 가지뿐이다.
+    assert [c.args for c in post.article.find_elements.call_args_list] == [(By.XPATH, tsp.TWEET_PHOTO_IMG_XPATH)]
+    looked = [c.args[1] for c in post.article.find_element.call_args_list]
+    assert looked == [".//a[time]", ".//div[@data-testid='tweetText']",
+                      ".//span[text()='Show more' or text()='더 보기']"]
+    scraper.driver.execute_script.assert_not_called()
+    scraper.driver.find_element.assert_not_called()
+
+
+def test_extract_post_data_other_account_long_post_is_unchanged(scraper, no_sleep):
+    """지정 계정이 아닌 긴 글은 지금처럼 새 탭에서 wait 로 찾은 본문을 읽고, 상세 화면의 버튼을 조회하지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost(username="kakashiii111", long_when_translated=True)
+    install_fake_js(scraper, post.events)
+    full_text_el = MagicMock()
+    full_text_el.text = "full text as shown"
+    scraper.wait.until.return_value = full_text_el
+    scraper.driver.current_window_handle = "orig-window"
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "full text as shown"
+    assert_no_translation_lookup(post)
+    scraper.driver.find_element.assert_not_called()
+    scraper.driver.execute_script.assert_not_called()
+    scraper.driver.close.assert_called_once_with()
+    scraper.driver.switch_to.window.assert_called_once_with("orig-window")
+
+
+def test_extract_post_data_target_click_intercepted_falls_back_to_script_click(scraper, no_sleep, caplog):
+    """클릭이 다른 요소에 가려 막히면 WARNING 을 남기고 스크립트로 다시 눌러 원문을 읽는다."""
+    epd_scraper(scraper)
+    post = FakePost(click_error=tsp.ElementClickInterceptedException("covered by header"))
+    install_fake_js(scraper, post.events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_ORIGINAL
+    assert post.events[:4] == ["scroll", "click_blocked", "js_click", "click"]
+    assert any("ElementClickInterceptedException" in m for m in messages(caplog, logging.WARNING))
+    assert not messages(caplog, logging.ERROR)
+
+
+def test_extract_post_data_target_still_translated_is_not_saved(scraper, no_sleep, caplog):
+    """눌러도 번역 상태가 남으면 본문을 읽지 않고 (error, None), 게시글 url 이 든 '[원문 보기 실패]' ERROR 를 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost(click_works=False, img_srcs=[f"{MEDIA}A?name=small"])
+    install_fake_js(scraper, post.events)
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert post.events == ["scroll", "click"]  # 본문·이미지·긴 글 판정을 하지 않는다
+    errors = messages(caplog, logging.ERROR)
+    assert len(errors) == 1
+    assert errors[0].startswith("[원문 보기 실패]") and JP_URL in errors[0]
+    # 다른 요소 오류(WARNING 'find_element ...')와 구별된다.
+    assert not any("find_element" in w for w in messages(caplog, logging.WARNING))
+    # 스크롤 뒤 한 번 기다리고, 정해진 시간 동안 확인 간격마다 다시 확인했다.
+    polls = round(tsp.SHOW_ORIGINAL_WAIT_SECONDS / tsp.SHOW_ORIGINAL_POLL_SECONDS)
+    assert [c.args for c in no_sleep.call_args_list] == (
+        [(tsp.SHOW_ORIGINAL_SCROLL_WAIT_SECONDS,)] + [(tsp.SHOW_ORIGINAL_POLL_SECONDS,)] * polls)
+    scraper.driver.switch_to.new_window.assert_not_called()
+
+
+@pytest.mark.parametrize("js_error", [
+    tsp.JavascriptException("js failed"),
+    StaleElementReferenceException("button gone"),
+])
+def test_extract_post_data_target_click_failure_is_not_saved(scraper, no_sleep, caplog, js_error):
+    """클릭이 막히고 스크립트 클릭도 실패하면 저장하지 않고 '[원문 보기 실패]' ERROR 를 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost(click_error=tsp.ElementClickInterceptedException("covered"))
+
+    def execute_script(script, *args):
+        if "click()" in script:
+            raise js_error
+    scraper.driver.execute_script.side_effect = execute_script
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    errors = messages(caplog, logging.ERROR)
+    assert len(errors) == 1
+    assert errors[0].startswith("[원문 보기 실패]") and JP_URL in errors[0] and type(js_error).__name__ in errors[0]
+    assert not any(e.startswith("read_text") for e in post.events)
+
+
+def test_extract_post_data_target_stale_button_lookup_is_not_saved(scraper, no_sleep, caplog):
+    """버튼을 찾는 중 게시글이 화면에서 사라지면(stale) 저장하지 않고 '[원문 보기 실패]' ERROR 를 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost()
+    original_find_elements = post.article.find_elements.side_effect
+
+    def stale_buttons(by, xpath):
+        if xpath == tsp.SHOW_ORIGINAL_BUTTON_XPATH:
+            raise StaleElementReferenceException("stale")
+        return original_find_elements(by, xpath)
+    post.article.find_elements.side_effect = stale_buttons
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert any(e.startswith("[원문 보기 실패]") and JP_URL in e for e in messages(caplog, logging.ERROR))
+
+
+def test_extract_post_data_target_long_judged_after_click(scraper, no_sleep):
+    """번역문에는 Show more 가 있지만 원문에는 없으면, 누른 뒤 판정하므로 새 탭을 열지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost(long_when_translated=True, long_when_original=False)
+    install_fake_js(scraper, post.events)
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_ORIGINAL
+    assert post.events.index("click") < post.events.index("check_long")
+    scraper.driver.switch_to.new_window.assert_not_called()
+
+
+def setup_detail_tab(scraper, detail_post, events):
+    """새 탭(상세 화면) 대역: wait.until 은 상세 화면의 번역 상태 본문 요소를, DETAIL_ARTICLE_XPATH 조회는 detail_post 를 준다."""
+    scraper.driver.current_window_handle = "orig-window"
+    scraper.driver.switch_to.new_window.side_effect = lambda *a, **k: events.append("new_tab")
+    scraper.driver.close.side_effect = lambda: events.append("close")
+    scraper.driver.switch_to.window.side_effect = lambda h: events.append(f"window:{h}")
+    first_text = MagicMock()
+    first_text.text = detail_post.translated_text if detail_post.translated else detail_post.original_text
+    scraper.wait.until.return_value = first_text
+
+    def driver_find_element(by, xpath):
+        if xpath == tsp.DETAIL_ARTICLE_XPATH:
+            events.append("detail_article")
+            return detail_post.article
+        raise NoSuchElementException("no element")
+    scraper.driver.find_element.side_effect = driver_find_element
+    install_fake_js(scraper, events)
+
+
+def test_extract_post_data_target_long_post_clicks_again_in_new_tab(scraper, no_sleep):
+    """원문도 긴 글이면 새 탭을 열고, 상세 화면(다시 번역 상태)에서도 버튼을 눌러 원문 전체를 읽는다. 탭은 닫고 돌아온다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True,
+                    img_srcs=[f"{MEDIA}A?format=jpg&name=small"], events=events)
+    detail = FakePost(original_text="日本語の原文 全文", translated_text="full translation", events=events)
+    setup_detail_tab(scraper, detail, events)
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "日本語の原文 全文"
+    assert post_data['image_urls'] == [f"{MEDIA}A?format=jpg&name=large"]
+    assert events == ["scroll", "click", f"read_text:{JP_ORIGINAL}", "images", "check_long",
+                      "new_tab", "detail_article", "scroll", "click", "read_text:日本語の原文 全文",
+                      "close", "window:orig-window"]
+    scraper.driver.get.assert_called_once_with(JP_URL)
+
+
+def test_extract_post_data_target_long_post_without_button_in_new_tab(scraper, no_sleep):
+    """상세 화면에 Show original 버튼이 없으면(번역되지 않은 글) 누르지 않고 읽는다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(translated=False, long_when_original=True, events=events)
+    detail = FakePost(translated=False, original_text="原文 全文", events=events)
+    setup_detail_tab(scraper, detail, events)
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "原文 全文"
+    assert "click" not in events
+    assert events[-2:] == ["close", "window:orig-window"]
+
+
+def test_extract_post_data_target_new_tab_still_translated_is_not_saved(scraper, no_sleep, caplog):
+    """상세 화면에서 눌러도 번역 상태가 남으면 저장하지 않고 '[원문 보기 실패]' ERROR. 탭은 닫고 원래 창으로 돌아온다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True, events=events)
+    detail = FakePost(click_works=False, events=events)
+    setup_detail_tab(scraper, detail, events)
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert events[-2:] == ["close", "window:orig-window"]
+    assert events.count("close") == 1
+    errors = messages(caplog, logging.ERROR)
+    assert len(errors) == 1 and errors[0].startswith("[원문 보기 실패]") and JP_URL in errors[0]
+
+
+def test_extract_post_data_target_new_tab_detail_article_missing_closes_tab(scraper, no_sleep, caplog):
+    """상세 화면의 게시글 요소를 찾지 못하면 (error, None) 이고, 탭은 닫고 원래 창으로 돌아온다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True, events=events)
+    detail = FakePost(events=events)
+    setup_detail_tab(scraper, detail, events)
+    scraper.driver.find_element.side_effect = StaleElementReferenceException("detail gone")
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert events[-2:] == ["close", "window:orig-window"]
+
+
+def test_extract_post_data_target_new_tab_non_selenium_error_closes_tab_and_propagates(scraper, no_sleep):
+    """상세 화면 처리 중 Selenium 요소 예외가 아닌 예외는 밖으로 나가되, 탭은 닫고 원래 창으로 돌아온다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True, events=events)
+    detail = FakePost(events=events)
+    setup_detail_tab(scraper, detail, events)
+    scraper.driver.find_element.side_effect = RuntimeError("driver crashed")
+
+    with pytest.raises(RuntimeError, match="driver crashed"):
+        scraper.extract_post_data(post.article, set())
+
+    assert events[-2:] == ["close", "window:orig-window"]
+
+
+def test_extract_post_data_target_new_tab_timeout_keeps_existing_behavior(scraper, no_sleep):
+    """지정 계정이어도 상세 화면 본문 대기가 타임아웃이면 지금처럼 'ft timeout' 으로 저장하고 탭을 닫는다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True, events=events)
+    detail = FakePost(events=events)
+    setup_detail_tab(scraper, detail, events)
+    scraper.wait.until.side_effect = TimeoutException("timeout")
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == 'ft timeout'
+    assert "detail_article" not in events
+    assert events[-2:] == ["close", "window:orig-window"]
+
+
+def test_extract_post_data_target_waits_for_buttons_in_new_tab(scraper, no_sleep):
+    """상세 화면에서 번역 관련 버튼이 늦게 그려져도 나타날 때까지 기다렸다가 누른다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True, events=events)
+    detail = FakePost(original_text="原文 全文", events=events)
+    setup_detail_tab(scraper, detail, events)
+    # 처음 두 번의 확인에서는 버튼이 아직 없다.
+    calls = {"n": 0}
+    detail_find_elements = detail.article.find_elements.side_effect
+
+    def late_buttons(by, xpath):
+        if xpath in (tsp.SHOW_ORIGINAL_BUTTON_XPATH, tsp.SHOW_TRANSLATION_BUTTON_XPATH) and calls["n"] < 4:
+            calls["n"] += 1
+            return []
+        return detail_find_elements(by, xpath)
+    detail.article.find_elements.side_effect = late_buttons
+
+    status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "原文 全文"
+    assert events.count("click") == 2
+
+
+@pytest.mark.parametrize("created_at", ["2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z"])
+def test_extract_post_data_target_out_of_range_does_not_click(scraper, no_sleep, created_at):
+    """구간 밖 글은 지정 계정이어도 버튼을 조회하거나 누르지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost(created_at=created_at)
+
+    assert scraper.extract_post_data(post.article, set()) == (tsp.POST_STATUS_OUT_OF_RANGE, None)
+    assert_no_translation_lookup(post)
+    post.article.find_elements.assert_not_called()
+
+
+def test_extract_post_data_target_duplicate_does_not_click(scraper, no_sleep):
+    """이미 처리한 글은 지정 계정이어도 버튼을 조회하거나 누르지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost()
+
+    assert scraper.extract_post_data(post.article, {JP_URL}) == (tsp.POST_STATUS_DUPLICATE, None)
+    post.article.find_elements.assert_not_called()
+    post.button.click.assert_not_called()
+
+
+def test_extract_post_data_target_without_text_is_no_text(scraper, no_sleep):
+    """지정 계정의 본문 없는 글(버튼도 없음)은 지금처럼 (no_text, None) 이다."""
+    epd_scraper(scraper)
+    post = FakePost(translated=False)
+    original = post.article.find_element.side_effect
+
+    def no_text(by, xpath):
+        if "tweetText" in xpath:
+            raise NoSuchElementException("no text")
+        return original(by, xpath)
+    post.article.find_element.side_effect = no_text
+
+    assert scraper.extract_post_data(post.article, set()) == (tsp.POST_STATUS_NO_TEXT, None)
+    post.button.click.assert_not_called()
+
+
+@patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
+@patch('src.services.tweet_scrapper_post.json.dump')
+def test_scrape_user_post_rereads_target_post_that_stayed_translated(mock_json_dump, mock_file_open, scraper, no_sleep):
+    """일일 수집: 처음에 번역 상태가 남은 글은 저장하지 않고, 다음 스크롤에서 다시 읽어 원문으로 저장한다."""
+    epd_scraper(scraper)
+    post = FakePost(click_works=False)
+    other = FakePost(username="kakashiii111", status_id=456)
+    install_fake_js(scraper, post.events)
+    clicks = {"n": 0}
+
+    def press():
+        # 첫 번째 읽기에서는 눌러도 바뀌지 않고, 두 번째 읽기부터 바뀐다
+        clicks["n"] += 1
+        post.events.append("click")
+        if clicks["n"] >= 2:
+            post.original_shown = True
+    post.press = press
+    post.button.click.side_effect = press
+
+    def find_elements(by, xpath):
+        if xpath == "//article[@data-testid='tweet']":
+            return [post.article, other.article]
+        return []
+    scraper.driver.find_elements.side_effect = find_elements
+
+    assert scraper.scrape_user_post(JP_USER) == 2
+
+    saved = mock_json_dump.call_args.args[0]["data"]
+    assert [(p['url'], p['text']) for p in saved] == [
+        (f"https://x.com/kakashiii111/status/456", JP_TRANSLATED),
+        (JP_URL, JP_ORIGINAL),
+    ]
+    assert clicks["n"] == 2
+    assert_no_translation_lookup(other)
+
+
+# --- 독립 검증에서 추가: 원문 표시 판정(_is_original_shown)의 경계, 인용 글 제외 조건, 대상 판정 ---
+
+class FakePostButtonVanishes(FakePost):
+    """누르면 "Show original" 버튼은 사라지지만 "Show translation" 버튼이 나타나지 않는 게시글 (원문 표시 확인 불가)."""
+
+    def _find_elements(self, by, xpath):
+        if xpath == tsp.SHOW_TRANSLATION_BUTTON_XPATH:
+            return []
+        return super()._find_elements(by, xpath)
+
+
+class FakePostBothButtons(FakePost):
+    """누른 뒤 "Show translation" 버튼이 생기지만 게시글 자체의 "Show original" 버튼도 남아 있는 게시글."""
+
+    def _find_elements(self, by, xpath):
+        if xpath == tsp.SHOW_ORIGINAL_BUTTON_XPATH:
+            return [self.button]
+        if xpath == tsp.SHOW_TRANSLATION_BUTTON_XPATH:
+            return [MagicMock(name="show_translation_button")] if self.original_shown else []
+        return super()._find_elements(by, xpath)
+
+
+@pytest.mark.parametrize("post_cls", [FakePostButtonVanishes, FakePostBothButtons])
+def test_extract_post_data_target_original_not_confirmed_is_not_saved(scraper, no_sleep, caplog, post_cls):
+    """원문 표시는 'Show original 이 없고 Show translation 이 있음' 둘 다 맞아야 한다. 하나만 맞으면 저장하지 않는다."""
+    epd_scraper(scraper)
+    post = post_cls()
+    install_fake_js(scraper, post.events)
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    assert not any(e.startswith("read_text") for e in post.events)
+    errors = messages(caplog, logging.ERROR)
+    assert len(errors) == 1 and errors[0].startswith("[원문 보기 실패]") and JP_URL in errors[0]
+
+
+def test_show_original_button_xpaths_exclude_quoted_post_without_lxml():
+    """lxml 이 없는 환경에서도 인용한 글 영역 제외 조건이 버튼 XPath 에 실제로 들어 있는지 문자열로 확인한다."""
+    predicate = "[not(ancestor::div[@role='link'][ancestor::article[@data-testid='tweet']])]"
+    assert tsp.NOT_IN_QUOTED_POST_PREDICATE == predicate
+    assert tsp.SHOW_ORIGINAL_BUTTON_XPATH.endswith(predicate)
+    assert tsp.SHOW_TRANSLATION_BUTTON_XPATH.endswith(predicate)
+
+
+@pytest.mark.parametrize("url", [
+    "https://x.com/mems6934/lists/1",
+    "https://x.com/semi_journal_jp/likes/2",
+])
+def test_is_show_original_target_requires_status_path(url):
+    """지정 계정이라도 게시글(status) url 이 아니면 대상이 아니다."""
+    assert tsp.is_show_original_target(url) is False
+
+
+# ---------------------------------------------------------------------------
+# 원문 읽기 지정 계정: 저장할 본문을 읽은 화면에 번역 버튼이 하나도 없으면 '[번역 버튼 없음]' WARNING
+# (버튼을 영어 문구로만 찾으므로, 화면 언어나 버튼 문구가 바뀌면 번역문이 아무 로그 없이 저장되는 것을 막기 위한 경고)
+# ---------------------------------------------------------------------------
+
+NO_BUTTON_PREFIX = "[번역 버튼 없음]"
+
+
+def no_button_warnings(caplog) -> list:
+    return [m for m in messages(caplog, logging.WARNING) if m.startswith(NO_BUTTON_PREFIX)]
+
+
+def button_lookups(post) -> list:
+    """post.article 에서 번역 버튼 XPath 로 조회한 기록 (조회 순서대로)"""
+    return [c.args[1] for c in post.article.find_elements.call_args_list
+            if c.args[1] in (tsp.SHOW_ORIGINAL_BUTTON_XPATH, tsp.SHOW_TRANSLATION_BUTTON_XPATH)]
+
+
+@pytest.mark.parametrize("username, translated, expected_text, expected_lang", [
+    # 화면 언어·버튼 문구가 바뀌어 버튼을 못 찾은 번역 상태의 글 (번역문이 저장됨)
+    (JP_USER, True, JP_TRANSLATED, "en"),
+    # 버튼 없이 원문이 보이는 글 (2026-12-18 실제 화면의 semi_journal_jp 글 2건)
+    ("semi_journal_jp", False, JP_ORIGINAL, "ja"),
+])
+def test_extract_post_data_target_without_any_button_warns_and_saves(
+        scraper, no_sleep, caplog, username, translated, expected_text, expected_lang):
+    """지정 계정 짧은 글에 두 버튼이 모두 없으면 지금처럼 저장하고, url·lang 이 든 '[번역 버튼 없음]' WARNING 을 한 번 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost(username=username, translated=translated, buttons=False)
+    install_fake_js(scraper, post.events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['url'] == post.url
+    assert post_data['text'] == expected_text
+    # 화면 호출 순서는 그대로다 (누르지 않음, 새 탭 없음)
+    assert post.events == [f"read_text:{expected_text}", "images", "check_long"]
+    post.button.click.assert_not_called()
+    scraper.driver.execute_script.assert_not_called()
+    scraper.driver.switch_to.new_window.assert_not_called()
+    # 추가 조회는 저장 직전의 "Show translation" 조회 한 번뿐이다.
+    assert button_lookups(post) == [tsp.SHOW_ORIGINAL_BUTTON_XPATH, tsp.SHOW_TRANSLATION_BUTTON_XPATH]
+    warnings = no_button_warnings(caplog)
+    assert len(warnings) == 1
+    assert post.url in warnings[0]
+    assert f"lang={expected_lang}" in warnings[0]
+    assert "Show original" in warnings[0] and "Show translation" in warnings[0]
+    assert not messages(caplog, logging.ERROR)
+
+
+def test_extract_post_data_target_with_show_translation_only_does_not_warn(scraper, no_sleep, caplog):
+    """'Show translation' 버튼만 있는 글(번역되지 않은 일본어 글)은 경고하지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost(translated=False)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_ORIGINAL
+    assert no_button_warnings(caplog) == []
+    assert not messages(caplog, logging.WARNING)
+
+
+def test_extract_post_data_target_clicked_does_not_warn(scraper, no_sleep, caplog):
+    """'Show original' 을 눌러 원문 표시를 확인한 글은 경고하지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost()
+    install_fake_js(scraper, post.events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_ORIGINAL
+    assert post.events == ["scroll", "click", f"read_text:{JP_ORIGINAL}", "images", "check_long"]
+    assert no_button_warnings(caplog) == []
+    assert not messages(caplog, logging.WARNING)
+
+
+def test_extract_post_data_target_long_post_without_any_button_warns_once(scraper, no_sleep, caplog):
+    """긴 글: 타임라인에도 새 탭에도 버튼이 없으면 경고는 새 탭 기준으로 한 번만 남기고(lang 도 새 탭 본문), 그대로 저장한다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(buttons=False, long_when_translated=True, events=events)
+    detail = FakePost(buttons=False, translated_text="full translation", events=events)
+    setup_detail_tab(scraper, detail, events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "full translation"
+    assert events == [f"read_text:{JP_TRANSLATED}", "images", "check_long",
+                      "new_tab", "detail_article", "read_text:full translation",
+                      "close", "window:orig-window"]
+    # 타임라인에서는 경고 판정용 조회를 하지 않는다 (지금처럼 "Show original" 조회 한 번)
+    assert button_lookups(post) == [tsp.SHOW_ORIGINAL_BUTTON_XPATH]
+    warnings = no_button_warnings(caplog)
+    assert len(warnings) == 1
+    assert JP_URL in warnings[0] and "lang=en" in warnings[0]
+
+
+def test_extract_post_data_target_long_post_clicked_in_new_tab_does_not_warn(scraper, no_sleep, caplog):
+    """긴 글: 타임라인에는 버튼이 없어도 새 탭에서 눌러 원문을 확인했으면 경고하지 않는다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(buttons=False, long_when_translated=True, events=events)
+    detail = FakePost(original_text="原文 全文", events=events)
+    setup_detail_tab(scraper, detail, events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "原文 全文"
+    assert events.count("click") == 1
+    assert no_button_warnings(caplog) == []
+
+
+def test_extract_post_data_target_long_post_new_tab_without_button_warns_once(scraper, no_sleep, caplog):
+    """긴 글: 타임라인에서는 눌렀지만 새 탭에 버튼이 하나도 없으면, 저장하는 본문은 새 탭의 것이므로 경고를 한 번 남긴다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(long_when_translated=True, long_when_original=True, events=events)
+    detail = FakePost(buttons=False, translated_text="full translation", events=events)
+    setup_detail_tab(scraper, detail, events)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == "full translation"
+    assert events.count("click") == 1
+    assert events[-2:] == ["close", "window:orig-window"]
+    warnings = no_button_warnings(caplog)
+    assert len(warnings) == 1
+    assert JP_URL in warnings[0] and "lang=en" in warnings[0]
+
+
+def test_extract_post_data_target_long_post_timeout_does_not_warn(scraper, no_sleep, caplog):
+    """긴 글의 새 탭 본문 대기가 타임아웃이면('ft timeout' 저장) 읽은 화면이 없으므로 이 경고는 남기지 않는다."""
+    epd_scraper(scraper)
+    events = []
+    post = FakePost(buttons=False, long_when_translated=True, events=events)
+    detail = FakePost(buttons=False, events=events)
+    setup_detail_tab(scraper, detail, events)
+    scraper.wait.until.side_effect = TimeoutException("timeout")
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == 'ft timeout'
+    assert no_button_warnings(caplog) == []
+
+
+def test_extract_post_data_target_without_text_does_not_warn(scraper, no_sleep, caplog):
+    """본문 없는 글은 버튼이 없어도 지금처럼 'has no text' WARNING 뒤 건너뛰고, '[번역 버튼 없음]' 은 남기지 않는다."""
+    epd_scraper(scraper)
+    post = FakePost(translated=False, buttons=False)
+    original = post.article.find_element.side_effect
+
+    def no_text(by, xpath):
+        if "tweetText" in xpath:
+            raise NoSuchElementException("no text")
+        return original(by, xpath)
+    post.article.find_element.side_effect = no_text
+
+    with caplog.at_level(logging.INFO):
+        assert scraper.extract_post_data(post.article, set()) == (tsp.POST_STATUS_NO_TEXT, None)
+
+    assert no_button_warnings(caplog) == []
+    warnings = messages(caplog, logging.WARNING)
+    assert len(warnings) == 1 and "has no text" in warnings[0]
+
+
+@pytest.mark.parametrize("created_at, processed, expected_status", [
+    ("2020-01-01T00:00:00.000Z", set(), tsp.POST_STATUS_OUT_OF_RANGE),
+    ("2030-01-01T00:00:00.000Z", set(), tsp.POST_STATUS_OUT_OF_RANGE),
+    (EPD_CREATED_AT, {JP_URL}, tsp.POST_STATUS_DUPLICATE),
+])
+def test_extract_post_data_target_skipped_post_does_not_warn(scraper, no_sleep, caplog, created_at, processed, expected_status):
+    """구간 밖·중복 글은 지금처럼 버튼을 조회하지 않고, '[번역 버튼 없음]' 경고도 없다."""
+    epd_scraper(scraper)
+    post = FakePost(created_at=created_at, buttons=False)
+
+    with caplog.at_level(logging.INFO):
+        assert scraper.extract_post_data(post.article, processed) == (expected_status, None)
+
+    assert_no_translation_lookup(post)
+    post.article.find_elements.assert_not_called()
+    assert no_button_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("long_post", [False, True])
+def test_extract_post_data_other_account_without_button_does_not_warn(scraper, no_sleep, caplog, long_post):
+    """지정하지 않은 계정의 글은 버튼이 없어도 버튼을 조회하지 않고 경고도 없다. (짧은 글·긴 글)"""
+    epd_scraper(scraper)
+    post = FakePost(username="dnystedt", translated=False, buttons=False, long_when_original=long_post)
+    full_text_el = MagicMock()
+    full_text_el.text = "full text as shown"
+    scraper.wait.until.return_value = full_text_el
+    scraper.driver.current_window_handle = "orig-window"
+
+    with caplog.at_level(logging.INFO):
+        status, _ = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert_no_translation_lookup(post)
+    scraper.driver.find_element.assert_not_called()
+    assert no_button_warnings(caplog) == []
+    assert not messages(caplog, logging.WARNING)
+
+
+@pytest.mark.parametrize("lang_error", [
+    StaleElementReferenceException("text gone"),
+    RuntimeError("unexpected"),
+])
+def test_extract_post_data_target_lang_read_error_still_saves_and_warns(scraper, no_sleep, caplog, lang_error):
+    """본문의 lang 을 읽다가 예외가 나도 글은 저장하고, lang 을 확인하지 못했다는 내용으로 경고를 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost(buttons=False, lang_error=lang_error)
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_TRANSLATED
+    warnings = no_button_warnings(caplog)
+    assert len(warnings) == 1
+    assert JP_URL in warnings[0]
+    assert f"lang=확인 못 함({type(lang_error).__name__})" in warnings[0]
+    assert not any("find_element" in w for w in messages(caplog, logging.WARNING))
+
+
+def test_extract_post_data_target_missing_lang_attribute_is_shown_in_warning(scraper, no_sleep, caplog):
+    """본문 요소에 lang 속성이 없으면 'lang=없음' 으로 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost(buttons=False)
+    original = post.article.find_element.side_effect
+
+    def text_without_lang(by, xpath):
+        el = original(by, xpath)
+        if "tweetText" in xpath:
+            el.get_attribute.side_effect = lambda name: None
+        return el
+    post.article.find_element.side_effect = text_without_lang
+
+    with caplog.at_level(logging.INFO):
+        status, _ = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    warnings = no_button_warnings(caplog)
+    assert len(warnings) == 1 and "lang=없음" in warnings[0]
+
+
+def test_extract_post_data_target_button_check_error_still_saves_and_warns(scraper, no_sleep, caplog):
+    """경고 판정용 'Show translation' 조회가 실패해도 글은 저장하고, 조회하지 못했다는 내용으로 경고를 남긴다."""
+    epd_scraper(scraper)
+    post = FakePost(buttons=False)
+    original = post.article.find_elements.side_effect
+
+    def stale_translation_lookup(by, xpath):
+        if xpath == tsp.SHOW_TRANSLATION_BUTTON_XPATH:
+            raise StaleElementReferenceException("gone")
+        return original(by, xpath)
+    post.article.find_elements.side_effect = stale_translation_lookup
+
+    with caplog.at_level(logging.INFO):
+        status, post_data = scraper.extract_post_data(post.article, set())
+
+    assert status == tsp.POST_STATUS_OK
+    assert post_data['text'] == JP_TRANSLATED
+    warnings = no_button_warnings(caplog)
+    assert len(warnings) == 1
+    assert "StaleElementReferenceException" in warnings[0] and JP_URL in warnings[0] and "lang=en" in warnings[0]
+
+
+@pytest.mark.parametrize("where", ["timeline", "new_tab"])
+def test_extract_post_data_target_show_original_failure_does_not_warn_no_button(scraper, no_sleep, caplog, where):
+    """'[원문 보기 실패]' 로 저장하지 않는 글에는 '[번역 버튼 없음]' 경고를 함께 남기지 않는다."""
+    epd_scraper(scraper)
+    events = []
+    if where == "timeline":
+        post = FakePost(click_works=False, events=events)
+        install_fake_js(scraper, events)
+    else:
+        post = FakePost(buttons=False, long_when_translated=True, events=events)
+        detail = FakePost(click_works=False, events=events)
+        setup_detail_tab(scraper, detail, events)
+
+    with caplog.at_level(logging.INFO):
+        result = scraper.extract_post_data(post.article, set())
+
+    assert result == (tsp.POST_STATUS_ERROR, None)
+    errors = messages(caplog, logging.ERROR)
+    assert len(errors) == 1 and errors[0].startswith("[원문 보기 실패]")
+    assert no_button_warnings(caplog) == []
+
+
+class LxmlElement:
+    """lxml 요소를 selenium WebElement 처럼 쓰는 최소 어댑터 (find_elements 는 XPath 를 실제로 평가)."""
+
+    def __init__(self, el):
+        self.el = el
+
+    def find_elements(self, by, xpath):
+        assert by == By.XPATH
+        return [LxmlElement(e) for e in self.el.xpath(xpath)]
+
+    def find_element(self, by, xpath):
+        found = self.find_elements(by, xpath)
+        if not found:
+            raise NoSuchElementException(xpath)
+        return found[0]
+
+    def get_attribute(self, name):
+        return self.el.get(name)
+
+
+# 게시글 자체에는 번역 버튼이 없고(화면 언어·버튼 문구가 바뀐 경우), 인용한 글 안에만 "Show translation" 버튼이 있는 화면
+MAIN_NO_BUTTON_QUOTED_HAS_TRANSLATION_HTML = """
+<article data-testid="tweet" tabindex="-1"><div><div><div>
+  <div dir="ltr"><span><span>Traduit du japonais</span></span>
+    <button role="button" aria-label="Afficher l'original"><span>Afficher l'original</span></button></div>
+  <div dir="auto" lang="fr" data-testid="tweetText"><span>texte traduit</span></div>
+  <div><div tabindex="0" role="link"><div><div>
+    <div dir="ltr"><button role="button" aria-label="Show translation"><span>Show translation</span></button></div>
+    <div dir="auto" lang="ja" data-testid="tweetText"><span>引用の原文</span></div>
+  </div></div></div></div>
+</div></div></div></article>
+"""
+
+
+@pytest.mark.parametrize("html, expect_warning, expected_lang", [
+    # 인용한 글의 "Show translation" 은 세지 않으므로 게시글 자체에 버튼이 없다고 보고 경고한다 (lang 은 게시글 자체 본문)
+    (MAIN_NO_BUTTON_QUOTED_HAS_TRANSLATION_HTML, True, "fr"),
+    # 게시글 자체에 "Show translation" 이 있는 원문 표시 화면은 경고하지 않는다
+    (ORIGINAL_ARTICLE_HTML, False, None),
+])
+def test_warn_if_no_translation_button_evaluated_on_real_like_html(scraper, caplog, html, expect_warning, expected_lang):
+    """실제 화면 구조를 본뜬 HTML 에서 XPath 를 실제로 평가해, 인용한 글 안의 번역 버튼은 경고 판정에 세지 않는지 확인한다."""
+    lxml_html = pytest.importorskip("lxml.html", reason="XPath 평가에 lxml 이 필요합니다 (requirements 에 없음)")
+    article = LxmlElement(lxml_html.fromstring(html))
+    text_element = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
+
+    with caplog.at_level(logging.INFO):
+        scraper._warn_if_no_translation_button(article, text_element, JP_URL)
+
+    warnings = no_button_warnings(caplog)
+    if expect_warning:
+        assert len(warnings) == 1
+        assert JP_URL in warnings[0] and f"lang={expected_lang}" in warnings[0]
+        assert "조회하지 못했습니다" not in warnings[0]
+    else:
+        assert warnings == []
+    assert len(messages(caplog, logging.WARNING)) == len(warnings)
