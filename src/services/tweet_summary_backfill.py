@@ -12,12 +12,21 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
                  그 자리의 translated_text·title·summary 를 바꿉니다. 한국어가 아닌 결과는 쓰지 않습니다.
   patch        : 사람이 검토한 수정 목록(JSON, 항목은 {"ymd", "url", "field", "old", "new"})대로 지정한 글의 필드에서
                  old 부분만 new 로 바꿉니다. 한 글의 수정은 전부 적용하거나 전부 적용하지 않습니다. (Gemini 호출 없음)
+  restore-source : 재수집 결과 폴더(--source-dir, {yyyymmdd}/{user}_posts.json)의 원문으로 저장된 글의 text 를 바꾸고
+                 원문에서 다시 요약합니다. X 자동 번역문(영어)이 원문으로 저장된 글을 복구하는 데 씁니다. (2026-12-18)
+                 글은 url 로 찾아 범위 안의 모든 일자 폴더에서 바꿉니다. 누적 파일은 원문이 제목·요약 대상이면
+                 translated_text·title·summary 를, 아니면 translated_text 만 바꾸고 저장된 title·summary 는 그대로 둡니다.
+                 요약에 실패하거나 품질 검사(resummarize 의 검사 + 일본어가 남음)에 걸린 글은 text 도 바꾸지 않습니다.
+                 사용자별 파일({user}_posts.json)은
+                 같은 일자 누적 파일에 그 글의 원문이 들어간 뒤(또는 누적 파일에 그 글이 없을 때) text 만 바꿉니다.
+                 백업은 summary_backfill 이 아니라 news_data_backup/source_restore/{yyyymmdd}/ 에 둡니다.
 
 요약은 일일 배치와 같은 tweet_summarizer.process_posts() 로 합니다. 프롬프트와 길이 기준은 이 파일에 두지 않습니다.
 
 안전장치
   1. 처음 덮어쓰기 전에 원본을 news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json 으로 복사합니다.
      백업이 이미 있으면 덮어쓰지 않으므로 이 배치를 하기 전 상태가 남습니다.
+     (restore-source 는 news_data_backup/source_restore/{yyyymmdd}/ 에 누적 파일과 사용자별 파일을 같은 방식으로 백업합니다)
   2. 읽은 뒤 다른 실행이 파일을 바꿨으면(generation 불일치) 그 일자는 쓰지 않고 건너뜁니다.
   3. 올리기 전에 명령마다 정해진 변경만 있는지 검사하고, 아니면 올리지 않습니다.
   4. UTC 기준 어제와 오늘 일자는 처리하지 않습니다.
@@ -39,6 +48,8 @@ import unicodedata
 import datetime as dt
 from collections import Counter
 from dataclasses import dataclass, field
+
+from google.api_core.exceptions import PreconditionFailed
 
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
@@ -109,6 +120,9 @@ class RunSummary:
     planned: list = field(default_factory=list)               # (patch 미리보기) 바꿀 게시글 {"date", "url", "fields", "old", "new"}
     already_applied: list = field(default_factory=list)       # (patch) 이미 적용돼 바꾸지 않은 게시글 {"date", "url", "fields"}
     gemini_calls: int = 0
+    skipped: list = field(default_factory=list)               # (restore-source) 사유가 있어 바꾸지 않은 글 {"date", "file", "url", "reason"}
+    items: list = field(default_factory=list)                 # (restore-source) 글별 분류 (본문은 넣지 않음)
+    report_extra: dict = field(default_factory=dict)          # (restore-source) 실행 보고서에 더 남길 값
 
 
 def finish_summary(summary: RunSummary) -> RunSummary:
@@ -359,13 +373,10 @@ def is_summary_complete(post: dict) -> bool:
     return True
 
 
-def summarize_post(post: dict, stats, reuse: dict = None):
+def process_one_post(post: dict, stats, reuse: dict = None) -> list:
     """
-    게시글 1건을 일일 배치와 같은 규칙(tweet_summarizer.process_posts)으로 번역·요약합니다.
+    게시글 1건을 tweet_summarizer.process_posts 로 처리한 결과 목록(정상이면 1건)을 그대로 돌려줍니다.
     게시글 사본을 임시 폴더의 {"data": [post]} 파일로 써서 넘기므로, 넘긴 post 와 reuse 는 바뀌지 않습니다.
-    :param stats: Gemini 호출 횟수 등을 누적할 Counter (process_posts 의 stats)
-    :param reuse: 재사용 후보 게시글. 기존 항목 자신을 넘기면 실패한 필드만 다시 요청한다
-    :return: 요약한 게시글. 세 필드 중 하나라도 실패했거나 결과가 없으면 None
     """
     post_url = post.get("url")
     reuse_posts = {post_url: reuse} if reuse and post_url else {}
@@ -376,6 +387,19 @@ def summarize_post(post: dict, stats, reuse: dict = None):
             json.dump({"data": [post]}, f)
         results = []
         tweet_summarizer.process_posts(input_filename, results, reuse_posts, stats)
+    return results
+
+
+def summarize_post(post: dict, stats, reuse: dict = None):
+    """
+    게시글 1건을 일일 배치와 같은 규칙(tweet_summarizer.process_posts)으로 번역·요약합니다.
+    게시글 사본을 임시 폴더의 {"data": [post]} 파일로 써서 넘기므로, 넘긴 post 와 reuse 는 바뀌지 않습니다.
+    :param stats: Gemini 호출 횟수 등을 누적할 Counter (process_posts 의 stats)
+    :param reuse: 재사용 후보 게시글. 기존 항목 자신을 넘기면 실패한 필드만 다시 요청한다
+    :return: 요약한 게시글. 세 필드 중 하나라도 실패했거나 결과가 없으면 None
+    """
+    post_url = post.get("url")
+    results = process_one_post(post, stats, reuse)
 
     if len(results) != 1:
         logger.error(f"  요약 결과가 1건이 아닙니다({len(results)}건): {post_url}")
@@ -793,6 +817,7 @@ REASON_SUMMARY_FAILED = "summary_failed"              # 요약 실패 (API 오�
 REASON_NON_KOREAN = "non_korean"                      # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과가 한국어가 아님
 REASON_MIXED_SCRIPT = "mixed_script"                  # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 다른 문자가 섞임
 REASON_CHECK_FAILED = "check_failed"                  # 세 필드 외의 값이나 키가 바뀌는 결과
+REASON_JAPANESE_LEFTOVER = "japanese_leftover"        # (restore-source) RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 일본어가 남음
 
 # 가나(히라가나·가타카나·가타카나 음성 확장·반각 가타카나), 일본어 반복 부호(々〆), 한자(CJK 통합 한자·확장 A·호환 한자)
 _KANA_KANJI_PATTERN = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f\u3005\u3006\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -991,6 +1016,58 @@ def find_mixed_script(text: str, source: str) -> list:
     return findings
 
 
+def find_japanese_leftover(text: str) -> list:
+    """
+    (restore-source 전용) 한국어 결과 값에 일본어가 번역되지 않고 남은 곳을 찾습니다.
+    find_mixed_script 는 원문에 있는 낱말을 통과시키는데, restore-source 의 원문은 모두 일본어라
+    "삼성전자의 半導体 생산", "拡張합니다" 같은 결과가 통과한다. 그래서 원문과 대조하지 않고 다음을 걸린 것으로 본다.
+      - 가나(히라가나·가타카나, 장음 부호 포함) 글자가 하나라도 있음
+      - 한자(々〆 포함)가 2글자 이상 이어진 곳이 있음. 한 글자짜리 한자는 한국어 기사의 약칭(美, 日, 中)일 수 있어 허용한다
+    링크·@계정·#태그·$티커(looks_non_korean 과 같은 제외 규칙)와 괄호·따옴표 안(find_mixed_script 와 같은 인용 규칙.
+    예: "키옥시아(キオクシア)", "「半導体」")은 원문 표기의 병기·인용으로 보고 세지 않는다.
+    :return: 걸린 곳 설명 목록 ("'半導体' (半導体생산): 한자 2자 이상"). 같은 설명은 한 번만. 없으면 []
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    value = tweet_summarizer._KOREAN_RATIO_EXCLUDE_PATTERN.sub(" ", text)
+    quoted = [False] * len(value)
+    for match in _MIXED_SCRIPT_QUOTED_PATTERN.finditer(value):
+        quoted[match.start():match.end()] = [True] * (match.end() - match.start())
+    findings = []
+    for script, start, end in _script_runs(value):
+        if script == "kana":
+            reason = "가나"
+        elif script == "han" and end - start >= 2:
+            reason = "한자 2자 이상"
+        else:
+            continue
+        if any(quoted[start:end]):
+            continue
+        word_start, word_end = start, end
+        while word_start > 0 and not value[word_start - 1].isspace():
+            word_start -= 1
+        while word_end < len(value) and not value[word_end].isspace():
+            word_end += 1
+        word = value[word_start:word_end]
+        if len(word) > 30:
+            word = word[:30] + "…"
+        finding = f"'{value[start:end]}' ({word}): {reason}"
+        if finding not in findings:
+            findings.append(finding)
+    return findings
+
+
+def japanese_leftover_fields(post: dict) -> dict:
+    """요약 필드 중 일본어가 남은 필드와 걸린 곳 {필드 이름: find_japanese_leftover 결과}"""
+    fields = {}
+    for name in SUMMARY_FIELDS:
+        if name in post:
+            findings = find_japanese_leftover(post[name])
+            if findings:
+                fields[name] = findings
+    return fields
+
+
 def mixed_script_fields(post: dict) -> dict:
     """요약 필드 중 다른 문자가 섞인 필드와 걸린 곳 {필드 이름: find_mixed_script 결과}. 원문은 post 의 text"""
     source = post.get("text")
@@ -1159,14 +1236,16 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
     return True, None
 
 
-def resummarize_post(post: dict, stats) -> tuple:
+def resummarize_post(post: dict, stats, japanese_check: bool = False) -> tuple:
     """
     게시글 1건을 저장된 값을 재사용하지 않고 다시 요약합니다. (summarize_post, reuse 없음)
     결과의 요약 필드 중 하나라도 한국어가 아니거나(non_korean_fields) 다른 문자가 섞였으면(mixed_script_fields)
     처음부터 다시 요약하며, 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다. 둘 다면 한국어가 아닌 것으로 본다.
     요약 자체가 실패하면(API 오류 등) 다시 시도하지 않습니다. (call_gemini_api 가 이미 재시도한다)
+    :param japanese_check: (restore-source) True 이면 일본어가 남은 결과(japanese_leftover_fields)도 같은 방식으로 거절한다.
+                           앞의 두 검사를 통과한 결과에만 본다. 기본값 False 는 기존 동작 그대로다
     :return: (결과 또는 None, 시도 횟수, 실패 사유 또는 None, 마지막으로 거절한 결과의 요약 필드 값 또는 None,
-              마지막 결과에서 다른 문자가 섞인 곳 {필드 이름: 걸린 곳 목록} 또는 None (사유가 mixed_script 일 때만))
+              마지막 결과에서 걸린 곳 {필드 이름: 걸린 곳 목록} 또는 None (사유가 mixed_script 또는 japanese_leftover 일 때만))
     """
     post_url = post.get("url")
     rejected, reason, mixed = None, None, None
@@ -1176,16 +1255,22 @@ def resummarize_post(post: dict, stats) -> tuple:
             return None, attempt, REASON_SUMMARY_FAILED, None, None
         bad_fields = non_korean_fields(result)
         mixed = None if bad_fields else mixed_script_fields(result)
-        if not bad_fields and not mixed:
+        japanese = (japanese_leftover_fields(result)
+                    if japanese_check and not bad_fields and not mixed else None)
+        if not bad_fields and not mixed and not japanese:
             return result, attempt, None, None, None
         rejected = summary_values(result)
         if bad_fields:
             reason = REASON_NON_KOREAN
             logger.warning(f"  한국어가 아닌 결과 ({', '.join(bad_fields)}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
-        else:
+        elif mixed:
             reason = REASON_MIXED_SCRIPT
             detail = ", ".join(f"{name}: {'; '.join(findings)}" for name, findings in mixed.items())
             logger.warning(f"  다른 문자가 섞인 결과 ({detail}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
+        else:
+            reason, mixed = REASON_JAPANESE_LEFTOVER, japanese
+            detail = ", ".join(f"{name}: {'; '.join(findings)}" for name, findings in japanese.items())
+            logger.warning(f"  일본어가 남은 결과 ({detail}), 시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
     return None, RESUMMARIZE_MAX_ATTEMPTS, reason, rejected, (mixed or None)
 
 
@@ -1437,10 +1522,11 @@ def locate_patch(value, patch: dict) -> tuple:
     return REASON_OLD_NOT_FOUND, None, "old 와 new 가 모두 없음"
 
 
-def patched_value_problem(name: str, value: str, source) -> str:
+def patched_value_problem(name: str, value: str, source, japanese_check: bool = False) -> str:
     """
     수정 목록을 적용한 필드 값을 쓸 수 없으면 사유, 쓸 수 있으면 None.
     resummarize 결과와 같은 검사: 빈 값·실패 문구, 한국어가 아님(looks_non_korean), 다른 문자가 섞임(find_mixed_script, 원문 source 와 대조)
+    :param japanese_check: (restore-source) True 이면 일본어가 남음(find_japanese_leftover)도 본다. 기본값 False 는 기존 동작 그대로다
     """
     if tweet_summarizer._get_reusable_value({name: value}, name) is None:
         return f"{name} 가 실패 문구이거나 비어 있음"
@@ -1449,6 +1535,10 @@ def patched_value_problem(name: str, value: str, source) -> str:
     findings = find_mixed_script(value, source)
     if findings:
         return f"{name} 에 다른 문자가 섞임 ({'; '.join(findings)})"
+    if japanese_check:
+        findings = find_japanese_leftover(value)
+        if findings:
+            return f"{name} 에 일본어가 남음 ({'; '.join(findings)})"
     return None
 
 
@@ -1714,10 +1804,811 @@ def run_patch(store, patches: list, execute: bool = False, stop_requested=lambda
 
 
 # ============================================================
+# ⑥ restore-source
+# ============================================================
+
+# 이 명령의 백업 경로. summary_backfill 백업은 대상 일자 대부분에 지난 작업 것이 이미 있어(있으면 덮어쓰지 않음)
+# 이 작업 직전 상태가 남지 않으므로 경로를 따로 둔다.
+SOURCE_RESTORE_BACKUP_BASE_PATH = "news_data_backup/source_restore"
+
+# 바꾸지 않는 사유 (restore-source 의 skipped. 다른 사유는 resummarize 의 것을 같이 쓴다)
+REASON_NO_KANA = "no_kana"                    # 원문에 가나가 없음 (재수집이 번역문을 읽었을 수 있다)
+REASON_SOURCE_CONFLICT = "source_conflict"    # 입력 폴더에 같은 url 이 원문이 다르게 둘 이상 있음
+
+# 글별 분류 (실행 보고서 items 의 class)
+CLASS_TARGET_LONG = "target_long"             # (누적 파일) 원문에서 번역·제목·요약을 모두 다시 만든다
+CLASS_TARGET_SHORT = "target_short"           # (누적 파일) 원문에서 번역만 다시 만들고 제목·요약은 그대로 둔다
+CLASS_TARGET = "target"                       # (사용자별 파일) text 만 바꾼다
+CLASS_ALREADY_SOURCE = "already_source"       # 저장된 text 가 원문과 같음
+CLASS_WHITESPACE_ONLY = "whitespace_only"     # 공백류만 다름 (바꾸지 않음)
+CLASS_SKIPPED = "skipped"                     # 사유가 있어 바꾸지 않음
+CLASS_WAITING_AGG = "waiting_agg"             # (사용자별 파일) 같은 일자 누적 파일의 그 글을 아직 원문으로 바꾸지 못함
+
+# 글별 처리 결과 (실행 보고서 items 의 result, --execute 일 때)
+ITEM_RESTORED = "restored"
+ITEM_FAILED = "failed"
+ITEM_NOT_UPLOADED = "not_uploaded"            # 글은 만들었지만 그 파일을 올리지 못함 (conflict, verify_failed)
+ITEM_PENDING = "pending"                      # 중단돼 처리하지 않음
+
+# 가나: 히라가나(ぁ~ゖ), 가타카나(ァ~ヺ), 가타카나 음성 확장, 반각 가타카나. 장음 부호·가운뎃점 같은 부호는 세지 않는다
+_KANA_LETTER_PATTERN = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u31f0-\u31ff\uff66-\uff9d]")
+# 공백류로 보는 문자: str.isspace() 인 문자와 폭 없는 문자(ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM)
+_ZERO_WIDTH_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff")
+
+
+def has_kana(text) -> bool:
+    """가나 글자가 하나라도 있는지"""
+    return isinstance(text, str) and _KANA_LETTER_PATTERN.search(text) is not None
+
+
+def strip_whitespace(text: str) -> str:
+    """공백류(공백·줄바꿈·폭 없는 공백 등)를 모두 지운 문자열"""
+    return "".join(ch for ch in text if not ch.isspace() and ch not in _ZERO_WIDTH_CHARS)
+
+
+def differs_only_in_whitespace(stored, source: str) -> bool:
+    """두 문자열이 다르지만 공백류를 지우면 같은지"""
+    return (isinstance(stored, str) and isinstance(source, str) and stored != source
+            and strip_whitespace(stored) == strip_whitespace(source))
+
+
+def planned_summary_fields(post: dict) -> list:
+    """
+    Gemini 를 부르지 않고, 일일 배치 규칙(process_posts)으로 이 게시글을 요약할 때 Gemini 로 만들 요약 필드 이름 (SUMMARY_FIELDS 순서).
+    길이 기준을 이 파일에 다시 적지 않도록 estimate_gemini_calls 와 같이 call_gemini_api 를 잠시 바꿔 돌린다.
+    저장된 요약 필드는 빼고 넘기므로 재사용되지 않는다. (예: 긴 외국어 글 -> 세 필드, 짧은 글 -> translated_text, 15자 미만 -> [])
+    """
+    base = {key: value for key, value in post.items() if key not in SUMMARY_FIELDS}
+    original_call = tweet_summarizer.call_gemini_api
+    tweet_summarizer.call_gemini_api = _preview_call_gemini_api
+    try:
+        results = process_one_post(base, Counter())
+    finally:
+        tweet_summarizer.call_gemini_api = original_call
+    if len(results) != 1:
+        return []
+    return [name for name in SUMMARY_FIELDS if results[0].get(name) == tweet_summarizer.API_ERROR_TEXT]
+
+
+def source_text_problem(source: str, post_url: str = None) -> tuple:
+    """
+    원문이 이 명령으로 바꿀 수 없는 글이면 사유를 돌려줍니다. 길이 기준은 process_posts 의 판단을 따른다(planned_summary_fields).
+      - 비었거나 15자 미만이라 일일 배치도 번역하지 않음 -> nothing_to_summarize
+      - 가나가 한 글자도 없음 -> no_kana (일본어 원문 복구가 목적이므로 번역문을 읽었을 가능성을 막는다)
+      - 한국어 원문 -> korean_post
+    :return: (사유 또는 None, 원문으로 요약할 때 만들 필드 목록)
+    """
+    if not isinstance(source, str) or not source:
+        return REASON_NOTHING_TO_SUMMARIZE, []
+    probe = {"url": post_url, "text": source}
+    planned = planned_summary_fields(probe)
+    korean = is_korean_post(probe)
+    if "translated_text" not in planned and not korean:
+        return REASON_NOTHING_TO_SUMMARIZE, planned
+    if not has_kana(source):
+        return REASON_NO_KANA, planned
+    if korean:
+        return REASON_KOREAN_POST, planned
+    return None, planned
+
+
+# --- 입력 폴더 (재수집 결과) ---
+
+_SOURCE_DATE_DIR_PATTERN = re.compile(r"^\d{8}$")
+_SOURCE_FILE_PATTERN = re.compile(r"^(.+)_posts\.json$")
+
+
+@dataclass
+class SourceIndex:
+    """재수집 결과 폴더에서 읽은 url -> 원문 표 (load_source_dir)"""
+    source_dir: str
+    usernames: list                                   # 입력 폴더에 있는 계정 (--usernames 로 거른 뒤, 이름 순)
+    texts: dict = field(default_factory=dict)         # url -> 원문 text (원문이 서로 다른 url 은 뺀다)
+    users: dict = field(default_factory=dict)         # url -> 계정 (처음 나온 파일의 것)
+    source_dates: dict = field(default_factory=dict)  # url -> 그 글이 든 입력 폴더 일자 목록
+    conflicts: dict = field(default_factory=dict)     # url -> 원문이 서로 다른 파일 목록 ("yyyymmdd/{user}_posts.json")
+    files: int = 0
+    posts: int = 0
+    invalid_posts: list = field(default_factory=list)  # url 이나 text 가 문자열이 아닌 항목 {"file", "index", "reason"}
+
+    def has_url(self, post_url) -> bool:
+        return post_url in self.texts or post_url in self.conflicts
+
+    def to_report(self) -> dict:
+        return {"source_dir": self.source_dir, "usernames": self.usernames, "files": self.files,
+                "posts": self.posts, "urls": len(self.texts) + len(self.conflicts),
+                "conflicts": self.conflicts, "invalid_posts": self.invalid_posts}
+
+
+def load_source_dir(source_dir: str, usernames=None) -> SourceIndex:
+    """
+    재수집 결과 폴더({yyyymmdd}/{user}_posts.json, 내용은 {"data": [게시글]})를 읽어 url -> 원문 표를 만듭니다.
+    8자리 일자 이름이 아닌 폴더(state, logs 등)와 {user}_posts.json 이 아닌 파일은 무시합니다.
+    같은 url 이 여러 파일에 있고 원문이 서로 다르면 그 url 은 conflicts 로 옮기고 원문 표에서 뺀다.
+    :param usernames: 이 계정의 파일만 읽음. None 이면 모두
+    :raise ValueError: 폴더가 없음, 파일 형식 오류(쓰는 중인 파일일 수 있다), 읽은 글이 0건
+    """
+    if not os.path.isdir(source_dir):
+        raise ValueError(f"폴더가 없습니다: {source_dir}")
+    wanted = set(usernames) if usernames else None
+    index = SourceIndex(source_dir=source_dir, usernames=[])
+    texts_by_url = {}      # url -> {원문: [파일]}
+    found_users = set()
+    for ymd in sorted(os.listdir(source_dir)):
+        date_dir = os.path.join(source_dir, ymd)
+        if not _SOURCE_DATE_DIR_PATTERN.match(ymd) or not os.path.isdir(date_dir):
+            continue
+        for file_name in sorted(os.listdir(date_dir)):
+            match = _SOURCE_FILE_PATTERN.match(file_name)
+            path = os.path.join(date_dir, file_name)
+            if not match or not os.path.isfile(path):
+                continue
+            username = match.group(1)
+            if wanted is not None and username not in wanted:
+                continue
+            with open(path, "rb") as f:
+                try:
+                    posts = parse_user_posts_bytes(f.read())
+                except AggFormatError as e:
+                    raise ValueError(f"형식이 잘못된 파일입니다 ({ymd}/{file_name}): {e}") from e
+            index.files += 1
+            found_users.add(username)
+            for position, post in enumerate(posts):
+                post_url, text = post.get("url"), post.get("text")
+                if not isinstance(post_url, str) or not post_url:
+                    index.invalid_posts.append({"file": f"{ymd}/{file_name}", "index": position, "reason": "url 없음"})
+                    continue
+                if not isinstance(text, str):
+                    index.invalid_posts.append({"file": f"{ymd}/{file_name}", "index": position,
+                                                "reason": "text 가 문자열이 아님", "url": post_url})
+                    continue
+                index.posts += 1
+                texts_by_url.setdefault(post_url, {}).setdefault(text, []).append(f"{ymd}/{file_name}")
+                index.users.setdefault(post_url, username)
+                dates = index.source_dates.setdefault(post_url, [])
+                if ymd not in dates:
+                    dates.append(ymd)
+    for post_url, variants in texts_by_url.items():
+        if len(variants) == 1:
+            index.texts[post_url] = next(iter(variants))
+        else:
+            index.conflicts[post_url] = sorted(name for names in variants.values() for name in names)
+    index.usernames = sorted(found_users)
+    if index.posts == 0:
+        raise ValueError(f"읽은 글이 없습니다 ({source_dir}, 계정 {sorted(wanted) if wanted else '전체'})")
+    return index
+
+
+# --- GCS 입출력 ---
+
+@dataclass
+class UserPostsFile:
+    obj: dict           # 파일 전체 ({"data": [...]} 와 그 밖의 최상위 키)
+    posts: list         # obj["data"]
+    generation: int
+
+
+def parse_user_posts_object(data: bytes) -> dict:
+    """{user}_posts.json 내용을 최상위 객체 그대로 읽습니다. 형식 확인은 parse_user_posts_bytes 와 같다."""
+    parse_user_posts_bytes(data)
+    return json.loads(data.decode("utf-8"))
+
+
+def serialize_user_posts(obj: dict) -> bytes:
+    """수집기와 같은 형식(ensure_ascii=False, indent=4)으로 직렬화합니다."""
+    return json.dumps(obj, ensure_ascii=False, indent=4).encode("utf-8")
+
+
+class SourceRestoreStore(SummaryBackfillStore):
+    """restore-source 의 GCS 입출력. 누적 파일·사용자별 파일을 이 명령 전용 백업 경로에 백업한다."""
+
+    @staticmethod
+    def backup_name(ymd: str) -> str:
+        return f"{SOURCE_RESTORE_BACKUP_BASE_PATH}/{ymd}/{AGG_FILE_NAME}"
+
+    @staticmethod
+    def user_posts_backup_name(ymd: str, username: str) -> str:
+        return f"{SOURCE_RESTORE_BACKUP_BASE_PATH}/{ymd}/{username}_posts.json"
+
+    def list_user_posts_dates(self, username: str) -> list:
+        """{user}_posts.json 이 있는 일자 폴더 목록"""
+        blobs = self.bucket.list_blobs(prefix=f"{DATA_BASE_PATH}/",
+                                       match_glob=f"{DATA_BASE_PATH}/*/{username}_posts.json")
+        return sorted({blob.name.split("/")[1] for blob in blobs})
+
+    def read_user_posts_file(self, ymd: str, username: str):
+        """
+        사용자별 파일을 generation 과 함께 읽습니다. 파일이 없으면 None, 형식이 다르면 AggFormatError.
+        GCS 접근 오류는 그대로 올립니다.
+        """
+        blob = self.bucket.get_blob(self.user_posts_name(ymd, username))
+        if blob is None:
+            return None
+        data = blob.download_as_bytes(if_generation_match=blob.generation)
+        obj = parse_user_posts_object(data)
+        return UserPostsFile(obj=obj, posts=obj["data"], generation=blob.generation)
+
+    def backup_user_posts(self, ymd: str, username: str, generation: int) -> bool:
+        """
+        사용자별 파일을 백업 경로로 서버 측 복사합니다. 백업이 이미 있으면 덮어쓰지 않습니다.
+        :return: 이번에 백업을 만들었으면 True, 이미 있었으면 False
+        :raise ConcurrentModificationError: 백업이 없는데 원본이 읽은 뒤 바뀐 경우
+        """
+        source_blob = self.bucket.blob(self.user_posts_name(ymd, username))
+        try:
+            self.bucket.copy_blob(source_blob, self.bucket, new_name=self.user_posts_backup_name(ymd, username),
+                                  if_generation_match=0, if_source_generation_match=generation)
+            return True
+        except PreconditionFailed:
+            if self.bucket.get_blob(self.user_posts_backup_name(ymd, username)) is not None:
+                return False
+            raise ConcurrentModificationError(f"{ymd} {username}_posts.json 이 읽은 뒤 바뀌었습니다 (백업 단계)")
+
+    def upload_user_posts(self, ymd: str, username: str, content: bytes, generation: int):
+        """
+        사용자별 파일을 읽을 때의 generation 조건으로 덮어씁니다.
+        :raise ConcurrentModificationError: 읽은 뒤 다른 실행이 파일을 바꾼 경우
+        """
+        blob = self.bucket.blob(self.user_posts_name(ymd, username))
+        try:
+            blob.upload_from_string(content, content_type="application/json", if_generation_match=generation)
+        except PreconditionFailed:
+            raise ConcurrentModificationError(f"{ymd} {username}_posts.json 이 읽은 뒤 바뀌었습니다 (업로드 단계)")
+        return blob.generation
+
+
+def create_source_restore_store() -> SourceRestoreStore:
+    from google.cloud import storage
+    return SourceRestoreStore(storage.Client().bucket(BUCKET_NAME))
+
+
+# --- 반영 전 검사 ---
+
+def check_only_source_restored(original: list, updated: list, changed: dict) -> tuple:
+    """
+    updated 가 original(누적 파일)에서 changed 항목의 text 를 원문으로, 원문에서 다시 만든 요약 필드만 바꾼 것인지 확인합니다.
+    :param changed: {인덱스: 원문}
+    changed 에 든 항목:
+      - url 이 original 안에서 하나뿐이고, 원문이 바꿀 수 있는 글이며(source_text_problem 없음),
+        저장된 text 가 원문과 공백류 이상으로 다르고, 바뀐 text 는 원문과 정확히 같다
+      - 원문으로 요약할 때 만드는 필드(planned_summary_fields)는 모두 있고, 이전 값과 다르며, 쓸 수 있는 한국어 값이다
+        (빈 값·실패 문구, 한국어가 아님, 원문과 대조해 다른 문자가 섞임, 일본어가 남음(find_japanese_leftover))
+      - 그 밖의 값(만들지 않는 title·summary 포함)은 그대로이고, 기존 키의 순서도 그대로.
+        새로 생긴 키는 만드는 필드뿐이며 기존 키 뒤에 붙는다
+    나머지 항목: 원본과 같음
+    :return: (통과 여부, 실패 사유)
+    """
+    if len(original) != len(updated):
+        return False, f"게시글 수가 다름 ({len(original)} -> {len(updated)})"
+    url_counts = Counter(post.get("url") for post in original)
+    for index, (before, after) in enumerate(zip(original, updated)):
+        if index not in changed:
+            if after != before or list(after) != list(before):
+                return False, f"{index}번 게시글이 바뀜 (대상이 아님)"
+            continue
+        source = changed[index]
+        before_url = before.get("url")
+        if not isinstance(before_url, str) or not before_url:
+            return False, f"{index}번 게시글에 url 이 없음"
+        if url_counts[before_url] != 1:
+            return False, f"{index}번 게시글의 url 이 누적 파일 안에서 겹침: {before_url}"
+        problem, planned = source_text_problem(source, before_url)
+        if problem:
+            return False, f"{index}번 게시글의 원문을 쓸 수 없음 ({problem})"
+        if before.get("text") == source or differs_only_in_whitespace(before.get("text"), source):
+            return False, f"{index}번 게시글은 이미 원문임 (공백류만 다르거나 같음)"
+        if after.get("text") != source:
+            return False, f"{index}번 게시글의 text 가 원문과 다름"
+        keys_before, keys_after = list(before), list(after)
+        if keys_after[:len(keys_before)] != keys_before:
+            return False, f"{index}번 게시글의 키 또는 키 순서가 바뀜"
+        added = keys_after[len(keys_before):]
+        if any(key not in planned for key in added) or added != [name for name in SUMMARY_FIELDS if name in added]:
+            return False, f"{index}번 게시글에 만들지 않는 키가 생김: {added}"
+        for name in planned:
+            if name not in after:
+                return False, f"{index}번 게시글에 {name} 가 없음"
+            problem = patched_value_problem(name, after[name], source, japanese_check=True)
+            if problem:
+                return False, f"{index}번 게시글의 {problem}"
+            if name in before and after[name] == before[name]:
+                return False, f"{index}번 게시글의 {name} 가 다시 만들어지지 않음 (이전 값과 같음)"
+        for key in keys_before:
+            if key != "text" and key not in planned and after[key] != before[key]:
+                return False, f"{index}번 게시글의 {key} 가 바뀜 (바꾸지 않는 값)"
+    return True, None
+
+
+def check_only_text_restored(original: dict, updated: dict, changed: dict) -> tuple:
+    """
+    updated 가 original(사용자별 파일 전체)에서 changed 항목의 text 만 원문으로 바뀐 것인지 확인합니다.
+    :param changed: {인덱스: 원문}
+    changed 에 든 항목: url 이 파일 안에서 하나뿐이고, 원문이 바꿀 수 있는 글이며, 저장된 text 가 원문과 공백류 이상으로 다르고,
+                       바뀐 text 는 원문과 정확히 같으며, 키·키 순서와 나머지 값은 그대로.
+    나머지 항목과 "data" 밖의 최상위 값: 원본과 같음
+    :return: (통과 여부, 실패 사유)
+    """
+    if list(original) != list(updated) or any(original[key] != updated[key] for key in original if key != "data"):
+        return False, "data 밖의 최상위 값이 바뀜"
+    before_posts, after_posts = original["data"], updated["data"]
+    if len(before_posts) != len(after_posts):
+        return False, f"게시글 수가 다름 ({len(before_posts)} -> {len(after_posts)})"
+    url_counts = Counter(post.get("url") for post in before_posts)
+    for index, (before, after) in enumerate(zip(before_posts, after_posts)):
+        if index not in changed:
+            if after != before or list(after) != list(before):
+                return False, f"{index}번 게시글이 바뀜 (대상이 아님)"
+            continue
+        source = changed[index]
+        before_url = before.get("url")
+        if not isinstance(before_url, str) or not before_url:
+            return False, f"{index}번 게시글에 url 이 없음"
+        if url_counts[before_url] != 1:
+            return False, f"{index}번 게시글의 url 이 파일 안에서 겹침: {before_url}"
+        problem, _ = source_text_problem(source, before_url)
+        if problem:
+            return False, f"{index}번 게시글의 원문을 쓸 수 없음 ({problem})"
+        if before.get("text") == source or differs_only_in_whitespace(before.get("text"), source):
+            return False, f"{index}번 게시글은 이미 원문임 (공백류만 다르거나 같음)"
+        if list(after) != list(before):
+            return False, f"{index}번 게시글의 키 또는 키 순서가 바뀜"
+        if after.get("text") != source:
+            return False, f"{index}번 게시글의 text 가 원문과 다름"
+        for key in before:
+            if key != "text" and after[key] != before[key]:
+                return False, f"{index}번 게시글의 {key} 가 바뀜 (text 가 아님)"
+    return True, None
+
+
+# --- 글 1건 ---
+
+def build_restored_post(stored: dict, source: str, values: dict) -> dict:
+    """
+    stored 사본의 text 를 원문으로, values 의 요약 필드를 새 값으로 바꾼 글. 기존 키의 순서는 그대로이고
+    stored 에 없던 요약 필드는 기존 키 뒤에 붙는다 (process_posts 가 게시글에 필드를 더하는 방식과 같다)
+    """
+    new_post = dict(stored)
+    new_post["text"] = source
+    for name in SUMMARY_FIELDS:
+        if name in values:
+            new_post[name] = values[name]
+    return new_post
+
+
+def restore_post(stored: dict, source: str, stats) -> tuple:
+    """
+    저장된 글(stored)의 text 를 원문(source)으로 바꾸고 원문에서 다시 요약한 새 글을 만듭니다. stored 는 바꾸지 않습니다.
+    요약은 저장된 요약 필드를 뺀 사본으로 resummarize_post 와 같이 한다(재사용 없음, 품질 검사에 걸리면 처음 포함 3회까지).
+    품질 검사에는 restore-source 에만 쓰는 '일본어가 남음'(find_japanese_leftover)을 더한다. (원문이 모두 일본어라
+    원문에 있는 낱말을 통과시키는 find_mixed_script 만으로는 번역되지 않은 일본어를 거르지 못한다)
+      - 결과에 title·summary 가 있으면(원문이 일일 배치의 제목·요약 대상) 세 필드를 모두 결과로 바꾼다
+      - 없으면 translated_text 만 바꾸고 저장된 title·summary 는 값과 키를 그대로 둔다 (사용자 결정, 2026-12-18)
+      - 저장된 글에 없던 요약 필드는 기존 키 뒤에 붙는다 (build_restored_post)
+    마지막으로 check_only_source_restored 로 글 단위 검사를 한다.
+    :return: (새 글 또는 None, 시도 횟수, 실패 사유 또는 None, 쓰지 않은 결과의 요약 필드 값 또는 None,
+              다른 문자가 섞인 곳 또는 None, 바꾼 요약 필드 값 {필드 이름: 새 값})
+    """
+    base = {key: value for key, value in stored.items() if key not in SUMMARY_FIELDS}
+    base["text"] = source
+    result, attempts, reason, rejected, mixed = resummarize_post(base, stats, japanese_check=True)
+    if result is None:
+        return None, attempts, reason, rejected, mixed, {}
+    if "title" in result and "summary" in result:
+        values = {name: result[name] for name in SUMMARY_FIELDS if name in result}
+    else:
+        values = {"translated_text": result["translated_text"]} if "translated_text" in result else {}
+    new_post = build_restored_post(stored, source, values)
+    ok, check_reason = check_only_source_restored([stored], [new_post], {0: source})
+    if not ok:
+        logger.error(f"  반영 전 검사에 걸려 쓰지 않습니다: {stored.get('url')} ({check_reason})")
+        return None, attempts, REASON_CHECK_FAILED, summary_values(result), None, values
+    return new_post, attempts, None, None, None, values
+
+
+# --- 일자 1개 ---
+
+class _RestoreContext:
+    """run_restore_source 의 실행 상태 (일자를 넘어 쌓는 값)"""
+
+    def __init__(self, store, source: SourceIndex, execute: bool, summary: RunSummary, rules: StopRules):
+        self.store = store
+        self.source = source
+        self.execute = execute
+        self.summary = summary
+        self.rules = rules
+        self.totals = Counter()
+        self.problems = {}          # url -> (사유 또는 None, 만들 필드) 캐시
+        self.agg_dates = {}         # url -> 누적 파일에서 찾은 일자 목록
+        self.found_urls = set()     # 범위 안의 누적 파일·사용자별 파일에서 찾은 url
+        # 같은 글이 이틀 치 폴더에 있을 때 앞 일자에서 원문으로 만든 값을 뒤 일자에 그대로 쓴다
+        # (일일 배치도 원문이 같으면 전일 값을 재사용한다. 두 폴더의 번역이 같아지고 Gemini 호출이 준다)
+        self.generated = {}         # url -> 원문에서 만든 요약 필드 값 (검사를 통과한 것)
+        self.planned_urls = set()   # (미리보기) 앞 일자에서 대상으로 센 url
+
+    def problem(self, post_url: str) -> tuple:
+        if post_url not in self.problems:
+            self.problems[post_url] = source_text_problem(self.source.texts[post_url], post_url)
+        return self.problems[post_url]
+
+    def classify(self, post_url: str, stored, url_count: int) -> tuple:
+        """
+        저장된 text 와 원문을 비교해 분류합니다.
+        :return: (분류, 사유 또는 None, 원문으로 요약할 때 만들 필드 목록)
+        """
+        if post_url in self.source.conflicts:
+            return CLASS_SKIPPED, REASON_SOURCE_CONFLICT, []
+        if url_count > 1:
+            return CLASS_SKIPPED, REASON_DUPLICATE_URL, []
+        source = self.source.texts[post_url]
+        if stored == source:
+            return CLASS_ALREADY_SOURCE, None, []
+        if differs_only_in_whitespace(stored, source):
+            return CLASS_WHITESPACE_ONLY, None, []
+        reason, planned = self.problem(post_url)
+        if reason:
+            return CLASS_SKIPPED, reason, planned
+        return CLASS_TARGET, None, planned
+
+    def new_item(self, ymd: str, file_name: str, post_url: str, stored) -> dict:
+        source = self.source.texts.get(post_url)
+        item = {"date": ymd, "file": file_name, "url": post_url,
+                "stored_len": len(stored) if isinstance(stored, str) else None,
+                "source_len": len(source) if isinstance(source, str) else None}
+        self.summary.items.append(item)
+        self.found_urls.add(post_url)
+        return item
+
+    def skip(self, item: dict, reason: str):
+        item["class"], item["reason"] = CLASS_SKIPPED, reason
+        self.summary.skipped.append({"date": item["date"], "file": item["file"], "url": item["url"], "reason": reason})
+        logger.warning(f"[{item['date']}] 바꾸지 않습니다 ({reason}, {item['file']}): {item['url']}")
+
+
+def _restore_agg(ctx: _RestoreContext, ymd: str, agg, row: dict) -> dict:
+    """
+    한 일자 누적 파일의 대상 글을 원문으로 바꾸고 다시 요약해 반영합니다.
+    :return: 사용자별 파일 처리에 쓸 누적 파일의 url 상태 {url: "ready" | "target" | "blocked"}
+             ready: 누적 파일에 원문이 들어 있음(이번에 반영, 이미 원문, 공백류만 다름), target: (미리보기) 바꿀 대상
+    """
+    summary, execute = ctx.summary, ctx.execute
+    posts = agg.posts if agg is not None else []
+    url_counts = Counter(post.get("url") for post in posts)
+    states = {}
+    targets = []     # (인덱스, url, item)
+    for index, post in enumerate(posts):
+        post_url = post.get("url")
+        if not ctx.source.has_url(post_url):
+            continue
+        item = ctx.new_item(ymd, AGG_FILE_NAME, post_url, post.get("text"))
+        dates = ctx.agg_dates.setdefault(post_url, [])
+        if ymd not in dates:
+            dates.append(ymd)
+        cls, reason, planned = ctx.classify(post_url, post.get("text"), url_counts[post_url])
+        if cls == CLASS_SKIPPED:
+            ctx.skip(item, reason)
+            row[f"skipped_{reason}"] = row.get(f"skipped_{reason}", 0) + 1
+            states[post_url] = "blocked"
+            continue
+        if cls in (CLASS_ALREADY_SOURCE, CLASS_WHITESPACE_ONLY):
+            item["class"] = cls
+            row[cls] += 1
+            states[post_url] = "ready"
+            continue
+        long = "title" in planned
+        item["class"] = CLASS_TARGET_LONG if long else CLASS_TARGET_SHORT
+        row[item["class"]] += 1
+        calls = 0 if post_url in ctx.planned_urls else len(planned)    # 앞 일자의 값을 다시 쓰면 호출하지 않는다
+        ctx.planned_urls.add(post_url)
+        row["expected_calls"] += calls
+        states[post_url] = "target"
+        targets.append((index, post_url, item))
+        logger.info(f"[{ymd}] 대상 ({'원문에서 번역·제목·요약' if long else '원문에서 번역만, 제목·요약 유지'}): {post_url} "
+                    f"(저장된 길이 {item['stored_len']} -> 원문 {item['source_len']}, 예상 Gemini 호출 {calls}회"
+                    + (", 앞 일자의 값을 다시 씀" if not calls else "") + ")")
+
+    if not targets or not execute:
+        if targets:
+            row["result"] = RESULT_PREVIEW
+        elif agg is not None:
+            row["result"] = RESULT_NO_TARGET
+        return states
+
+    updated = list(posts)
+    changed, changed_items, done = {}, [], set()
+    for index, post_url, item in targets:
+        if ctx.rules.signal_received():
+            break
+        stored = posts[index]
+        source = ctx.source.texts[post_url]
+        stats = Counter()
+        new_post, reused = None, False
+        if post_url in ctx.generated:
+            new_post = build_restored_post(stored, source, ctx.generated[post_url])
+            reused, _ = check_only_source_restored([stored], [new_post], {0: source})
+        if reused:
+            attempts, reason, values = 0, None, ctx.generated[post_url]
+            logger.info(f"[{ymd}] 앞 일자에서 원문으로 만든 값을 다시 씁니다: {post_url}")
+        else:
+            new_post, attempts, reason, rejected, mixed, values = restore_post(stored, source, stats)
+        summary.gemini_calls += stats["gemini_calls"]
+        row["retries"] += max(attempts - 1, 0)
+        done.add(index)
+        if new_post is None:
+            row["failed"] += 1
+            item["result"], item["reason"] = ITEM_FAILED, reason
+            failed = {"date": ymd, "url": post_url, "reason": reason, "attempts": attempts,
+                      "old": summary_values(stored)}
+            if rejected is not None:
+                failed["rejected"] = rejected
+            if reason == REASON_MIXED_SCRIPT and mixed:
+                failed["mixed_script"] = mixed
+            elif reason == REASON_JAPANESE_LEFTOVER and mixed:
+                failed["japanese_leftover"] = mixed      # 어떤 조각이 걸렸는지 (실행 보고서)
+            summary.failed.append(failed)
+            states[post_url] = "blocked"
+            logger.warning(f"[{ymd}] 다시 요약하지 못해 text 도 바꾸지 않습니다 ({reason}): {post_url}")
+            if ctx.rules.record_failure():
+                break
+            continue
+        ctx.rules.record_success(stats["gemini_calls"])
+        ctx.generated.setdefault(post_url, values)
+        replaced = list(values)
+        updated[index] = new_post
+        changed[index] = source
+        item["fields"] = replaced
+        changed_item = {"date": ymd, "file": AGG_FILE_NAME, "url": post_url, "attempts": attempts,
+                        "fields": replaced, "stored_len": item["stored_len"], "source_len": item["source_len"],
+                        "old": summary_values(stored), "new": summary_values(new_post)}
+        if reused:
+            item["reused"] = changed_item["reused"] = True
+        changed_items.append(changed_item)
+        logger.info(f"[{ymd}] 원문으로 바꿈 (시도 {attempts}회, {', '.join(replaced)}): {post_url}")
+
+    for index, post_url, item in targets:
+        if index not in done:
+            item["result"] = ITEM_PENDING
+            states[post_url] = "blocked"
+            summary.pending.append({"date": ymd, "file": AGG_FILE_NAME, "url": post_url})
+
+    row["restored"] = 0
+    if not changed:
+        row["result"] = RESULT_NO_CHANGE
+        return states
+    result = apply_date(ctx.store, ymd, agg, updated, lambda: check_only_source_restored(agg.posts, updated, changed))
+    record_apply_result(summary, ymd, result, changed_items)
+    for index, post_url, item in targets:
+        if index not in changed:
+            continue
+        if result == RESULT_UPLOADED:
+            item["result"] = ITEM_RESTORED
+            states[post_url] = "ready"
+        else:
+            item["result"], item["reason"] = ITEM_NOT_UPLOADED, result
+            states[post_url] = "blocked"
+    if result == RESULT_UPLOADED:
+        row["restored"] = len(changed)
+    return states
+
+
+def _apply_user_file(ctx: _RestoreContext, ymd: str, username: str, user_file: UserPostsFile, updated_obj: dict,
+                     changed: dict) -> str:
+    """사용자별 파일 반영: 불변 검사 -> 직렬화 결과 확인 -> 백업 -> generation 조건부 업로드 (apply_date 와 같은 순서)"""
+    store = ctx.store
+    file_name = f"{username}_posts.json"
+    ok, reason = check_only_text_restored(user_file.obj, updated_obj, changed)
+    content = serialize_user_posts(updated_obj) if ok else None
+    if ok and json.loads(content.decode("utf-8")) != updated_obj:
+        ok, reason = False, "직렬화 결과가 다름"
+    if not ok:
+        logger.error(f"[{ymd}] {file_name} 불변 검사 실패로 올리지 않습니다: {reason}")
+        return RESULT_VERIFY_FAILED
+    try:
+        if store.backup_user_posts(ymd, username, user_file.generation):
+            logger.info(f"[{ymd}] 원본 백업: {store.gs_uri(store.user_posts_backup_name(ymd, username))}")
+        store.upload_user_posts(ymd, username, content, user_file.generation)
+    except ConcurrentModificationError as e:
+        logger.error(f"[{ymd}] {e}. 이 파일을 건너뜁니다. (다시 실행하면 처리됩니다)")
+        return RESULT_CONFLICT
+    logger.info(f"[{ymd}] {file_name} 반영 완료")
+    return RESULT_UPLOADED
+
+
+def _restore_user_file(ctx: _RestoreContext, ymd: str, username: str, user_file: UserPostsFile, agg_states: dict,
+                       agg_urls: set, row: dict):
+    """
+    사용자별 파일의 text 를 원문으로 바꿉니다. 같은 일자 누적 파일에 그 url 의 원문이 들어 있거나(이번 실행·이전 실행),
+    누적 파일에 그 url 이 아예 없을 때만 바꾼다. (미리보기는 누적 파일에서 바꿀 대상도 바꿀 것으로 센다)
+    """
+    summary, execute = ctx.summary, ctx.execute
+    file_name = f"{username}_posts.json"
+    posts = user_file.posts
+    url_counts = Counter(post.get("url") for post in posts)
+    user_row = {"posts": len(posts), "targets": 0, "already_source": 0, "whitespace_only": 0, "skipped": 0,
+                "waiting_agg": 0}
+    row["users"][username] = user_row
+    changed, changed_items, target_items = {}, [], []
+    for index, post in enumerate(posts):
+        post_url = post.get("url")
+        if not ctx.source.has_url(post_url):
+            continue
+        item = ctx.new_item(ymd, file_name, post_url, post.get("text"))
+        cls, reason, _ = ctx.classify(post_url, post.get("text"), url_counts[post_url])
+        if cls == CLASS_SKIPPED:
+            ctx.skip(item, reason)
+            user_row["skipped"] += 1
+            continue
+        if cls in (CLASS_ALREADY_SOURCE, CLASS_WHITESPACE_ONLY):
+            item["class"] = cls
+            user_row[cls] += 1
+            continue
+        state = agg_states.get(post_url, "blocked" if post_url in agg_urls else "ready")
+        if state == "ready" or (state == "target" and not execute):
+            item["class"] = CLASS_TARGET
+            user_row["targets"] += 1
+            changed[index] = ctx.source.texts[post_url]
+            target_items.append(item)
+            changed_items.append({"date": ymd, "file": file_name, "url": post_url,
+                                  "stored_len": item["stored_len"], "source_len": item["source_len"]})
+            continue
+        item["class"] = CLASS_WAITING_AGG
+        user_row["waiting_agg"] += 1
+        logger.warning(f"[{ymd}] 누적 파일의 글을 원문으로 바꾸지 못해 {file_name} 도 그대로 둡니다: {post_url}")
+
+    row["user_targets"] += user_row["targets"]
+    row["user_waiting_agg"] += user_row["waiting_agg"]
+    row["user_already_source"] += user_row["already_source"] + user_row["whitespace_only"]
+    if not changed:
+        user_row["result"] = RESULT_NO_TARGET
+        return
+    if not execute:
+        user_row["result"] = RESULT_PREVIEW
+        return
+    updated_posts = list(posts)
+    for index, source in changed.items():
+        updated_posts[index] = {**posts[index], "text": source}     # 있는 키만 바꾸므로 키 순서는 그대로
+    updated_obj = {**user_file.obj, "data": updated_posts}
+    result = _apply_user_file(ctx, ymd, username, user_file, updated_obj, changed)
+    user_row["result"] = result
+    for item in target_items:
+        item["result"] = ITEM_RESTORED if result == RESULT_UPLOADED else ITEM_NOT_UPLOADED
+        if result != RESULT_UPLOADED:
+            item["reason"] = result
+    if result == RESULT_UPLOADED:
+        row["user_restored"] += len(changed)
+        summary.changed.extend(changed_items)
+        return
+    if result == RESULT_CONFLICT:
+        if ymd not in summary.conflict_dates:
+            summary.conflict_dates.append(ymd)
+    elif ymd not in summary.verify_failed_dates:
+        summary.verify_failed_dates.append(ymd)
+
+
+def run_restore_source(store, source: SourceIndex, start_ymd: str = None, end_ymd: str = None, execute: bool = False,
+                       stop_requested=lambda: False, summary: RunSummary = None, today: dt.date = None) -> RunSummary:
+    """
+    재수집한 원문(source)으로 GCS 에 저장된 글의 text 를 바꾸고, 원문에서 다시 요약합니다.
+    - 범위 안의 모든 일자 폴더(UTC 오늘·어제 제외)를 오래된 순으로 보고, url 로 찾은 글을 그 글이 든 모든 폴더에서 바꾼다.
+    - 일자마다 누적 파일을 먼저 처리하고 반영한 뒤, 사용자별 파일을 처리한다.
+      누적 파일: 원문이 제목·요약 대상이면 번역·제목·요약을, 아니면 번역만 원문에서 다시 만든다(제목·요약은 그대로).
+                 요약에 실패하거나 품질 검사에 끝내 걸린 글은 text 도 바꾸지 않는다.
+      사용자별 파일: text 만 바꾼다. 같은 일자 누적 파일에 그 글의 원문이 들어 있거나 그 글이 없을 때만 바꾼다.
+    - 저장된 text 가 원문과 같으면 건너뛰고, 공백류만 다르면 바꾸지 않고 센다. 원문이 15자 미만·가나 없음·한국어이거나,
+      입력 폴더에서 원문이 엇갈리거나, 파일 안에서 url 이 겹치는 글은 바꾸지 않고 사유를 남긴다(summary.skipped, 종료 코드에는 반영하지 않음).
+    - execute=False 이면 GCS 에 쓰지 않고 Gemini 도 부르지 않는다. 대상 수와 예상 호출 수만 센다.
+    - 중단 규칙(StopRules)에 걸리면 그 일자에서 완성한 글까지 반영하고 끝낸다. 처리하지 못한 대상은 summary.pending 에 남긴다.
+    """
+    summary = summary if summary is not None else RunSummary()
+    rules = StopRules(summary, stop_requested)
+    ctx = _RestoreContext(store, source, execute, summary, rules)
+    user_dates = {username: set(store.list_user_posts_dates(username)) for username in source.usernames}
+    all_dates = set(store.list_agg_dates()).union(*user_dates.values())
+    dates = select_dates(all_dates, start_ymd, end_ymd, today=today)
+    logger.info(f"restore-source ({'실행' if execute else '미리보기'}): 입력 {source.source_dir} "
+                f"(파일 {source.files}개, 글 {source.posts}건, url {len(source.texts) + len(source.conflicts)}개, "
+                f"원문이 엇갈린 url {len(source.conflicts)}개), 계정 {source.usernames}, "
+                f"대상 일자 {len(dates)}개 {dates[0] + '~' + dates[-1] if dates else ''}")
+    for post_url, files in source.conflicts.items():
+        logger.warning(f"입력 폴더에 원문이 서로 다른 같은 url 이 있어 바꾸지 않습니다: {post_url} ({files})")
+
+    for ymd in dates:
+        if rules.signal_received():
+            break
+        try:
+            agg = store.read_agg(ymd)
+        except AggFormatError as e:
+            # 누적 파일을 읽을 수 없으면 url 이 누적 파일에 있는지 알 수 없으므로 사용자별 파일도 그대로 둔다
+            logger.error(f"[{ymd}] 누적 파일 형식이 잘못돼 이 일자를 건너뜁니다: {e}")
+            summary.bad_files.append({"date": ymd, "file": AGG_FILE_NAME, "reason": str(e)})
+            summary.dates[ymd] = {"result": RESULT_BAD_FILE}
+            continue
+        user_files = {}
+        for username in source.usernames:
+            if ymd not in user_dates[username]:
+                continue
+            try:
+                user_file = store.read_user_posts_file(ymd, username)
+            except AggFormatError as e:
+                file_name = f"{username}_posts.json"
+                logger.error(f"[{ymd}] {file_name} 형식이 잘못돼 이 파일을 건너뜁니다: {e}")
+                summary.bad_files.append({"date": ymd, "file": file_name, "reason": str(e)})
+                continue
+            if user_file is not None:
+                user_files[username] = user_file
+
+        row = {"posts": len(agg.posts) if agg is not None else 0, "target_long": 0, "target_short": 0,
+               "already_source": 0, "whitespace_only": 0, "expected_calls": 0, "retries": 0, "failed": 0,
+               "user_targets": 0, "user_waiting_agg": 0, "user_already_source": 0, "user_restored": 0, "users": {}}
+        if agg is None:
+            row["result"] = RESULT_NO_AGG_FILE
+        summary.dates[ymd] = row      # record_apply_result 가 이 일자의 결과를 쓴다. 입력 글이 하나도 없으면 끝에서 뺀다
+        agg_states = _restore_agg(ctx, ymd, agg, row)
+        agg_urls = {post.get("url") for post in agg.posts} if agg is not None else set()
+        for username, user_file in user_files.items():
+            _restore_user_file(ctx, ymd, username, user_file, agg_states, agg_urls, row)
+        if not execute:
+            for key in ("retries", "failed", "user_restored"):
+                row.pop(key)
+        touched = (row["target_long"] or row["target_short"] or row["already_source"] or row["whitespace_only"]
+                   or row["user_targets"] or row["user_waiting_agg"] or row["user_already_source"]
+                   or any(key.startswith("skipped_") for key in row)
+                   or any(user_row.get("skipped") for user_row in row["users"].values()))
+        if not touched and ymd not in summary.uploaded_dates and ymd not in summary.conflict_dates:
+            del summary.dates[ymd]
+        if summary.stop_reason:
+            break
+
+    # 범위 안에서 찾지 못한 url, 누적 파일 두 곳 이상에 든 url
+    not_found = [{"url": post_url, "source_dates": source.source_dates.get(post_url, [])}
+                 for post_url in sorted(set(source.texts) | set(source.conflicts)) if post_url not in ctx.found_urls]
+    multi_dates = {post_url: dates_found for post_url, dates_found in sorted(ctx.agg_dates.items())
+                   if len(dates_found) > 1}
+    agg_found = {item["url"] for item in summary.items if item["file"] == AGG_FILE_NAME}
+    agg_restorable = {item["url"] for item in summary.items
+                      if item["file"] == AGG_FILE_NAME and item.get("class") in (CLASS_TARGET_LONG, CLASS_TARGET_SHORT)}
+    summary.report_extra = {
+        "source": source.to_report(),
+        "url_totals": {"source_urls": len(source.texts) + len(source.conflicts),
+                       "found_in_agg": len(agg_found),
+                       "target_in_agg": len(agg_restorable),
+                       "in_two_or_more_agg_dates": len(multi_dates),
+                       "not_found_in_range": len(not_found)},
+        "multi_date_urls": multi_dates,
+        "not_found": not_found,
+    }
+
+    finish_summary(summary)
+    totals = sum_date_rows(summary.dates)
+    skipped_counts = Counter(item["reason"] for item in summary.skipped)
+    log_run_end("restore-source", execute, summary,
+                f"누적 파일 대상 {totals.get('target_long', 0) + totals.get('target_short', 0)}건"
+                f"(원문에서 번역·제목·요약 {totals.get('target_long', 0)}, 번역만 {totals.get('target_short', 0)}), "
+                f"이미 원문 {totals.get('already_source', 0)}건, 공백류만 다름 {totals.get('whitespace_only', 0)}건, "
+                f"사용자별 파일 대상 {totals.get('user_targets', 0)}건"
+                + (f", 예상 Gemini 호출 {totals.get('expected_calls', 0)}회 "
+                   f"(품질 검사로 다시 시도하면 최대 {totals.get('expected_calls', 0) * RESUMMARIZE_MAX_ATTEMPTS}회)"
+                   if not execute else
+                   f", 누적 파일 반영 {totals.get('restored', 0)}건, 실패 {totals.get('failed', 0)}건, "
+                   f"품질 검사로 다시 시도 {totals.get('retries', 0)}회, 사용자별 파일 반영 {totals.get('user_restored', 0)}건, "
+                   f"누적 파일을 기다리는 사용자별 파일 글 {totals.get('user_waiting_agg', 0)}건"),
+                failed_message="원문으로 바꾸지 못한 글 {count}건 (text 도 그대로 둡니다. 다시 실행하면 다시 시도합니다)")
+    logger.info(f"  url: 입력 {summary.report_extra['url_totals']['source_urls']}개, "
+                f"누적 파일에서 찾음 {len(agg_found)}개(바꿀 대상 {len(agg_restorable)}개), "
+                f"누적 파일 두 곳 이상 {len(multi_dates)}개, 범위 안에서 찾지 못함 {len(not_found)}개")
+    if skipped_counts:
+        logger.warning(f"  사유가 있어 바꾸지 않은 글: {dict(skipped_counts)}")
+    for item in summary.failed:
+        logger.warning(f"  처리하지 못한 대상 [{item['date']}] {item['url']} ({item['reason']})")
+    if summary.pending:
+        logger.warning(f"  중단돼 처리하지 않은 대상 {len(summary.pending)}건 (다시 실행하면 처리됩니다)")
+    return summary
+
+
+# ============================================================
 # CLI
 # ============================================================
 
-COMMANDS = ("fix-korean", "retry-errors", "summarize", "resummarize", "patch")
+COMMANDS = ("fix-korean", "retry-errors", "summarize", "resummarize", "patch", "restore-source")
 
 
 def _ymd_arg(value: str) -> str:
@@ -1760,6 +2651,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("--patches", required=True,
                          help='수정 목록 파일 (UTF-8 JSON 배열, 항목은 {"ymd", "url", "field", "old", "new"})')
     p_patch.add_argument("--execute", action="store_true", help="GCS 에 반영 (없으면 미리보기)")
+    p_restore = sub.add_parser("restore-source",
+                               help="재수집한 원문으로 저장된 text 를 바꾸고 원문에서 다시 요약 (누적 파일·사용자별 파일)")
+    add_common(p_restore)
+    p_restore.add_argument("--source-dir", required=True,
+                           help="재수집 결과 폴더 ({yyyymmdd}/{user}_posts.json, 8자리 일자 이름이 아닌 폴더는 무시)")
+    p_restore.add_argument("--usernames", type=_usernames_arg, default=None,
+                           help="쉼표로 구분한 계정 (기본: 입력 폴더에 있는 계정 전부)")
     return parser
 
 
@@ -1778,6 +2676,7 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
     실행 보고서를 로컬 {LOCAL_WORK_DIR}/reports/{YYYYmmdd_HHMMSS}_{command}.json 에 씁니다. (GCS 에는 쓰지 않는다)
     resummarize 는 대상 파일 경로·대상 수·중단돼 처리하지 않은 대상(pending)을 더 남긴다.
     patch 는 수정 목록 파일 경로·수정 수·pending·이미 적용된 글(already_applied)·미리보기에서 바꿀 글(planned)을 더 남긴다.
+    restore-source 는 입력 폴더 요약·pending·바꾸지 않은 글(skipped)·글별 분류(items, 본문 제외)·url 집계를 더 남긴다.
     :param targets: (resummarize) 대상 파일에서 읽은 (일자, url) 목록, (patch) 수정 목록 파일에서 읽은 수정 목록
     :return: 저장한 경로
     """
@@ -1786,7 +2685,7 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
         "execute": args.execute,
         "start_ymd": getattr(args, "start_ymd", None),     # resummarize 에는 일자 범위 인자가 없다
         "end_ymd": getattr(args, "end_ymd", None),
-        "usernames": list(args.usernames) if args.command == "summarize" else None,
+        "usernames": list(args.usernames) if args.command in ("summarize", "restore-source") and args.usernames else None,
         "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "finished_at": utc_timestamp(),
         "exit_code": summary.exit_code,
@@ -1811,6 +2710,12 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
         report["pending"] = summary.pending
         report["already_applied"] = summary.already_applied
         report["planned"] = summary.planned
+    elif args.command == "restore-source":
+        report["source_dir"] = args.source_dir
+        report["pending"] = summary.pending
+        report["skipped"] = summary.skipped
+        report.update(summary.report_extra)
+        report["items"] = summary.items
     file_name = f"{started_at.strftime('%Y%m%d_%H%M%S')}_{args.command}.json"
     # save_local_json 의 기본 폴더는 image_urls 보완 배치의 것이므로 반드시 이 배치의 폴더를 넘긴다
     return save_local_json(os.path.join("reports", file_name), report, local_dir=LOCAL_WORK_DIR)
@@ -1838,6 +2743,12 @@ def main(argv=None, store=None) -> int:
             targets = read_patches_file(args.patches)
         except (OSError, ValueError) as e:
             parser.error(f"수정 목록 파일을 읽지 못했습니다 ({args.patches}): {e}")
+    elif args.command == "restore-source":
+        # 입력 폴더 오류도 인자 오류로 거부한다 (저장소를 만들기 전. 쓰는 중인 파일을 읽었을 수도 있다)
+        try:
+            targets = load_source_dir(args.source_dir, args.usernames)
+        except (OSError, ValueError) as e:
+            parser.error(f"입력 폴더를 읽지 못했습니다 ({args.source_dir}): {e}")
 
     logger.info(f"==== tweet_summary_backfill {args.command} ({'실행' if args.execute else '미리보기'}) ====")
     logger.info(f"args => {vars(args)}")
@@ -1851,8 +2762,10 @@ def main(argv=None, store=None) -> int:
         stop_flag["stop"] = True
 
     try:
-        store = store or create_store()
-        if args.command not in ("resummarize", "patch"):
+        if store is None:
+            # restore-source 는 백업 경로가 다른 저장소를 쓴다 (summary_backfill 백업은 지난 작업 것이라 덮어쓰지 않으므로)
+            store = create_source_restore_store() if args.command == "restore-source" else create_store()
+        if args.command not in ("resummarize", "patch", "restore-source"):
             dates = select_dates(store.list_agg_dates(), args.start_ymd, args.end_ymd)
         stop_requested = lambda: stop_flag["stop"]
         previous_handlers = {sig: signal.signal(sig, handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -1866,6 +2779,9 @@ def main(argv=None, store=None) -> int:
                               stop_requested=stop_requested, summary=summary)
             elif args.command == "resummarize":
                 run_resummarize(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
+            elif args.command == "restore-source":
+                run_restore_source(store, targets, args.start_ymd, args.end_ymd, execute=args.execute,
+                                   stop_requested=stop_requested, summary=summary)
             else:
                 run_patch(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
         finally:

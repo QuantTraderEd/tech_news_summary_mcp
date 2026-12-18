@@ -66,6 +66,7 @@ GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을
 nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --execute > /dev/null 2>&1 &
 ./scripts/run_tweet_summary_backfill.sh resummarize --targets data/backfill_summary/fix18/targets18.txt   # 미리보기
 ./scripts/run_tweet_summary_backfill.sh patch --patches data/backfill_summary/fix18/patches37_final.json       # 미리보기
+./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_history_recollect_20261218 --start-ymd 20261201 --end-ymd 20261216   # 미리보기
 ```
 
 | 명령 | 옵션 | 내용 |
@@ -75,6 +76,7 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
 | `summarize` | `--start-ymd`, `--end-ymd`, `--execute`, `--usernames`(기본 `kakashiii111,mems6934,news2082680`) | `news_data/{yyyymmdd}/{user}_posts.json` 에 있고 같은 일자 누적 파일에 url 이 없는 게시글을 요약해 누적 파일 끝에 추가합니다. 일자 안에서는 계정 순서, 파일 안 순서대로 추가합니다. |
 | `resummarize` | `--targets <파일>`(필수), `--execute` | 대상 파일(한 줄에 `yyyymmdd url`, 빈 줄과 `#` 주석 무시, 같은 줄은 한 번만)로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해 그 자리의 `translated_text`·`title`·`summary` 를 바꿉니다. 일자는 파일에서 정해지므로 일자 범위·계정 옵션은 받지 않습니다. |
 | `patch` | `--patches <파일>`(필수), `--execute` | 사람이 검토한 수정 목록(UTF-8 JSON 배열, 항목은 `{"ymd", "url", "field", "old", "new"}`)대로 지정한 글의 `translated_text`·`title`·`summary` 중 지정한 필드에서 `old` 부분만 `new` 로 바꿉니다. 다시 요약하지 않으므로 나머지 문장은 그대로이고 Gemini 를 호출하지 않습니다. 일자 범위·계정 옵션은 받지 않습니다. |
+| `restore-source` | `--source-dir <폴더>`(필수), `--start-ymd`, `--end-ymd`, `--usernames`(기본: 입력 폴더의 계정 전부), `--execute` | 재수집 결과 폴더(`{yyyymmdd}/{user}_posts.json`, 과거 일자 수집기의 `--no-gcs` 결과)의 원문으로 GCS 에 저장된 글의 `text` 를 바꾸고 원문에서 다시 요약합니다. X 자동 번역문(영어)이 원문으로 저장된 일본어 계정 글을 복구하는 데 씁니다(2026-12-18). 일자 범위는 GCS 일자 폴더 기준입니다. |
 
 - **실행 순서**: `fix-korean` → `retry-errors` → `summarize`. `retry-errors` 는 한국어 정리가 필요한 항목을 건너뛰므로 `fix-korean` 을 먼저 합니다. 각 `--execute` 전에 미리보기로 대상 수를 확인합니다.
 - **미리보기**: `--execute` 가 없으면 대상만 세고 GCS 에 쓰지 않습니다. `summarize` 미리보기는 Gemini 를 부르지 않고 예상 호출 수를 셉니다.
@@ -94,6 +96,13 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
   - 실패 사유: `excluded_date`(UTC 오늘·어제), `no_agg_file`, `bad_agg_file`, `not_found`, `duplicate_url`, `no_field`(필드가 없거나 문자열이 아님), `old_not_found`, `old_multiple`, `overlap`, `ambiguous_applied`, `check_failed`. 글 단위 실패에는 수정마다의 판정(`patches[].result`)과 이전 값(`old`)이, `check_failed` 에는 적용했지만 쓰지 않은 값(`rejected`)과 걸린 곳(`detail`)이 남습니다.
   - 미리보기: 글마다 필드와 수정 전후를 앞뒤 20자 문맥과 함께 로그에 보여 주고(바꾸는 부분은 `⟦ ⟧`, 줄바꿈은 `\n`), 실패할 글과 사유도 보여 줍니다. 실행 보고서의 `planned` 에 바꿀 글의 이전 값·새 값이 남습니다. 실패할 글이 있으면 종료 코드 1 입니다.
   - 실행 보고서에는 바꾼 글의 이전 값과 새 값(`changed` 의 `old`·`new`, 바꾼 필드는 `fields`)이 남습니다.
+- **`restore-source` 주의점**:
+  - 대상 찾기: 입력 폴더의 8자리 일자 폴더만 읽고(`state/`, `logs/` 같은 폴더는 무시) url → 원문 표를 만듭니다. 같은 url 이 원문이 다르게 둘 이상 있으면 그 글은 바꾸지 않습니다(`source_conflict`). 형식이 잘못된 파일이 있으면(쓰는 중인 파일일 수 있음) GCS 에 접속하기 전에 인자 오류(종료 코드 2)로 멈춥니다. 일일 배치는 배치를 돌린 일자 폴더에 저장하므로 GCS 의 일자는 작성일과 어긋나거나 같은 글이 이틀 치 폴더에 있을 수 있어, 범위 안의 모든 일자 폴더에서 url 로 찾고 글이 든 모든 폴더에서 바꿉니다.
+  - 분류: 저장된 `text` 가 원문과 같으면 건너뛰고(`already_source`), 공백류(공백·줄바꿈·폭 없는 공백)만 다르면 바꾸지 않고 셉니다(`whitespace_only`). 원문이 비었거나 15자 미만(`nothing_to_summarize`), 가나가 한 글자도 없음(`no_kana`, 재수집이 번역문을 읽었을 가능성), 한국어 원문(`korean_post`), 파일 안에서 url 이 겹침(`duplicate_url`)이면 바꾸지 않고 실행 보고서의 `skipped` 에 사유를 남깁니다. `skipped` 는 종료 코드에 반영하지 않습니다.
+  - 다시 요약(누적 파일): 저장된 요약 필드를 뺀 원문으로 일일 배치와 같은 `process_posts()` 를 부릅니다. 결과에 `title`·`summary` 가 있으면(원문이 제목·요약 대상) `translated_text`·`title`·`summary` 를 모두 바꾸고, 없으면 `translated_text` 만 바꾸며 저장된 `title`·`summary` 는 값과 키를 그대로 둡니다(사용자 결정, 2026-12-18. 일일 배치 규칙과 다름). 저장된 글에 없던 요약 필드는 기존 키 뒤에 붙습니다. 새 값은 `resummarize` 와 같은 품질 검사를 거치고 걸리면 처음 포함 3회까지 다시 요약합니다. 이 명령에서는 다시 만든 필드에 일본어가 남은 결과(가나가 한 글자라도 있거나 한자가 2글자 이상 이어짐)도 걸러 같은 방식으로 다시 시도하고, 끝내 남으면 사유 `japanese_leftover` 와 걸린 조각(실행 보고서 `failed` 의 `japanese_leftover`)을 남깁니다. 링크·`@`·`#`·`$티커`와 괄호·따옴표 안(`키옥시아(キオクシア)`, `「半導体」`), 한 글자 한자(`美`, `中`)는 세지 않습니다. 원문이 모두 일본어라 원문에 있는 낱말을 통과시키는 기존 검사만으로는 번역되지 않은 일본어를 거르지 못하기 때문입니다(다른 명령에는 적용하지 않음). 유지하는 `title`·`summary` 는 검사하지 않습니다. 요약에 실패하거나 끝내 걸린 글은 `text` 도 바꾸지 않습니다(본문과 번역이 어긋나지 않도록). 같은 글이 뒤 일자 폴더에 또 있으면 앞 일자에서 만든 값을 그대로 씁니다(`changed` 의 `reused`).
+  - 사용자별 파일(`{user}_posts.json`): 같은 일자의 누적 파일을 반영한 뒤 `text` 만 바꿉니다. 그 일자 누적 파일에 그 글의 원문이 들어 있거나(이번 실행·이전 실행) 그 글이 아예 없을 때만 바꾸고, 누적 파일 쪽이 실패·보류된 글은 그대로 둡니다(`waiting_agg`). 다시 실행하면 함께 처리됩니다.
+  - 백업: `summary_backfill` 이 아니라 `gs://gcs-private-pjt-data/news_data_backup/source_restore/{yyyymmdd}/` 에 누적 파일과 사용자별 파일을 처음 덮어쓰기 전에 복사합니다(이미 있으면 덮어쓰지 않음). `summary_backfill` 백업은 대상 일자 대부분에 지난 작업 것이 이미 있어 이 작업 직전 상태가 남지 않기 때문입니다. 한 일자에 누적 파일과 그 일자에서 바꾼 사용자별 파일(계정마다 하나)이 백업되므로, 되돌릴 때는 이 경로의 누적 파일과 사용자별 파일을 각각 원래 위치로 복사합니다.
+  - 미리보기: Gemini 를 부르지 않고 일자별·합계로 대상 글 수(원문에서 번역·제목·요약 `target_long` / 번역만 `target_short`), 이미 원문, 공백류만 다름, 사유별로 건너뛴 글(`skipped_<사유>`), 바꿀 사용자별 파일 글(`user_targets`), 예상 Gemini 호출 수(`expected_calls`)를 셉니다. 실행 보고서의 `items` 에 글별로 일자·파일·url·저장된 길이·원문 길이·분류가 남고(본문은 넣지 않음), `url_totals`·`multi_date_urls`·`not_found` 에 범위 안에서 찾은 url 집계가 남습니다.
 - **백업**: 처음 덮어쓰기 전에 원본을 `gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json` 으로 복사합니다. 이미 있으면 덮어쓰지 않으므로 어느 명령을 먼저 하든 이 배치를 하기 전 상태가 남습니다.
 - **롤백**: 해당 일자의 백업을 원래 위치로 복사합니다. 다섯 명령의 변경이 모두 되돌아가므로, 일부만 되돌리려면 복사한 뒤 남길 명령을 그 일자에 위 실행 순서대로 다시 실행합니다(`fix-korean` 이 항상 먼저, `resummarize` 는 대상 파일에서 그 일자의 줄만 남겨 그 뒤에, `patch` 는 수정 목록에서 그 일자의 항목만 남겨 맨 나중에. `resummarize` 를 다시 하면 값이 바뀌므로 그 글의 `patch` 수정 목록은 새 값에 맞게 다시 만들어야 합니다).
 
@@ -232,7 +241,7 @@ tech_news_summary_mcp/
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
 │       ├── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
-│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정)
+│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정, 재수집 원문으로 본문 교체)
 ├── tests                          # 단위테스트 
 ├── requirements-dev.txt           # 개발·테스트 전용 의존성 (pytest, pytest-mock, httpx)
 └── requirements.txt    
