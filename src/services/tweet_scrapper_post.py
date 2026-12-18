@@ -672,6 +672,36 @@ class TweetScraper:
                      f"({reason}) url: {post_url}")
         return False
 
+    def _warn_if_no_translation_button(self, article, text_element, post_url: str):
+        """
+        원문 읽기 지정 계정의 게시글을 저장하기 전에, 저장할 본문을 읽은 화면의 게시글(article)에 게시글 자체(인용한 글 제외)의
+        번역 버튼("Show original" / "Show translation")이 하나도 없으면 '[번역 버튼 없음]' WARNING 로그를 남깁니다.
+        - 버튼은 영어 문구로만 찾으므로, 화면 언어나 버튼 문구가 바뀌면 버튼을 못 찾아 번역문이 그대로 저장될 수 있습니다.
+          번역되지 않은 글에도 버튼이 없는 경우가 있어, 구별할 수 있도록 본문 요소(text_element)의 lang 값을 함께 남깁니다.
+        - show_original_text 가 True 를 반환한 화면에서만 부릅니다. 그때는 "Show original" 버튼이 이미 없으므로
+          "Show translation" 버튼만 조회합니다.
+        - 경고 판정용 조회이므로 조회 중 예외가 나도 밖으로 내보내지 않습니다. (경고만 남기고 글은 그대로 저장)
+        :param article: 저장할 본문을 읽은 게시글 article 요소 (짧은 글은 타임라인, 긴 글은 새 탭의 상세 화면)
+        :param text_element: 저장할 본문 요소 (div[data-testid='tweetText'])
+        :param post_url: 로그에 남길 게시글 url
+        """
+        try:
+            if article.find_elements(By.XPATH, SHOW_TRANSLATION_BUTTON_XPATH):
+                return
+            reason = "'Show original'·'Show translation' 버튼을 찾지 못했습니다"
+        except Exception as e:
+            reason = f"'Show original'·'Show translation' 버튼을 조회하지 못했습니다({type(e).__name__})"
+
+        try:
+            lang = text_element.get_attribute('lang')
+            lang_text = lang if lang else "없음"
+        except Exception as e:
+            lang_text = f"확인 못 함({type(e).__name__})"
+
+        logger.warning(f"[번역 버튼 없음] 지정 계정 게시글에서 {reason}. "
+                       f"화면 언어나 버튼 문구가 바뀌었다면 자동 번역문이 저장됐을 수 있습니다. "
+                       f"(본문 lang={lang_text}) url: {post_url}")
+
     def extract_post_data(self, article, processed_post_urls: set = None) -> tuple:
         """
         게시글(article) 1건을 읽어 (상태, post_data) 를 반환합니다.
@@ -683,6 +713,9 @@ class TweetScraper:
           전에 show_original_text 로 "Show original" 버튼을 눌러 원문 표시로 바꿉니다. 긴 글 판정도 그 뒤에 합니다.
           긴 글을 새 탭에서 읽을 때도(새 화면은 다시 번역 상태) 본문을 읽기 전에 같은 처리를 합니다.
           눌러도 번역 상태가 남으면 '[원문 보기 실패]' ERROR 로그를 남기고 POST_STATUS_ERROR 를 반환합니다. (번역문 저장 방지)
+          저장할 본문을 읽은 화면(짧은 글은 타임라인, 긴 글은 새 탭의 상세 화면)에 번역 버튼이 하나도 없으면
+          '[번역 버튼 없음]' WARNING 로그를 글마다 한 번 남기고 그대로 저장합니다. (_warn_if_no_translation_button)
+          긴 글의 상세 화면 본문 대기가 타임아웃이면('ft timeout' 저장) 읽은 화면이 없으므로 이 경고를 남기지 않습니다.
           그 밖의 계정의 글은 버튼을 찾거나 누르지 않습니다.
         - 구간 안이지만 본문(tweetText)이 없으면(이미지·동영상만 있는 글, X Article 등) WARNING 로그를 남기고 POST_STATUS_NO_TEXT 를 반환합니다. (건너뜀, 오류 아님)
         - 긴 글(Show more / 더 보기)은 새 탭에서 전체 본문을 읽습니다. 타임아웃이면 본문을 'ft timeout' 으로 저장합니다.
@@ -721,7 +754,8 @@ class TweetScraper:
 
             # 본문(tweetText)이 없는 게시글(이미지·동영상만 있는 글, X Article 등)은 오류로 보지 않고 건너뛴다
             try:
-                post_text = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']").text
+                text_element = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
+                post_text = text_element.text
             except NoSuchElementException:
                 logger.warning(f"skip {post_url}...  {timestamp} has no text (본문 없는 게시글)")
                 return POST_STATUS_NO_TEXT, None
@@ -736,6 +770,11 @@ class TweetScraper:
                 is_long_post = True
             except NoSuchElementException:
                 pass
+
+            # 지정 계정의 짧은 글은 타임라인의 본문을 저장하므로, 저장하기 전에 이 화면에 번역 버튼이 있었는지 확인한다
+            # (긴 글은 새 탭에서 본문을 다시 읽으므로 그 화면에서 확인한다. 경고는 글마다 한 번)
+            if show_original and not is_long_post:
+                self._warn_if_no_translation_button(article, text_element, post_url)
 
             if is_long_post:
                 logger.info(f" -> 긴 글을 발견했습니다. 전체 텍스트를 가져옵니다: {post_url}")
@@ -752,6 +791,8 @@ class TweetScraper:
                         self._wait_for_translation_buttons(detail_article, SHOW_ORIGINAL_DETAIL_SETTLE_SECONDS)
                         if self.show_original_text(detail_article, post_url):
                             full_text_element = detail_article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
+                            # 긴 글은 새 탭의 본문을 저장하므로 번역 버튼 확인도 이 화면에서 한다 (타임라인에서는 하지 않음)
+                            self._warn_if_no_translation_button(detail_article, full_text_element, post_url)
                         else:
                             show_original_failed = True
                     if not show_original_failed:
