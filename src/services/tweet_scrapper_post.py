@@ -17,7 +17,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import (TimeoutException,
                                         NoSuchElementException,
-                                        StaleElementReferenceException)
+                                        StaleElementReferenceException,
+                                        ElementClickInterceptedException,
+                                        ElementNotInteractableException,
+                                        JavascriptException)
 
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
@@ -106,11 +109,50 @@ TWEET_PHOTO_IMG_XPATH = (
 TWEET_IMAGE_URL_PREFIX = "https://pbs.twimg.com/media/"
 # 저장할 사진 크기. 타임라인의 src 는 축소본(name=small 등)이므로 name 쿼리 값을 이 값으로 통일합니다.
 TWEET_IMAGE_SIZE_NAME = "large"
+# --- 자동 번역 게시글의 원문 읽기 ---
+# 로그인한 화면은 외국어 게시글을 Grok 자동 번역문으로 보여 주므로, 화면의 본문(tweetText)을 그대로 읽으면 번역문이 원문으로
+# 저장됩니다. 아래 계정의 게시글은 "Show original" 버튼을 눌러 원문으로 바꾼 뒤 읽습니다.
+# 사용자가 직접 확인해 지정한 일본어 계정만 넣습니다. (게시글 url 의 작성 계정으로 판정, 대소문자 무시)
+SHOW_ORIGINAL_USERNAMES = (
+    "semi_journal_jp",
+    "mems6934",
+)
+# 자동 번역 상태에서 원문을 보여 주는 버튼의 aria-label.
+# 2026-12-18 영어 화면(lang=en)에서 확인한 문구입니다. 한국어 화면의 문구는 확인하지 못해 넣지 않았습니다.
+SHOW_ORIGINAL_BUTTON_LABELS = ("Show original",)
+# 원문을 보여 주는 상태에서 번역문을 보여 주는 버튼의 aria-label (원문 표시로 바뀌었는지 확인하는 데 씀. 영어 화면에서 확인)
+SHOW_TRANSLATION_BUTTON_LABELS = ("Show translation",)
+# 게시글(article) 기준 버튼의 상대 XPath 에 붙이는 조건: 인용한 게시글 영역(article 안의 div[@role='link']) 안의 요소는 제외합니다.
+# (TWEET_PHOTO_IMG_XPATH 와 같은 조건. 인용한 글에도 "Translated from ..." 표시가 붙음)
+NOT_IN_QUOTED_POST_PREDICATE = "[not(ancestor::div[@role='link'][ancestor::article[@data-testid='tweet']])]"
+
+
+def build_button_xpath(labels) -> str:
+    """
+    aria-label 이 labels 중 하나인 게시글 자체(인용한 글 제외)의 button 을 찾는 상대 XPath 를 만듭니다.
+    """
+    label_condition = " or ".join(f"@aria-label='{label}'" for label in labels)
+    return f".//button[{label_condition}]{NOT_IN_QUOTED_POST_PREDICATE}"
+
+
+# 게시글 자체의 "Show original" / "Show translation" 버튼 (게시글 article 기준 상대 XPath)
+SHOW_ORIGINAL_BUTTON_XPATH = build_button_xpath(SHOW_ORIGINAL_BUTTON_LABELS)
+SHOW_TRANSLATION_BUTTON_XPATH = build_button_xpath(SHOW_TRANSLATION_BUTTON_LABELS)
+# 버튼을 화면 가운데로 스크롤한 뒤 누르기 전까지의 대기 시간(초). (상단 고정 영역에 가려 클릭이 막히는 것을 피함)
+SHOW_ORIGINAL_SCROLL_WAIT_SECONDS = 0.5
+# 버튼을 누른 뒤 원문으로 바뀔 때까지 기다리는 최대 시간(초)과 확인 간격(초)
+SHOW_ORIGINAL_WAIT_SECONDS = 8
+SHOW_ORIGINAL_POLL_SECONDS = 0.5
+# 긴 글을 새 탭(상세 화면)으로 열었을 때, 번역 관련 버튼(Show original / Show translation)이 나타날 때까지 기다리는 최대 시간(초).
+# 둘 다 나타나지 않으면(번역 대상이 아닌 글) 그대로 읽습니다.
+SHOW_ORIGINAL_DETAIL_SETTLE_SECONDS = 3
+# 긴 글 상세 화면의 게시글(article) 요소
+DETAIL_ARTICLE_XPATH = "//article[@data-testid='tweet' and @tabindex='-1']"
 # 게시글 1건 처리 결과 상태 (TweetScraper.extract_post_data 의 반환값)
 POST_STATUS_OK = "ok"                      # 게시글을 읽음
 POST_STATUS_DUPLICATE = "duplicate"        # 이미 처리한 url
 POST_STATUS_OUT_OF_RANGE = "out_of_range"  # 작성 시각이 수집 구간 밖
-POST_STATUS_ERROR = "error"                # 화면 요소를 찾지 못함
+POST_STATUS_ERROR = "error"                # 화면 요소를 찾지 못함, 또는 원문 읽기 지정 계정의 글이 번역 상태로 남음
 POST_STATUS_NO_TEXT = "no_text"            # 본문(tweetText)이 없는 게시글 (이미지·동영상만 있는 글, X Article 등). 건너뜀
 # 설정 파일 이름
 CONFIG_FILE = f"{pjt_home_path}/config.json"
@@ -124,6 +166,21 @@ def is_login_page_url(url: str) -> bool:
     """
     path = urlparse(url or "").path.rstrip("/")
     return any(path == login_path or path.startswith(login_path + "/") for login_path in LOGIN_PAGE_PATHS)
+
+
+def is_show_original_target(post_url) -> bool:
+    """
+    게시글 url(https://x.com/{계정}/status/{id})의 작성 계정이 SHOW_ORIGINAL_USERNAMES 에 있는지 확인합니다. (대소문자 무시)
+    url 이 문자열이 아니거나 게시글 url 형식이 아니면 False 입니다.
+    """
+    if not isinstance(post_url, str) or not post_url:
+        return False
+    parts = urlparse(post_url).path.split("/")
+    # parts: ['', '{계정}', 'status', '{id}', ...]
+    if len(parts) < 4 or not parts[1] or parts[2] != "status":
+        return False
+    author = parts[1].lower()
+    return any(author == username.lower() for username in SHOW_ORIGINAL_USERNAMES)
 
 
 def normalize_image_url(src) -> str:
@@ -546,6 +603,75 @@ class TweetScraper:
 
         return image_urls
 
+    def _is_original_shown(self, article) -> bool:
+        """
+        게시글 자체(인용한 글 제외)가 원문 표시 상태인지 확인합니다.
+        "Show original" 버튼이 없고 "Show translation" 버튼이 있으면 원문 표시 상태로 봅니다.
+        """
+        if article.find_elements(By.XPATH, SHOW_ORIGINAL_BUTTON_XPATH):
+            return False
+        return bool(article.find_elements(By.XPATH, SHOW_TRANSLATION_BUTTON_XPATH))
+
+    def _wait_for_translation_buttons(self, article, timeout: float):
+        """
+        게시글 자체의 "Show original" 또는 "Show translation" 버튼이 나타날 때까지 최대 timeout 초 기다립니다.
+        둘 다 나타나지 않아도 예외 없이 돌아갑니다. (번역 대상이 아닌 글)
+        """
+        polls = max(1, int(round(timeout / SHOW_ORIGINAL_POLL_SECONDS)))
+        for i in range(polls + 1):
+            if (article.find_elements(By.XPATH, SHOW_ORIGINAL_BUTTON_XPATH)
+                    or article.find_elements(By.XPATH, SHOW_TRANSLATION_BUTTON_XPATH)):
+                return
+            if i < polls:
+                time.sleep(SHOW_ORIGINAL_POLL_SECONDS)
+
+    def _click_show_original(self, button):
+        """
+        "Show original" 버튼을 화면 가운데로 스크롤한 뒤 누릅니다.
+        클릭이 다른 요소에 가려 막히면(ElementClickInterceptedException 등) 스크립트로 다시 누릅니다.
+        """
+        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
+        time.sleep(SHOW_ORIGINAL_SCROLL_WAIT_SECONDS)
+        try:
+            button.click()
+        except (ElementClickInterceptedException, ElementNotInteractableException) as e:
+            logger.warning(f" -> 'Show original' 버튼 클릭이 막혀 스크립트로 다시 누릅니다: {type(e).__name__}")
+            self.driver.execute_script("arguments[0].click();", button)
+
+    def show_original_text(self, article, post_url: str) -> bool:
+        """
+        게시글이 자동 번역 상태이면(게시글 자체의 "Show original" 버튼이 있으면) 버튼을 눌러 원문 표시로 바꿉니다.
+        - 버튼이 없으면(번역되지 않은 글) 누르지 않고 True 를 반환합니다.
+        - 버튼을 누른 뒤 원문 표시(_is_original_shown)로 바뀔 때까지 최대 SHOW_ORIGINAL_WAIT_SECONDS 초 기다립니다.
+        - 원문 표시로 바뀌지 않았거나 버튼을 누르지 못했으면 게시글 url 이 든 '[원문 보기 실패]' ERROR 로그를 남기고
+          False 를 반환합니다. (번역문을 원문으로 저장하지 않도록 호출하는 쪽에서 그 글을 저장하지 않음)
+        :param article: 게시글 article 요소 (타임라인 또는 상세 화면)
+        :param post_url: 로그에 남길 게시글 url
+        :return: 원문을 읽어도 되는 상태이면 True, 번역 상태가 남았으면 False
+        """
+        try:
+            buttons = article.find_elements(By.XPATH, SHOW_ORIGINAL_BUTTON_XPATH)
+            if not buttons:
+                return True
+
+            logger.info(f" -> 자동 번역문이 보이는 게시글입니다. 'Show original' 버튼을 눌러 원문을 읽습니다: {post_url}")
+            self._click_show_original(buttons[0])
+
+            polls = max(1, int(round(SHOW_ORIGINAL_WAIT_SECONDS / SHOW_ORIGINAL_POLL_SECONDS)))
+            for i in range(polls + 1):
+                if self._is_original_shown(article):
+                    return True
+                if i < polls:
+                    time.sleep(SHOW_ORIGINAL_POLL_SECONDS)
+            reason = f"버튼을 누른 뒤 {SHOW_ORIGINAL_WAIT_SECONDS}초 안에 원문 표시로 바뀌지 않음"
+        except (NoSuchElementException, StaleElementReferenceException,
+                ElementClickInterceptedException, ElementNotInteractableException, JavascriptException) as e:
+            reason = f"버튼을 누르지 못함: {type(e).__name__}"
+
+        logger.error(f"[원문 보기 실패] 자동 번역 상태가 남아 있어 이 게시글을 저장하지 않습니다. "
+                     f"({reason}) url: {post_url}")
+        return False
+
     def extract_post_data(self, article, processed_post_urls: set = None) -> tuple:
         """
         게시글(article) 1건을 읽어 (상태, post_data) 를 반환합니다.
@@ -553,8 +679,14 @@ class TweetScraper:
           processed_post_urls 가 None 이면 중복 검사를 하지 않습니다.
           이 메서드는 processed_post_urls 를 수정하지 않습니다. (url 추가는 호출하는 쪽에서 함)
         - 작성 시각이 self.start_date ~ self.end_date (양 끝 포함) 밖이면 POST_STATUS_OUT_OF_RANGE 를 반환합니다.
+        - 게시글 url 의 작성 계정이 SHOW_ORIGINAL_USERNAMES 에 있으면(is_show_original_target), 구간 판정 뒤 본문을 읽기
+          전에 show_original_text 로 "Show original" 버튼을 눌러 원문 표시로 바꿉니다. 긴 글 판정도 그 뒤에 합니다.
+          긴 글을 새 탭에서 읽을 때도(새 화면은 다시 번역 상태) 본문을 읽기 전에 같은 처리를 합니다.
+          눌러도 번역 상태가 남으면 '[원문 보기 실패]' ERROR 로그를 남기고 POST_STATUS_ERROR 를 반환합니다. (번역문 저장 방지)
+          그 밖의 계정의 글은 버튼을 찾거나 누르지 않습니다.
         - 구간 안이지만 본문(tweetText)이 없으면(이미지·동영상만 있는 글, X Article 등) WARNING 로그를 남기고 POST_STATUS_NO_TEXT 를 반환합니다. (건너뜀, 오류 아님)
         - 긴 글(Show more / 더 보기)은 새 탭에서 전체 본문을 읽습니다. 타임아웃이면 본문을 'ft timeout' 으로 저장합니다.
+          새 탭은 어떤 경우에도 닫고 원래 창으로 돌아옵니다.
         - 화면 요소를 찾지 못하면(NoSuchElementException, StaleElementReferenceException)
           WARNING 로그를 남기고 POST_STATUS_ERROR 를 반환합니다.
         :param article: 게시글 article 요소
@@ -582,6 +714,11 @@ class TweetScraper:
                 logger.info(f"skip {post_url}...  {timestamp} is outside target date...")
                 return POST_STATUS_OUT_OF_RANGE, None
 
+            # 원문 읽기 지정 계정의 글은 자동 번역문이 아닌 원문을 읽도록, 본문과 긴 글 여부를 읽기 전에 "Show original" 을 누른다
+            show_original = is_show_original_target(post_url)
+            if show_original and not self.show_original_text(article, post_url):
+                return POST_STATUS_ERROR, None
+
             # 본문(tweetText)이 없는 게시글(이미지·동영상만 있는 글, X Article 등)은 오류로 보지 않고 건너뛴다
             try:
                 post_text = article.find_element(By.XPATH, ".//div[@data-testid='tweetText']").text
@@ -603,13 +740,23 @@ class TweetScraper:
             if is_long_post:
                 logger.info(f" -> 긴 글을 발견했습니다. 전체 텍스트를 가져옵니다: {post_url}")
                 original_window = self.driver.current_window_handle
+                show_original_failed = False
                 try:
                     self.driver.switch_to.new_window('tab')
                     self.driver.get(post_url)
                     full_text_xpath = "//article[@data-testid='tweet' and @tabindex='-1']//div[@data-testid='tweetText']"
                     full_text_element = self.wait.until(EC.presence_of_element_located((By.XPATH, full_text_xpath)))
-                    post_text = full_text_element.text
-                    time.sleep(2)
+                    if show_original:
+                        # 새로 연 상세 화면은 다시 번역 상태이므로, 번역 관련 버튼이 그려지기를 기다렸다가 원문으로 바꾼 뒤 읽는다
+                        detail_article = self.driver.find_element(By.XPATH, DETAIL_ARTICLE_XPATH)
+                        self._wait_for_translation_buttons(detail_article, SHOW_ORIGINAL_DETAIL_SETTLE_SECONDS)
+                        if self.show_original_text(detail_article, post_url):
+                            full_text_element = detail_article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
+                        else:
+                            show_original_failed = True
+                    if not show_original_failed:
+                        post_text = full_text_element.text
+                        time.sleep(2)
                 except TimeoutException:
                     # msg = traceback.format_exc()
                     msg = 'chk traceback....'
@@ -619,6 +766,10 @@ class TweetScraper:
                 finally:
                     self.driver.close()
                     self.driver.switch_to.window(original_window)
+
+                # 상세 화면에서 번역 상태가 남았으면 번역문을 저장하지 않는다 (새 탭을 닫은 뒤 반환)
+                if show_original_failed:
+                    return POST_STATUS_ERROR, None
 
             # 수집한 정보를 딕셔너리로 묶어 반환
             post_data = {
