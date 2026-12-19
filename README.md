@@ -25,6 +25,44 @@
   - 사용자 한 명을 처리할 때마다 당일 누적 파일을 GCS에 저장하므로, 중간에 끊겨도 그때까지의 요약이 남고 다음 실행이 나머지만 요약합니다.
   - 전일 누적 파일에 있는 게시글에는 `summarized_posts.json`에서 `[중복]` 태그를 붙입니다.
 
+### 폴백 수집기 (`TWEET_COLLECTOR=fxtwitter`)
+쿠키 경로가 막혔을 때(쿠키 만료·계정 제한 등) 환경 변수 하나로 일일 트윗 배치(`tweet`, `tweet_2nd`, `tweet_single_user`)의 수집기를 로그인 없는 FxTwitter 계정 글 목록(`https://api.fxtwitter.com/2/profile/<계정>/statuses?with_replies=1`)으로 바꿉니다. 코드: `src/services/tweet_collector.py`, 개발 계획서: `doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md` (3.4절)
+
+| `TWEET_COLLECTOR` | 수집기 |
+|---|---|
+| 없음·빈 값·`cookie` | 쿠키 로그인 타임라인 수집(기본값). 지금과 같이 쿠키 파일을 내려받은 뒤 `tweet_scrapper_post.main` 을 같은 인자로 부르고, 로그도 같습니다. |
+| `fxtwitter` | 폴백. 쿠키 파일을 내려받지 않고 TweetScraper·브라우저·`config.json` 을 쓰지 않습니다. 배치를 시작할 때 `[폴백 수집기]` WARNING 을 남깁니다. |
+| 그 밖의 값 | `[수집기 설정 오류]` ERROR 를 남기고 기본 수집기(`cookie`)로 수집합니다(설정 오타로 배치가 멈추지 않게). |
+
+값의 앞뒤 공백·대소문자는 무시하고, 배치를 실행할 때마다 읽습니다. 쿠키 경로가 실패해도 자동으로 폴백으로 바뀌지 않습니다(쿠키 문제가 가려지지 않게 수동 전환만).
+
+- **동작**: 수집 구간·저장 형식·업로드·실패 판정은 쿠키 경로와 같습니다. 지금 - 18시간 ~ 기준 일자 + 24시간(UTC, 양 끝 포함)의 글을 `data/{user}_posts.json` 에 쓰고(글이 있을 때만, 작성 시각 늦은 글부터) GCS `news_data/{base_ymd}/` 에 올리며, 계정 3명 연속 실패·전원 실패·2명 이상인데 합계 0건이면 배치를 멈춥니다(요약하지 않음. 단일 계정 배치는 실패면 멈추고 0건은 정상). 조회기 하나로 모든 계정을 차례로 받아 요청 사이 3~5초 대기가 계정 사이에도 지켜집니다. 계정마다 1쪽부터 최대 5쪽까지 받고, 쪽의 마지막 글이 수집 구간 시작보다 이르면 더 받지 않습니다. 1쪽 요청이 실패하면 그 계정은 실패이고, 5쪽에 닿거나 2쪽부터 요청 실패·빈 쪽·cursor 되풀이가 나오면 받은 데까지 쓰고 `[폴백 수집 일부]` WARNING 을 남깁니다. 본인 글·답글 아님(자기 답글 포함)·리포스트 아님만 넣고, 검사에 걸린 글(작성 시각 불일치·글 id 형식 오류 등)·작성 시각을 알 수 없는 글·처리 중 예외가 난 글·같은 글 id 가 내용이 다르게 두 번 나온 글은 그 글만 건너뛰고 WARNING 에 건수와 사유를 남깁니다(본문은 로그에 넣지 않음). 파일을 쓰지 못한 계정도 실패로 셉니다. 끝에 `수집 결과: … 게시글 합계 N건 (폴백 FxTwitter, 구간 일부만 받은 계정 M명)` 한 줄을 남깁니다.
+- **전환·되돌리기** (사용자 승인 뒤. 배치 시간대 KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 를 피해서 바꿉니다. 환경 변수를 바꾸면 Cloud Run 새 리비전이 생겨 도는 배치가 끊길 수 있습니다):
+  ```bash
+  gcloud run services update tech-news-summarize --region=asia-northeast3 --update-env-vars TWEET_COLLECTOR=fxtwitter   # 켜기
+  gcloud run services update tech-news-summarize --region=asia-northeast3 --remove-env-vars TWEET_COLLECTOR              # 되돌리기 (쿠키 경로)
+  ```
+  `cloudbuild.yml` 의 배포 단계는 환경 변수를 지정하지 않으므로, 서비스에 설정한 값은 다음 배포에도 남는 것으로 봅니다(추정). 쿠키 경로로 돌아갈 때는 꼭 되돌립니다.
+- **로컬 확인** (실제 FxTwitter 요청을 하므로 사용자 승인 뒤 실행. GCS 에 올리지 않고, `--data-dir` 에 프로젝트 `data/` 자체는 쓸 수 없음): 전환 전에 2~3개 계정을 돌려 같은 시간대의 GCS 일일 파일과 url 을 비교합니다. 종료 코드는 정상 0, 수집 실패 1, 인자 오류 2 입니다.
+  ```bash
+  .venv/bin/python src/services/tweet_collector.py --base-ymd 20261219 --usernames semi_journal_jp,mems6934 --data-dir data/tweet_collector_check/20261219
+  .venv/bin/python src/services/tweet_collector.py --base-ymd 20261219 --user-list 2nd --data-dir data/tweet_collector_check/20261219_2nd
+  ```
+- **한계**
+
+| 항목 | 내용 |
+|---|---|
+| 본문 변환 검증 범위 | D.4 규칙은 일본어 두 계정 80건으로만 검증했다. 영어 계정의 링크·카드, 인용 글, 동영상 글, X Article 은 확인 전이다 |
+| 포함 범위 차이 | 로그인 타임라인(Posts 탭)은 리포스트(다른 계정 원글 url)와 고정 글(구간 안일 때), 아마도 자기 스레드 답글을 포함한다(확인 전). 폴백은 본인 글·답글 아님·리포스트 아님만 넣는다. 그래서 같은 시간대에도 폴백 쪽 글 수가 적을 수 있다 |
+| `with_replies=1` 필수 | 없으면 500(검토 문서 D.3). 답글이 많은 계정은 18시간을 덮는 데 쪽이 더 든다. 5쪽에서 끊기면 그 계정은 일부만 받는다 |
+| 제3자 의존 | 개인·커뮤니티 운영 서비스다. 막히면 폴백도 멈추고 대체 경로가 없다(공식 API 는 쓰지 않기로 함) |
+| 하루 요청 수 | 배치 한 번 = Σ(계정별 쪽 수). 계정 30명(16 + 14), 평균 1 ~ 2쪽, 트윗 배치 하루 6회(KST 00:40·07:40·11:40·13:40·19:40·21:40, 계정 목록 배분 확인 전)를 두 목록이 나눠 맡는다고 보면 하루 약 90 ~ 180회, 최악(모든 계정 5쪽) 약 450회(추정) |
+| 실행 시간 | 계정 16명 × 1 ~ 2쪽 × 3 ~ 5초 ≈ 1 ~ 3분, 최악 16 × 5 × 5초 ≈ 7분(추정). 쿠키 경로는 2026-12-19 19:40 배치(16명, 요약 포함)가 6분 42초였다(`TWEET_HISTORY_COLLECTION_STATUS_20261212.md` 866행). 최악이면 수집만으로 그와 비슷해지므로, Cloud Run 응답 뒤 약 15분 유휴 종료(ROADMAP I1-1)를 생각해 `FALLBACK_MAX_PAGES_PER_USER` 를 5 보다 키우지 않는다 |
+| 전환 비용 | Cloud Run 환경 변수를 바꾸면 새 리비전이 생긴다. 배치가 도는 중에 바꾸면 그 배치가 끊길 수 있다(배치 시간대를 피해 바꾼다) |
+
+- **검증 범위**: 2026-12-19 에 저장한 목록 응답(`semi_journal_jp` 6쪽, `mems6934` 2쪽)을 가짜 조회기로 재생해, 기준 일자 20261218(지금 12-18 12:00Z)에 `semi_journal_jp` 1쪽만 요청하고 구간 안 본인 글 4건을 고르며 그중 12-17 글 3건이 정답과 다섯 필드가 같음을 확인했습니다. 실제 FxTwitter 요청으로는 아직 돌려 보지 않았습니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_collector.py tests/test_main.py -q` (실제로 요청하지 않습니다. `test_main.py` 는 `config.json` 이 없으면 건너뜁니다)
+
 ## 과거 트윗 image_urls 보완 (1회성 배치)
 GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
 
@@ -148,6 +186,8 @@ nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-y
 | `--include-replies` | 없음 | 답글도 수집합니다(기본은 답글 제외). |
 | `--local-cookies` | 없음 | GCS 에서 쿠키를 내려받지 않고 로컬 `tweet_cookies.json` 을 씁니다. |
 | `--no-gcs` | 없음 | GCS 를 읽지도 쓰지도 않는 미리보기입니다(GCS 인증 불필요). `--local-cookies` 를 자동으로 켜고 GCS 기존 파일 비교를 생략합니다. `--execute` 와 함께 쓸 수 없습니다. 수집한 `data/tweet_history` 를 GCS 를 쓸 수 있는 장비로 옮겨 같은 범위를 `--execute` 로 실행하면 `ok` 건은 다시 검색하지 않고 올립니다. |
+| `--upload-only` | 없음 | 쿠키를 내려받지 않고 브라우저를 띄우지 않으며 검색하지 않습니다(아래 "로그인 없는 업로드"). `--execute` 가 없으면 GCS 를 쓰지 않는 업로드 미리보기입니다. `--no-gcs`·`--local-cookies` 와 함께 쓸 수 없습니다(종료 코드 1). |
+| `--work-dir` | `data/tweet_history` | 상태 파일(`state/{username}.json`)과 로컬 수집 결과(`{yyyymmdd}/{username}_posts.json`)를 읽고 쓰는 작업 폴더. 모든 모드에서 쓸 수 있고, 이미 있는 폴더여야 합니다(없으면 종료 코드 1). 실행 스크립트의 잠금 파일·로그는 이 값과 관계없이 `data/tweet_history` 에 남습니다. |
 | `--max-minutes` | 없음 | 실행 시간 한도(분). 넘으면 처리 중이던 유저·일자까지 저장하고 끝냅니다. |
 | `--delay-min`, `--delay-max` | 4초, 8초 | 검색 화면 사이 대기 시간 |
 
@@ -155,6 +195,7 @@ nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-y
 - **미리보기**: `--execute` 가 없으면 로컬에만 저장하고, GCS 의 같은 유저·일자 파일과 url 을 비교한 건수(공통·검색에만·기존 파일에만)를 로그로 남깁니다.
 - **반영**: `--execute` 를 주면 일일 수집과 같은 위치인 `gs://gcs-private-pjt-data/news_data/{yyyymmdd}/{username}_posts.json` 에 올립니다. 같은 파일이 이미 있으면 기본(`skip`)은 검색하지 않고 건너뛰며, `--on-exists merge` 는 기존 항목을 그대로 둔 채 없는 url 만 추가합니다.
 - **상태와 다시 실행**: 유저·일자마다 `ok`(1건 이상 수집), `empty`(게시글 없음), `incomplete`(스크롤 한도 30회에 닿음, 저장하지 않음), `error` 를 상태 파일에 기록합니다. 같은 명령을 다시 실행하면 `ok`·`empty` 는 건너뛰고 `incomplete`·`error` 만 다시 수집합니다. 미리보기로 수집한 건은 `--execute` 로 다시 실행하면 다시 검색하지 않고 로컬 파일을 올립니다.
+- **로그인 없는 업로드 (`--upload-only`)**: `--upload-only` 가 없으면 상태 기록이 없거나 다시 수집할 건이 하나라도 있을 때 미리보기·`--no-gcs` 도 그 건을 검색하려고 쿠키 로그인을 합니다. `--upload-only` 는 쿠키 로그인 없이 이미 있는 로컬 파일만 GCS 에 올립니다. `tweet_source_fetch.py by-profile` 의 출력 폴더(다 받은 날만 `ok`·`empty`, GCS `none` 으로 적힘)를 `--work-dir` 로 주어 `./scripts/run_tweet_scrapper_history.sh --usernames semi_journal_jp --start-ymd 20260101 --end-ymd 20261128 --upload-only --work-dir <출력 폴더>` 로 먼저 미리보기(GCS 를 읽거나 쓰지 않고 올릴 건·받지 못할 건만 로그로 남김)한 뒤 `--execute` 를 붙여 올립니다. 상태가 `ok` 이고 로컬 파일이 있으며 GCS `none`(`--on-exists merge` 이면 `skipped` 도)인 건만 위 "반영" 과 같은 규칙으로 올리고 상태의 GCS 값을 바꿉니다(`source` 같은 다른 키는 남김). 수집이 필요한 건은 검색하지 않고 받지 못함으로 세어 요약 로그 끝에 `받지 못함 N건 (상태 없음 a, 미완료 b, 답글 설정 다름 c, 로컬 파일 없음 d)` 로 남기며(미리보기는 뒤에 `올릴 건 M건`), 상태 파일에는 적지 않습니다. 종료 코드는 종료 신호나 GCS 반영 실패가 있으면 1, 그 밖에는 0 입니다(받지 못한 건은 WARNING 만). `--usernames` 는 `by-profile` 의 `--user` 와 같은 대소문자 표기로 줍니다.
 - **중단**: 쿠키 다운로드·로그인에 실패하거나 수집이 3건 연속 실패하면 종료 코드 1 로 끝냅니다. 시간 한도나 종료 신호에 걸리면 처리 중이던 유저·일자까지 저장하고 끝냅니다. 실행 스크립트는 같은 장비에서 겹쳐 실행되지 않게 막습니다.
 - **실행 시간대**: 일일 배치와 같은 X 계정 쿠키를 쓰므로 일일 배치(`tweet`, `tweet_2nd`)가 도는 시간대는 피해 실행합니다.
 - **요약 연동**: 요약·메일 발송은 하지 않습니다. 수집한 일자를 요약하려면 `tweet_rerun` 배치를 일자별로 호출합니다. `tweet_rerun` 은 `TARGET_USERNAMES`·`TARGET_USERNAMES_2ND` 에 있는 유저만 요약합니다.
@@ -250,6 +291,33 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
 - **중단과 이어 받기**: 요청 전에 종료 신호 → 정렬 가정 깨짐(`order_violation`, 어떤 쪽의 가장 늦은 글이 앞 쪽들의 완료 경계보다 늦음. 1쪽으로 돌아간 응답 포함)·빈 쪽 2번 연속(`consecutive_empty`) → 목록 끝 → 이미 쓴 cursor 되풀이(`cursor_repeat`) → 시작일 도달 → 요청 한도 순서로 확인합니다. 요청 실패(`request_failed`)·계정 없음(`account_not_found`, 401·404·410)은 **같은 cursor 를 다시 요청하지 않고** 바로 멈춥니다. 어떻게 멈추든 그때까지 저장한 쪽으로 일자 파일·상태 파일·보고서를 만들고, 같은 명령을 다시 실행하면 저장한 쪽은 요청하지 않고 마지막 쪽의 `cursor` 부터 받습니다. 쪽 번호가 빠졌거나 `cursor` 가 이어지지 않는 쪽 묶음은 요청하지 않고 종료 코드 1 로 멈춥니다(파일을 확인하거나 `--restart`). cursor 만료로 보이는 멈춤(`order_violation`·`consecutive_empty`·`request_failed`)도 자동으로 1쪽부터 다시 받지 않으므로, 확인한 뒤 `--restart` 여부를 정합니다.
 - **종료 코드**: `reached_start`·`end_of_list`·`max_requests` 로 멈추고 검사에 걸린 글·같은 글 내용 다름·작성 시각을 알 수 없는 글·글 처리 중 예외가 난 글·일자 파일 오류가 없으면 0, 아니면 1(`request_failed`·`account_not_found`·`consecutive_empty`·`cursor_repeat`·`order_violation`·종료 신호, 출력 폴더 문제 포함). 다 받지 못한 날이 남으면 종료 코드와 별개로 WARNING 을 남깁니다. 인자 오류는 종료 코드 2 입니다.
 - **검증 범위**: 2026-12-19 에 저장한 목록 응답(`semi_journal_jp` 6쪽, `mems6934` 2쪽)을 가짜 조회기로 재생해 12월 정답 80건과 url·id·created_at·text·image_urls 가 모두 같음을 확인했습니다. 실제 요청으로 2026-01-01 까지 이어지는지, cursor 만료 모양, 목록의 리포스트 모양, 일본어가 아닌 계정의 본문 변환은 확인 전입니다.
+
+### 로그인 없는 글 화면으로 표본 대조 (`verify-screen`)
+FxTwitter 는 제3자 서비스라, `by-url`·`by-profile` 로 받은 본문이 X 의 실제 화면과 같은지 **소수 표본으로만** 확인하려고 만든 명령입니다. 표본 URL 을 쿠키 없는 새 임시 프로필(`--user-data-dir`, 닫을 때 지움)의 headless Chrome 으로 X 글 화면(`https://x.com/<계정>/status/<id>`)에서 열고, 화면의 본문·사진을 저장 형식으로 바꿔 `--source-dir` 의 저장 글과 비교합니다. **이 하위 명령만 X 에 접속합니다**(로그인·쿠키 파일·GCS 쓰기는 없음). 수집 경로로 쓰지 않습니다(사용자 결정 2026-12-19). 화면 읽기·브라우저·대조는 `src/services/tweet_screen_verify.py` 에 있고, 이 모듈은 로그인 수집기·과거 일자 수집기·GCS 모듈을 import 하지 않으며 `verify-screen` 을 실행할 때만 읽힙니다. 개발 계획서: `doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md` 3.3절
+
+```bash
+OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
+./scripts/run_tweet_source_fetch.sh verify-screen --urls-file data/tweet_source_fetch/screen_samples_2026.txt --source-dir $OUT             # 미리보기 (브라우저 없음)
+./scripts/run_tweet_source_fetch.sh verify-screen --urls-file data/tweet_source_fetch/screen_samples_2026.txt --source-dir $OUT --execute   # 화면 열어 대조
+```
+
+| 옵션 | 기본값 | 내용 |
+|---|---|---|
+| `--urls-file` | 필수 | `by-url` 과 같은 URL 파일. **10건을 넘으면 인자 오류**(종료 코드 2)이고 형식이 잘못된 줄이 있어도 인자 오류입니다. |
+| `--source-dir` | 필수 | 저장 본문을 찾을 `by-url`·`by-profile` 출력 폴더. 없는 폴더는 인자 오류입니다. 보고서와 `--save-html` 화면을 이 폴더 안에 씁니다. |
+| `--execute` | 없음 | 화면을 열어 대조합니다. 없으면 미리보기(브라우저를 띄우지 않고 아무것도 쓰지 않음. 표본별로 저장 본문을 찾았는지, 답글이라 건너뛸지, 지금이 배치 시간대인지를 로그로만 보여 줌, 종료 코드 0)입니다. |
+| `--lang` | `en-US` | 브라우저 언어(`--lang`, `intl.accept_languages`). 언어 코드 형식(예: `ko-KR`)이 아니면 인자 오류입니다. |
+| `--delay-min`, `--delay-max` | 20초, 30초 | 화면 사이 무작위 대기. `--delay-min` 은 20초보다 작게 줄 수 없습니다. 첫 화면 전에는 기다리지 않습니다. |
+| `--save-html` | 없음 | 연 화면을 `{source-dir}/screens/{글 id}.html` 로 저장합니다(사람이 볼 때. 글 본문이 들어 있음). |
+
+- **표본 읽기**: 글 id 로 계산한 UTC 날짜 폴더의 `{user}_posts.json` 에서 같은 id 의 글을 찾습니다(파일 이름의 계정은 대소문자 무시. `by-url` 은 응답 표기, `by-profile` 은 `--user` 표기로 쓰기 때문). 답글 여부는 `raw/{글 id}.json` 또는 `profile/*/pages/*.json` 의 `replying_to` 로 판정합니다(원본이 없으면 모름으로 두고 엽니다). 저장 글이 없으면 `not_in_source`, 답글이면 `skipped_reply` 로 화면을 열지 않습니다(답글 화면은 원글이 위에 나와 이 규칙으로 대조할 수 없음).
+- **화면 읽기 규칙**(2026-12-19 에 로그인 없이 연 화면 HTML 7건으로 정함): 본문은 `<html>` 을 뺀 첫 `lang` 속성 요소의 글자(`<br>` 은 줄바꿈), 사진은 본문 요소 뒤부터 본문의 부모가 닫히거나 다음 `lang` 요소·인용 글 틀이 열리는 곳까지의 `pbs.twimg.com/media/` 이미지입니다. 사진·동영상이 없으면 본문 끝 링크(카드로 보이는 링크)를 지우고, `…` 로 끝나는 링크 표시는 `…` 앞에서 줄을 바꾸고, `U+200B` 와 끝 공백을 지워 저장 형식 본문과 글자 단위로 비교합니다. 사진은 키 목록(순서 포함)을 비교합니다. 저장 HTML 7건에서 FxTwitter 변환과 7/7, 정답이 있는 5건과 5/5, 사진 키 7/7 이 같았습니다.
+- **멈춤**(남은 표본은 열지 않고 `pending`, 자동으로 다시 시도하지 않음): 로그인 화면으로 넘어감(`login_wall`), 캡차(`captcha`), 기다린 뒤에도 본문 없음(`no_body`: 빈 화면·삭제된 글·오류 화면), 다른 글의 화면(`wrong_page`, canonical 기준), 번역문 표시 화면(`translated`, "Show original" 등), 브라우저 오류(`browser_error`), 종료 신호(`signal`). 이런 화면이 나오면 시간을 두고 사용자에게 알립니다.
+- **배치 시간대 차단**: 시작할 때와 매 화면을 열기 직전에 일일 배치 시간대(KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 의 5분 전 ~ 20분 뒤)인지 확인하고, 시간대이면 브라우저를 띄우지 않고 멈춥니다(`batch_window`, 종료 코드 1). 경고가 아니라 차단이며 끄는 옵션은 없습니다. 표본 상한 10건과 대기 하한 20초도 옵션으로 풀 수 없습니다.
+- **보고서**: `{source-dir}/reports/{UTC 시각}_verify-screen.json`(같은 이름이 있으면 `_2_` …). 표본마다 `result`(`same` 같음 / `text_different` 본문 다름 / `photos_different` 사진만 다름 / `not_in_source` / `skipped_reply` / `stopped` 중단, `stop_reason` 에 사유 / `pending` 미처리), `stored_file`, `is_reply`, `current_url`, `screen_length`·`stored_length`(글자 수), `first_diff`(첫 다른 위치)와 그 위치의 글자 한 개(`screen_char`·`stored_char`, `repr`), 사진 수·`photos_same` 이 남고, `totals`, `stop_reason`, `batch_window`, `exit_code` 가 남습니다. **보고서와 로그에는 글 본문을 넣지 않습니다**(다르면 `--save-html` 로 화면을 저장해 사람이 봅니다).
+- **종료 코드**: 대조한 표본이 모두 `same` 이면 0. 본문·사진 다름, 멈춤(배치 시간대 포함), 미처리, `not_in_source` 가 하나라도 있으면 1. `skipped_reply` 는 반영하지 않습니다. 미리보기는 0, 인자 오류는 2 입니다.
+- **확인 범위**: 화면 읽기 규칙은 저장 HTML 7건(일본어 두 계정, 영어·한국어 화면)으로만 확인했고, 실행부는 가짜 브라우저로만 시험했습니다(실제 브라우저로는 아직 실행하지 않음). 동영상 글·이모지 표시·삭제된 글·로그인 벽·캡차 화면의 실제 모양은 확인 전입니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_screen_verify.py tests/test_tweet_source_fetch.py -q` (브라우저를 띄우지 않고 x.com 에 접속하지 않습니다)
 
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
