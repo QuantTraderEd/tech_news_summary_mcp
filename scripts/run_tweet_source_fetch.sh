@@ -1,5 +1,6 @@
 #!/bin/bash
-# X 글 원문을 로그인 없이 받아 로컬 파일로 저장 (수동 실행, FxTwitter 공개 API. X 접속·로그인·GCS 쓰기 없음)
+# X 글 원문을 로그인 없이 받아 로컬 파일로 저장 (수동 실행, FxTwitter 공개 API. 로그인·쿠키·GCS 쓰기 없음.
+# by-url·by-profile 은 X 에 접속하지 않고, verify-screen 만 로그인하지 않은 브라우저로 X 글 화면을 표본으로 연다)
 # 사용: ./scripts/run_tweet_source_fetch.sh by-url --urls-file <파일> --out-dir <폴더> [--execute] [옵션...]
 #   예) ./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls_67.txt --out-dir data/tweet_source_fetch/out_67              (미리보기)
 #       ./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls_67.txt --out-dir data/tweet_source_fetch/out_67 --execute
@@ -16,6 +17,15 @@
 #         --out-dir  : {yyyymmdd}/{user}_posts.json, state/{user}.json(다 받은 날만), profile/{user}/(쪽 원본·meta), reports/. 과거 일자 수집기 작업 폴더 data/tweet_history 와 그 안쪽은 쓸 수 없다
 #         그 밖의 옵션: --include-replies(출력 폴더마다 고정), --expect-lang, --restart(쪽을 archived/ 로 옮기고 1쪽부터, --execute 와 함께만),
 #                       --max-requests(기본 100), --delay-min/--delay-max(기본 3~5초, 최소 3초), --timeout(기본 15초)
+# 사용: ./scripts/run_tweet_source_fetch.sh verify-screen --urls-file <파일> --source-dir <by-url·by-profile 출력 폴더> [--execute] [옵션...]
+#   예) ./scripts/run_tweet_source_fetch.sh verify-screen --urls-file data/tweet_source_fetch/screen_samples_2026.txt --source-dir data/tweet_source_fetch/profile_semi_journal_jp_2026              (미리보기)
+#       ./scripts/run_tweet_source_fetch.sh verify-screen --urls-file data/tweet_source_fetch/screen_samples_2026.txt --source-dir data/tweet_source_fetch/profile_semi_journal_jp_2026 --execute
+#         표본 URL 을 쿠키 없는 새 임시 프로필의 headless Chrome 으로 X 글 화면에서 열어 저장 본문·사진과 대조한다 (수집 경로가 아니라 표본 대조 전용)
+#         --urls-file : by-url 과 같은 형식, 10건 이하 (넘으면 인자 오류)
+#         --source-dir: 저장 본문을 찾을 폴더. 보고서는 그 안의 reports/{UTC 시각}_verify-screen.json (본문은 넣지 않음)
+#         그 밖의 옵션: --lang(기본 en-US), --delay-min/--delay-max(기본 20~30초, 최소 20초), --save-html(screens/{글 id}.html 로 저장)
+#         일일 배치 시간대(KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 의 5분 전 ~ 20분 뒤)에는 화면을 열지 않고 멈춘다 (끄는 옵션 없음)
+#         로그인 화면·캡차·빈 화면이 나오면 즉시 멈추고 다시 시도하지 않는다
 
 PJT_HOME="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PJT_HOME" || exit 1

@@ -12,8 +12,12 @@ X 의 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글
   by-profile : 계정 글 목록(https://api.fxtwitter.com/2/profile/<계정>/statuses)을 cursor 로 넘겨 가며
                지정 기간(UTC)의 본인 글을 by-url 과 같은 형식으로 받고, 빠짐없이 받은 날만
                과거 일자 수집기 상태 파일 형식(state/{user}.json)에 적는다 (--execute 를 줘야 요청하고 파일을 쓴다)
+  verify-screen : 표본 URL(최대 10건)을 로그인하지 않은 headless Chrome(표본마다 새 임시 프로필)으로 X 글 화면에서 열어
+                  by-url·by-profile 이 저장한 본문·사진과 대조한다 (--execute 를 줘야 화면을 연다). 수집 경로가 아니라
+                  FxTwitter 본문을 확인하는 표본 대조 전용이다. 화면 읽기·브라우저·대조는 tweet_screen_verify.py 에 있고,
+                  이 명령을 실행할 때만 import 한다 (by-url·by-profile 은 그 모듈과 브라우저를 읽지 않는다)
 
-X(x.com, twitter.com)에 접속하지 않고, 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다.
+by-url·by-profile 은 X(x.com, twitter.com)에 접속하지 않습니다. 세 명령 모두 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다.
 요청에는 주소(글 id 또는 계정 이름)와 일반 헤더(User-Agent, Accept, requests 기본 헤더 Accept-Encoding·Connection)만
 들어가고, 쿠키·인증 정보는 넣지 않습니다. 쿼리는 목록 요청(by-profile)의 with_replies·cursor 만 넣습니다.
 리디렉트는 따라가지 않고(3xx 는 요청 실패), 환경 변수 프록시(HTTPS_PROXY 등)와 ~/.netrc 는 쓰지 않습니다.
@@ -71,6 +75,17 @@ by-profile 중단 조건 (자동으로 기다렸다 다시 요청하지 않는�
   검사에 걸린 글(time_mismatch)로 남기고 기간 안에 드는 시각의 날을 모두 막는다
   글 하나를 처리하다 예상하지 못한 예외가 나면(안전망) 그 글만 작성 시각을 알 수 없는 글처럼 다루고(다 받은 날 없음, 종료 코드 1)
   예외 이름·메시지 앞부분·건수를 보고서(processing_errors)와 WARNING 로그에 남긴다. 다른 글은 계속 처리한다
+
+verify-screen (개발 계획서 3.3절. --source-dir 는 by-url·by-profile 출력 폴더)
+  표본 읽기: 글 id 로 계산한 UTC 날짜 폴더의 {user}_posts.json(계정 대소문자 무시)에서 저장 글을 찾고,
+             raw/{글 id}.json 또는 profile/*/pages/*.json 의 replying_to 로 답글 여부를 안다(원본이 없으면 모름)
+  저장 글이 없으면 not_in_source, 답글이면 skipped_reply 로 화면을 열지 않는다
+  쓰는 파일: reports/{UTC 시각}_verify-screen.json (본문은 넣지 않음), --save-html 이면 screens/{글 id}.html
+  제한(옵션으로 풀 수 없음): 표본 10건 이하, 화면 사이 20초 이상, 일일 배치 시간대(KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 의
+             5분 전 ~ 20분 뒤)에는 화면을 열지 않고 멈춤(batch_window)
+  중단(자동으로 다시 시도하지 않음): 로그인 화면(login_wall)·캡차(captcha)·본문 없음(no_body)·다른 글 화면(wrong_page)·
+             번역 표시 화면(translated)·브라우저 오류(browser_error)·배치 시간대·종료 신호. 남은 표본은 열지 않는다
+  종료 코드: 대조한 표본이 모두 같으면 0, 다름·중단·미처리·not_in_source 가 있으면 1 (skipped_reply 는 반영 안 함), 미리보기는 0
 """
 import os
 import re
@@ -2001,6 +2016,167 @@ def run_by_profile(user: str, dates: list, out_dir: str, client, execute: bool =
 
 
 # ============================================================
+# verify-screen: 표본 읽기 (화면 읽기·브라우저·대조는 tweet_screen_verify.py)
+# ============================================================
+
+# verify-screen 옵션의 상한·기본값. tweet_screen_verify 의 SCREEN_MAX_URLS, DEFAULT_SCREEN_DELAY_RANGE, DEFAULT_BROWSER_LANG 과
+# 같아야 한다(테스트가 확인). 인자 해석(build_parser)이 by-url·by-profile 실행 때 tweet_screen_verify 를 import 하지 않게 복사해 둔다.
+# 상한·하한 검사는 tweet_screen_verify 의 값으로 한다(_main_verify_screen, run_verify_screen).
+VERIFY_SCREEN_MAX_URLS = 10
+VERIFY_SCREEN_DELAY_RANGE = (20.0, 30.0)
+VERIFY_SCREEN_LANG = "en-US"
+SCREENS_DIR_NAME = "screens"                       # --save-html: {source-dir}/screens/{글 id}.html
+POSTS_FILE_PATTERN = re.compile(r"^(.+)_posts\.json$")
+
+
+class ScreenSampleError(ValueError):
+    """verify-screen URL 파일 문제 (형식이 잘못된 줄, 글 URL 없음, 표본 수 초과). _main_verify_screen 이 인자 오류로 바꾼다"""
+
+
+def _sample_days(post_id: str) -> list:
+    """
+    저장 글을 찾을 일자 폴더 이름 (글 id 로 계산한 작성 시각의 UTC 날짜, yyyymmdd).
+    저장 파일의 일자는 created_timestamp 기준이고 글 id 시각과 1초까지 어긋날 수 있으므로, 1초 앞뒤가 다른 날이면 그 날도 본다.
+    """
+    when = created_at_from_post_id(post_id)
+    days = []
+    for offset in (0, -MAX_TIME_DIFF_SECONDS, MAX_TIME_DIFF_SECONDS):
+        ymd = (when + dt.timedelta(seconds=offset)).strftime("%Y%m%d")
+        if ymd not in days:
+            days.append(ymd)
+    return days
+
+
+def find_stored_post(source_dir: str, user: str, post_id: str) -> tuple:
+    """
+    출력 폴더에서 저장 글을 찾습니다. 일자 폴더는 글 id 로 계산한 UTC 날짜이고, 그 폴더의 {user}_posts.json 을 먼저 보고
+    없으면 파일 이름의 계정을 대소문자 무시로 맞춥니다(by-url 은 응답 표기, by-profile 은 --user 표기로 쓰기 때문).
+    읽지 못하거나 형식이 다른 파일은 경고하고 건너뜁니다.
+    :return: (저장 형식 글 또는 None, source_dir 기준 상대 경로 또는 None)
+    """
+    for ymd in _sample_days(post_id):
+        day_dir = os.path.join(source_dir, ymd)
+        if not os.path.isdir(day_dir):
+            continue
+        exact = f"{user}_posts.json"
+        names = [exact] if os.path.isfile(os.path.join(day_dir, exact)) else []
+        try:
+            listed = sorted(os.listdir(day_dir))
+        except OSError as e:
+            logger.warning(f"  일자 폴더를 읽지 못했습니다: {day_dir} ({e})")
+            listed = []
+        for name in listed:
+            match = POSTS_FILE_PATTERN.match(name)
+            if match and name != exact and match.group(1).lower() == user.lower():
+                names.append(name)
+        for name in names:
+            path = os.path.join(day_dir, name)
+            try:
+                with open(path, "rb") as f:
+                    posts = parse_posts_bytes(f.read())
+            except (OSError, PostsFormatError) as e:
+                logger.warning(f"  일자 파일을 읽지 못해 건너뜁니다: {path} ({e})")
+                continue
+            for post in posts:
+                if str(post.get("id")) == post_id:
+                    return post, os.path.relpath(path, source_dir)
+    return None, None
+
+
+def _profile_reply_index(source_dir: str) -> dict:
+    """
+    {source_dir}/profile/*/pages/p*.json 의 글 id -> 답글 여부(replying_to 가 비어 있지 않은 dict, _has_marker 기준).
+    같은 글 id 가 여러 쪽에 나오면 하나라도 답글이면 답글로 봅니다. 읽지 못하거나 형식이 다른 쪽 파일은 경고하고 건너뜁니다.
+    """
+    index = {}
+    profile_root = os.path.join(source_dir, PROFILE_DIR_NAME)
+    if not os.path.isdir(profile_root):
+        return index
+    try:
+        user_dirs = sorted(os.listdir(profile_root))
+    except OSError as e:
+        logger.warning(f"  profile 폴더를 읽지 못해 답글 여부를 확인하지 못합니다: {profile_root} ({e})")
+        return index
+    for user_dir in user_dirs:
+        pages_dir = os.path.join(profile_root, user_dir, PAGES_DIR_NAME)
+        if not os.path.isdir(pages_dir):
+            continue
+        try:
+            page_names = sorted(os.listdir(pages_dir))
+        except OSError as e:
+            logger.warning(f"  쪽 폴더를 읽지 못해 답글 여부 확인에서 뺍니다: {pages_dir} ({e})")
+            continue
+        for name in page_names:
+            if not PAGE_FILE_PATTERN.match(name):
+                continue
+            path = os.path.join(pages_dir, name)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    obj = json.load(f)
+            except (OSError, UnicodeDecodeError, ValueError) as e:
+                logger.warning(f"  쪽 파일을 읽지 못해 답글 여부 확인에서 뺍니다: {path} ({e})")
+                continue
+            body = obj.get("body") if isinstance(obj, dict) else None
+            results = body.get("results") if isinstance(body, dict) else None
+            if not isinstance(results, list):
+                logger.warning(f"  쪽 파일 형식이 달라 답글 여부 확인에서 뺍니다 (body.results): {path}")
+                continue
+            for status in results:
+                if not isinstance(status, dict):
+                    continue
+                status_id = _normalize_post_id(status.get("id"))
+                if status_id is not None:
+                    index[status_id] = index.get(status_id, False) or _has_marker(status, "replying_to")
+    return index
+
+
+def find_is_reply(source_dir: str, post_id: str, profile_index: dict = None):
+    """
+    글이 답글인지 원본으로 판정합니다. raw/{글 id}.json(by-url 응답 원본)을 먼저 보고, 없으면 profile/*/pages/*.json
+    (by-profile 쪽 원본)에서 그 글 id 를 찾습니다. 답글 기준은 by-profile 과 같은 _has_marker(status, "replying_to") 입니다.
+    :param profile_index: _profile_reply_index 결과 (여러 글을 볼 때 쪽 파일을 한 번만 읽으려고 넘김). None 이면 여기서 만든다
+    :return: True(답글)/False(답글 아님)/None(원본이 없어 모름)
+    """
+    status = load_raw_status(raw_path(source_dir, post_id))
+    if status is not None and str(status.get("id")) == post_id:
+        return _has_marker(status, "replying_to")
+    if profile_index is None:
+        profile_index = _profile_reply_index(source_dir)
+    return profile_index.get(post_id)
+
+
+def load_screen_samples(urls_file: str, source_dir: str) -> list:
+    """
+    verify-screen 표본을 읽습니다. URL 파일은 by-url 과 같은 형식(load_url_targets)입니다.
+    :return: tweet_screen_verify.ScreenSample 목록 (URL 파일 순서)
+    :raise OSError, UnicodeDecodeError: URL 파일을 읽지 못할 때
+    :raise ScreenSampleError: 형식이 잘못된 줄이 있거나, 글 URL 이 없거나, SCREEN_MAX_URLS 건을 넘을 때 (저장 글을 찾기 전에 확인)
+    """
+    # by-url·by-profile 실행 경로에 들어가지 않도록 verify-screen 에서만 import 한다
+    from src.services import tweet_screen_verify as tsv
+
+    loaded = load_url_targets(urls_file)
+    if loaded.invalid:
+        for item in loaded.invalid:
+            logger.error(f"  형식이 잘못된 줄 {item['line_no']}: {item['line']} ({item['reason']})")
+        raise ScreenSampleError(f"URL 파일에 형식이 잘못된 줄이 {len(loaded.invalid)}개 있습니다. 고친 뒤 다시 실행하세요.")
+    if not loaded.targets:
+        raise ScreenSampleError("URL 파일에 글 URL 이 없습니다.")
+    if len(loaded.targets) > tsv.SCREEN_MAX_URLS:
+        raise ScreenSampleError(f"verify-screen 표본은 한 번에 {tsv.SCREEN_MAX_URLS}건까지입니다 "
+                                f"(URL 파일 {len(loaded.targets)}건). 나눠서 실행하세요.")
+    logger.info(f"URL 파일: 표본 {len(loaded.targets)}건 (같은 글이라 무시한 줄 {loaded.duplicates}개)")
+    profile_index = _profile_reply_index(source_dir)
+    samples = []
+    for target in loaded.targets:
+        stored, stored_file = find_stored_post(source_dir, target.user, target.post_id)
+        samples.append(tsv.ScreenSample(url=target.url, post_id=target.post_id, user=target.user, stored=stored,
+                                        stored_file=stored_file,
+                                        is_reply=find_is_reply(source_dir, target.post_id, profile_index)))
+    return samples
+
+
+# ============================================================
 # CLI
 # ============================================================
 
@@ -2052,19 +2228,40 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"요청 간 최대 대기(초, 기본 {DEFAULT_DELAY_RANGE[1]:g})")
     p_prof.add_argument("--timeout", type=float, default=REQUEST_TIMEOUT,
                         help=f"요청 한 번의 응답 대기 시간(초, 기본 {REQUEST_TIMEOUT})")
+
+    p_scr = sub.add_parser("verify-screen",
+                           help=f"로그인 없는 X 글 화면으로 저장 본문을 표본 대조 (최대 {VERIFY_SCREEN_MAX_URLS}건, "
+                                f"--execute 를 줘야 화면을 엶)")
+    p_scr.add_argument("--urls-file", required=True,
+                       help=f"한 줄에 글 URL 하나 (by-url 과 같은 형식, {VERIFY_SCREEN_MAX_URLS}건 이하)")
+    p_scr.add_argument("--source-dir", required=True,
+                       help="저장 본문을 찾을 by-url·by-profile 출력 폴더 (보고서는 그 안의 reports/, --save-html 은 screens/)")
+    p_scr.add_argument("--execute", action="store_true", help="화면을 열어 대조 (없으면 미리보기: 브라우저 없음)")
+    p_scr.add_argument("--lang", default=VERIFY_SCREEN_LANG,
+                       help=f"브라우저 언어 (기본 {VERIFY_SCREEN_LANG})")
+    p_scr.add_argument("--delay-min", type=float, default=VERIFY_SCREEN_DELAY_RANGE[0],
+                       help=f"화면 사이 최소 대기(초, {VERIFY_SCREEN_DELAY_RANGE[0]:g} 이상, "
+                            f"기본 {VERIFY_SCREEN_DELAY_RANGE[0]:g})")
+    p_scr.add_argument("--delay-max", type=float, default=VERIFY_SCREEN_DELAY_RANGE[1],
+                       help=f"화면 사이 최대 대기(초, 기본 {VERIFY_SCREEN_DELAY_RANGE[1]:g})")
+    p_scr.add_argument("--save-html", action="store_true",
+                       help="화면 HTML 을 {source-dir}/screens/{글 id}.html 로 저장 (사람이 볼 때)")
     return parser
 
 
 def main(argv=None, client=None, browser_factory=None) -> int:
     """
-    명령줄 진입점. 하위 명령마다 _main_by_url, _main_by_profile 로 나눕니다.
+    명령줄 진입점. 하위 명령마다 _main_by_url, _main_by_profile, _main_verify_screen 으로 나눕니다.
     :param client: 조회기를 바꿔 끼울 때 (테스트). by-url 은 FxStatusClient, by-profile 은 FxProfileClient 자리
-    :param browser_factory: 다음 단계(verify-screen)의 브라우저를 바꿔 끼울 자리 (지금은 쓰지 않음)
+    :param browser_factory: verify-screen 의 브라우저를 바꿔 끼울 때 (테스트). 인자 없이 불러 open(url)·close() 가 있는 객체를
+                            돌려주는 함수. None 이면 tweet_screen_verify.NoLoginBrowser(lang=--lang)
     """
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "by-profile":
         return _main_by_profile(parser, args, client)
+    if args.command == "verify-screen":
+        return _main_verify_screen(parser, args, browser_factory)
     return _main_by_url(parser, args, client)
 
 
@@ -2190,6 +2387,59 @@ def _main_by_profile(parser, args, client) -> int:
         logger.error(f"출력 폴더 문제로 요청하지 않고 멈춥니다: {e} "
                      f"(쪽 파일 문제는 파일을 확인하거나 --restart 로 1쪽부터 다시 받고, 답글 설정·meta·상태 파일 문제는 다른 --out-dir 을 쓰세요)")
         return 1
+    except Exception:
+        logger.error("스크립트 실행 중 처리되지 않은 예외 발생", exc_info=True)
+        return 1
+
+
+def _main_verify_screen(parser, args, browser_factory) -> int:
+    # 화면 읽기·브라우저 모듈은 이 명령에서만 import 한다 (by-url·by-profile 실행 경로에 들어가지 않음)
+    from src.services import tweet_screen_verify as tsv
+
+    if args.delay_min < tsv.SCREEN_MIN_DELAY_SECONDS or args.delay_min > args.delay_max:
+        parser.error(f"--delay-min 은 {tsv.SCREEN_MIN_DELAY_SECONDS:g} 이상이고 --delay-max 보다 클 수 없습니다.")
+    if not tsv.BROWSER_LANG_PATTERN.match(args.lang):
+        parser.error(f"--lang 은 언어 코드 형식(예: en-US, ko-KR)이어야 합니다: {args.lang}")
+    if not os.path.isdir(args.source_dir):
+        parser.error(f"--source-dir 폴더가 없습니다: {args.source_dir}")
+
+    logger.info(f"==== tweet_source_fetch {args.command} ====")
+    logger.info(f"args => {vars(args)}")
+    source_dir = os.path.abspath(args.source_dir)
+    try:
+        samples = load_screen_samples(args.urls_file, source_dir)
+    except (OSError, UnicodeDecodeError) as e:
+        parser.error(f"URL 파일을 읽지 못했습니다: {args.urls_file} ({e})")
+    except ScreenSampleError as e:
+        parser.error(str(e))
+
+    report_dir = os.path.join(source_dir, REPORT_DIR_NAME)
+    delay_range = (args.delay_min, args.delay_max)
+    if not args.execute:
+        tsv.run_verify_screen(samples, report_dir, browser_factory=None, execute=False, delay_range=delay_range)
+        return 0
+
+    if browser_factory is None:
+        def browser_factory():
+            return tsv.NoLoginBrowser(lang=args.lang)
+
+    stop_flag = {"stop": False}
+
+    def handle_signal(signum, _frame):
+        logger.warning(f"종료 신호({signal.Signals(signum).name})를 받았습니다. 지금 화면까지 대조하고 종료합니다.")
+        stop_flag["stop"] = True
+
+    try:
+        previous_handlers = {sig: signal.signal(sig, handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            summary = tsv.run_verify_screen(
+                samples, report_dir, browser_factory, execute=True, delay_range=delay_range,
+                save_html_dir=os.path.join(source_dir, SCREENS_DIR_NAME) if args.save_html else None,
+                stop_requested=lambda: stop_flag["stop"], args=vars(args))
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+        return summary.exit_code
     except Exception:
         logger.error("스크립트 실행 중 처리되지 않은 예외 발생", exc_info=True)
         return 1

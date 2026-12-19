@@ -3082,3 +3082,171 @@ def test_estimate_remaining_pages_uses_latest_time_in_page_not_first_status():
     # 1쪽 맨 앞에 오래된 고정 글이 있어도 쪽 상한(12-09 01:00)을 기준으로 추정한다
     pages = [_page(1, [own_post(P(12, 1, 1)), own_post(P(12, 9, 1))], None, "C1"), _page(2, [own_post(P(12, 6, 1))], "C1", "C2")]
     assert sf._estimate_remaining_pages(pages, DAY_START) == 2
+
+
+# ------------------------------------------------------------------ verify-screen 표본 읽기 (단계 C)
+# 화면 읽기·실행 규칙은 tests/test_tweet_screen_verify.py 에서 확인한다. 여기서는 --source-dir 에서 저장 글과 답글 여부를 찾는 것만 본다.
+
+def write_day_file(root, ymd, file_user, posts):
+    path = os.path.join(str(root), ymd, f"{file_user}_posts.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"data": posts}, f, ensure_ascii=False)
+    return path
+
+
+def saved_post(post_id, user=USER, text="保存された本文です。"):
+    created = sf.created_at_from_post_id(post_id).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return {"url": f"https://x.com/{user}/status/{post_id}", "id": str(post_id), "created_at": created, "text": text,
+            "image_urls": []}
+
+
+def write_raw(root, status, post_id=None):
+    post_id = post_id or status["id"]
+    path = sf.raw_path(str(root), post_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"post_id": post_id, "url": f"https://x.com/{USER}/status/{post_id}", "fetched_at": "2026-12-19T07:21:11Z",
+                   "http_status": 200, "body": body_of(status)}, f, ensure_ascii=False)
+
+
+def write_profile_page(root, number, statuses, user=USER):
+    path = sf.page_path(str(root), user, number)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"page": number, "user": user, "cursor_in": None, "fetched_at": "2026-12-19T07:21:11Z",
+                   "http_status": 200, "body": {"code": 200, "results": statuses, "cursor": {"top": None, "bottom": None}}},
+                  f, ensure_ascii=False)
+    return path
+
+
+REPLYING_TO = {"screen_name": "other_user", "status": "2120000000000000001",
+               "url": "https://x.com/other_user/status/2120000000000000001", "profile_url": "https://x.com/other_user"}
+
+
+def test_find_stored_post_uses_utc_day_folder_computed_from_post_id(tmp_path):
+    write_day_file(tmp_path, "20261205", USER, [saved_post(ID2), saved_post(ID1)])
+    write_day_file(tmp_path, "20261206", USER, [saved_post(ID3)])
+    post, relative = sf.find_stored_post(str(tmp_path), USER, ID1)
+    assert post == saved_post(ID1)
+    assert relative == os.path.join("20261205", f"{USER}_posts.json")
+    post, relative = sf.find_stored_post(str(tmp_path), USER, ID3)
+    assert post["id"] == ID3 and relative == os.path.join("20261206", f"{USER}_posts.json")
+
+
+def test_find_stored_post_does_not_look_in_other_day_folders(tmp_path):
+    write_day_file(tmp_path, "20261205", USER, [saved_post(ID3)])      # ID3 는 12-06 글
+    assert sf.find_stored_post(str(tmp_path), USER, ID3) == (None, None)
+    assert sf.find_stored_post(str(tmp_path / "none"), USER, ID1) == (None, None)
+
+
+def test_find_stored_post_matches_file_account_case_insensitively(tmp_path):
+    write_day_file(tmp_path, "20261205", "Sample_User", [saved_post(ID1, user="Sample_User")])
+    write_day_file(tmp_path, "20261205", "other_user", [saved_post(ID2, user="other_user")])
+    post, relative = sf.find_stored_post(str(tmp_path), "sample_user", ID1)
+    assert post["id"] == ID1 and relative == os.path.join("20261205", "Sample_User_posts.json")
+    # 다른 계정 파일의 글은 찾지 않는다
+    assert sf.find_stored_post(str(tmp_path), "sample_user", ID2) == (None, None)
+
+
+def test_find_stored_post_prefers_exact_file_and_falls_back_to_other_case(tmp_path):
+    write_day_file(tmp_path, "20261205", USER, [saved_post(ID1, text="正確な表記のファイル")])
+    write_day_file(tmp_path, "20261205", "SAMPLE_USER", [saved_post(ID1, text="別の表記"), saved_post(ID2)])
+    post, relative = sf.find_stored_post(str(tmp_path), USER, ID1)
+    assert post["text"] == "正確な表記のファイル" and relative == os.path.join("20261205", f"{USER}_posts.json")
+    post, relative = sf.find_stored_post(str(tmp_path), USER, ID2)
+    assert post["id"] == ID2 and relative == os.path.join("20261205", "SAMPLE_USER_posts.json")
+
+
+def test_find_stored_post_skips_broken_file_with_warning(tmp_path, caplog):
+    broken = os.path.join(str(tmp_path), "20261205", f"{USER}_posts.json")
+    os.makedirs(os.path.dirname(broken))
+    with open(broken, "w", encoding="utf-8") as f:
+        f.write("{not json")
+    write_day_file(tmp_path, "20261205", "Sample_User", [saved_post(ID1)])
+    post, relative = sf.find_stored_post(str(tmp_path), USER, ID1)
+    assert post["id"] == ID1 and relative == os.path.join("20261205", "Sample_User_posts.json")
+    assert "일자 파일을 읽지 못해 건너뜁니다" in caplog.text
+
+
+def test_find_stored_post_checks_next_day_when_id_time_is_within_one_second_of_midnight(tmp_path):
+    near = id_for(dt.datetime(2026, 12, 5, 23, 59, 59, 600000, tzinfo=dt.timezone.utc))
+    write_day_file(tmp_path, "20261206", USER, [saved_post(near)])    # created_timestamp 가 다음 날로 넘어간 경우
+    post, relative = sf.find_stored_post(str(tmp_path), USER, near)
+    assert post["id"] == near and relative == os.path.join("20261206", f"{USER}_posts.json")
+
+
+def test_find_is_reply_from_raw_status(tmp_path):
+    write_raw(tmp_path, make_status(ID1, replying_to=REPLYING_TO))
+    write_raw(tmp_path, make_status(ID2))                           # replying_to null
+    write_raw(tmp_path, make_status(ID3, replying_to={}))           # 빈 dict 는 답글 아님 (_has_marker)
+    assert sf.find_is_reply(str(tmp_path), ID1) is True
+    assert sf.find_is_reply(str(tmp_path), ID2) is False
+    assert sf.find_is_reply(str(tmp_path), ID3) is False
+
+
+def test_find_is_reply_from_profile_pages_and_none_without_source(tmp_path):
+    other = id_for(dt.datetime(2026, 12, 7, 1, 0, 0, tzinfo=dt.timezone.utc))
+    write_profile_page(tmp_path, 1, [make_status(ID1), make_status(ID2, replying_to=REPLYING_TO), "not a status"])
+    write_profile_page(tmp_path, 2, [make_status(ID3, replying_to="odd type")])   # 형이 이상한 값은 답글로 보지 않음
+    assert sf.find_is_reply(str(tmp_path), ID1) is False
+    assert sf.find_is_reply(str(tmp_path), ID2) is True
+    assert sf.find_is_reply(str(tmp_path), ID3) is False
+    assert sf.find_is_reply(str(tmp_path), other) is None
+    assert sf.find_is_reply(str(tmp_path / "empty"), ID1) is None
+
+
+def test_find_is_reply_same_id_on_two_pages_is_reply_if_either_says_so(tmp_path):
+    write_profile_page(tmp_path, 1, [make_status(ID1)])
+    write_profile_page(tmp_path, 2, [make_status(ID1, replying_to=REPLYING_TO)])
+    assert sf.find_is_reply(str(tmp_path), ID1) is True
+
+
+def test_find_is_reply_ignores_raw_of_other_id_and_broken_page(tmp_path, caplog):
+    write_raw(tmp_path, make_status(ID2, replying_to=REPLYING_TO), post_id=ID1)   # raw/ID1.json 안의 글이 ID2
+    broken = sf.page_path(str(tmp_path), USER, 1)
+    os.makedirs(os.path.dirname(broken))
+    with open(broken, "w", encoding="utf-8") as f:
+        f.write("{")
+    write_profile_page(tmp_path, 2, [make_status(ID1)])
+    assert sf.find_is_reply(str(tmp_path), ID1) is False
+    assert "쪽 파일을 읽지 못해" in caplog.text
+
+
+def test_load_screen_samples_builds_samples_in_url_order(tmp_path):
+    source = tmp_path / "source"
+    write_day_file(source, "20261205", USER, [saved_post(ID2), saved_post(ID1)])
+    write_raw(source, make_status(ID2, replying_to=REPLYING_TO))
+    urls = tmp_path / "urls.txt"
+    urls.write_text(f"# 표본\nhttps://x.com/Sample_User/status/{ID1}\n\nhttps://twitter.com/{USER}/status/{ID2}?s=20\n"
+                    f"https://x.com/{USER}/status/{ID3}\nhttps://x.com/{USER}/status/{ID2}\n", encoding="utf-8")
+    samples = sf.load_screen_samples(str(urls), str(source))
+    assert [type(s).__name__ for s in samples] == ["ScreenSample"] * 3
+    assert [(s.url, s.post_id, s.user) for s in samples] == [
+        (f"https://x.com/Sample_User/status/{ID1}", ID1, "Sample_User"),
+        (f"https://x.com/{USER}/status/{ID2}", ID2, USER),
+        (f"https://x.com/{USER}/status/{ID3}", ID3, USER)]
+    assert samples[0].stored == saved_post(ID1) and samples[0].stored_file == os.path.join("20261205", f"{USER}_posts.json")
+    assert samples[0].is_reply is None
+    assert samples[1].is_reply is True
+    assert samples[2].stored is None and samples[2].stored_file is None
+
+
+def test_load_screen_samples_rejects_bad_files_before_reading_source(tmp_path, monkeypatch):
+    def no_source(*_args, **_kwargs):
+        raise AssertionError("URL 파일 문제가 있으면 저장 글을 찾지 않는다")
+    monkeypatch.setattr(sf, "find_stored_post", no_source)
+    eleven = tmp_path / "eleven.txt"
+    eleven.write_text("".join(f"https://x.com/{USER}/status/{int(ID1) + n}\n" for n in range(11)), encoding="utf-8")
+    with pytest.raises(sf.ScreenSampleError, match="10건까지"):
+        sf.load_screen_samples(str(eleven), str(tmp_path))
+    bad = tmp_path / "bad.txt"
+    bad.write_text(f"https://x.com/{USER}/status/{ID1}\nhttps://x.com/{USER}\n", encoding="utf-8")
+    with pytest.raises(sf.ScreenSampleError, match="형식이 잘못된 줄"):
+        sf.load_screen_samples(str(bad), str(tmp_path))
+    empty = tmp_path / "empty.txt"
+    empty.write_text("# 없음\n\n", encoding="utf-8")
+    with pytest.raises(sf.ScreenSampleError, match="글 URL 이 없습니다"):
+        sf.load_screen_samples(str(empty), str(tmp_path))
+    with pytest.raises(OSError):
+        sf.load_screen_samples(str(tmp_path / "missing.txt"), str(tmp_path))
