@@ -18,6 +18,7 @@ from src.services import tweet_collector as tc
 from src.services import tweet_scrapper_post as tsp
 from src.services import tweet_source_fetch as sf
 from src.services import gcs_upload_json
+from src.services import gcs_download_json
 
 # 네트워크·GCS·브라우저는 쓰지 않는다. 조회기는 가짜(FakeProfileClient)이고, 업로드 함수는 autouse 픽스처가 mock 으로 바꾼다.
 # 고정 입력의 글 본문은 모두 지어낸 글이다. 쪽 응답은 FxTwitter /2/profile/{계정}/statuses 의
@@ -162,6 +163,59 @@ def isolate(monkeypatch):
     monkeypatch.setattr(tsp, "main", forbidden)
     monkeypatch.setattr(sf, "FxProfileClient", forbidden)
     return upload
+
+
+@pytest.fixture(autouse=True)
+def _forbid_real_external_calls(isolate, monkeypatch):
+    """
+    isolate 다음에 걸려, 테스트가 따로 바꾸지 않은 실제 구현을 부르면 실패하게 하고 호출을 기록한다
+    (2026-12-19 사고 재발 방지. 전체 차단은 tests/conftest.py). 막힌 함수가 불리면 코드가 예외를 삼켜도 테스트가 끝날 때 실패한다.
+    - 쿠키 경로 tweet_scrapper_post.main, 실제 조회기 FxProfileClient (기본 조회기 팩토리가 부르는 것. isolate 와 같은 차단에 기록을 더함)
+    - GCS 다운로드 download_gcs_to_local (쿠키 파일 다운로드의 실제 구현)
+    GCS 업로드 upload_local_file_to_gcs 는 isolate 의 mock 그대로 둔다 (테스트가 호출 인자를 확인).
+    테스트가 patch·monkeypatch 로 바꾸면 그 가짜가 쓰인다.
+    """
+    called = []
+
+    def forbid(name):
+        def forbidden(*args, **kwargs):
+            called.append(name)
+            raise AssertionError(f"폴백 테스트에서 부르면 안 되는 함수입니다: {name} (테스트에서 mock 으로 바꿔 주세요)")
+        return forbidden
+
+    monkeypatch.setattr(tsp, "main", forbid("tweet_scrapper_post.main"))
+    monkeypatch.setattr(sf, "FxProfileClient", forbid("tweet_source_fetch.FxProfileClient"))
+    monkeypatch.setattr(gcs_download_json, "download_gcs_to_local", forbid("gcs_download_json.download_gcs_to_local"))
+    yield called
+    assert called == [], f"테스트가 막아 둔 실제 구현을 불렀습니다: {called}"
+
+
+def test_local_guard_blocks_real_external_implementations(_forbid_real_external_calls):
+    """이 파일의 autouse 픽스처가 막는 실제 구현은 부르면 AssertionError 이고 호출이 기록된다."""
+    for blocked_call in (lambda: tsp.main(BASE_YMD, True), lambda: sf.FxProfileClient(),
+                         lambda: tc._default_client_factory(),
+                         lambda: gcs_download_json.download_gcs_to_local("tweet_cookies.json")):
+        with pytest.raises(AssertionError, match="부르면 안 되는 함수입니다"):
+            blocked_call()
+
+    assert _forbid_real_external_calls == ["tweet_scrapper_post.main", "tweet_source_fetch.FxProfileClient",
+                                           "tweet_source_fetch.FxProfileClient",
+                                           "gcs_download_json.download_gcs_to_local"]
+    _forbid_real_external_calls.clear()   # 일부러 부른 것이므로 끝날 때 실패로 보지 않는다
+
+
+def test_fallback_collector_without_client_factory_is_stopped_by_local_guard(tmp_path, isolate,
+                                                                              _forbid_real_external_calls):
+    """조회기 팩토리 없이 만든 폴백 수집기는 실제 조회기를 만들지 못해 요청·업로드 없이 SystemExit(1) 로 끝난다."""
+    collector = tc.FxProfileTweetCollector(data_dir=str(tmp_path / "data"), now=lambda: NOW)
+
+    with pytest.raises(SystemExit) as exc:
+        collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])
+
+    assert exc.value.code == 1
+    isolate.assert_not_called()
+    assert _forbid_real_external_calls == ["tweet_source_fetch.FxProfileClient"]
+    _forbid_real_external_calls.clear()   # 막힌 것을 확인했으므로 끝날 때 실패로 보지 않는다
 
 
 # ================================================================== 1~4. 수집기 선택

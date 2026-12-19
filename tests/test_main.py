@@ -26,6 +26,37 @@ def _clear_tweet_collector_env(monkeypatch):
     monkeypatch.delenv("TWEET_COLLECTOR", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _forbid_real_external_calls(monkeypatch):
+    """
+    테스트가 따로 바꾸지 않은 실제 구현은 부르면 실패하게 막는다 (2026-12-19 사고 재발 방지: 변이 검사에서 이 파일의 테스트가
+    진짜 폴백 수집기로 run_tweet_batch 를 끝까지 돌려 실제 FxTwitter 요청과 운영 GCS 덮어쓰기를 했다. 전체 차단은 tests/conftest.py).
+    - 폴백 수집기의 기본 조회기 팩토리 (FxProfileClient 생성)
+    - GCS 업로드 upload_local_file_to_gcs
+    - GCS 다운로드 download_gcs_to_local (download_tweet_cookies 와 download_gcs_posts_json_to_local 의 실제 구현이 부르는 함수.
+      download_tweet_cookies 자체는 막지 않는다: 그 반환값을 확인하는 테스트가 download_gcs_to_local 을 mock 하고 직접 부른다)
+    - 쿠키 로그인 수집 tweet_scrapper_post.main
+    테스트가 patch·mocker 로 바꾸면 그 가짜가 쓰인다. 막은 함수가 불리면 코드가 예외를 삼켜도 테스트가 끝날 때 실패한다.
+    """
+    called = []
+
+    def forbid(name):
+        def forbidden(*args, **kwargs):
+            called.append(name)
+            raise AssertionError(f"테스트에서 실제 구현을 부르면 안 됩니다: {name} (테스트에서 mock 으로 바꿔 주세요)")
+        return forbidden
+
+    monkeypatch.setattr(app_main.tweet_collector, "_default_client_factory",
+                        forbid("tweet_collector._default_client_factory (FxProfileClient 생성)"))
+    monkeypatch.setattr(app_main.gcs_upload_json, "upload_local_file_to_gcs",
+                        forbid("gcs_upload_json.upload_local_file_to_gcs"))
+    monkeypatch.setattr(app_main.gcs_download_json, "download_gcs_to_local",
+                        forbid("gcs_download_json.download_gcs_to_local"))
+    monkeypatch.setattr(app_main.tweet_scrapper_post, "main", forbid("tweet_scrapper_post.main"))
+    yield called
+    assert called == [], f"테스트가 막아 둔 실제 구현을 불렀습니다: {called}"
+
+
 @pytest.mark.parametrize("ret, expected", [(0, True), (1, False), (2, False)])
 def test_download_tweet_cookies_returns_success_flag(ret, expected):
     """download_gcs_to_local() 반환값이 0 일 때만 성공으로 본다 (1: GCS 에 파일 없음, 2: 버킷 접근 오류)."""
@@ -350,6 +381,43 @@ def test_unknown_collector_value_uses_cookie_path(monkeypatch, caplog, batch_nam
     ymd = mock_scrape_main.call_args.args[0]
     assert mock_scrape_main.call_args_list == [expected(ymd)]
     assert any(r.levelno == logging.ERROR and "[수집기 설정 오류]" in r.getMessage() for r in caplog.records)
+
+
+def test_local_guard_blocks_real_external_implementations(_forbid_real_external_calls):
+    """이 파일의 autouse 픽스처가 막는 실제 구현은 부르면 AssertionError 이고 호출이 기록된다."""
+    calls = [
+        lambda: app_main.tweet_collector._default_client_factory(),
+        lambda: app_main.gcs_upload_json.upload_local_file_to_gcs("x_posts.json", date_str=RERUN_YMD),
+        lambda: app_main.gcs_download_json.download_gcs_to_local("tweet_cookies.json"),
+        lambda: app_main.tweet_scrapper_post.main(RERUN_YMD, True),
+    ]
+    for blocked_call in calls:
+        with pytest.raises(AssertionError, match="실제 구현을 부르면 안 됩니다"):
+            blocked_call()
+
+    assert len(_forbid_real_external_calls) == 4
+    _forbid_real_external_calls.clear()   # 일부러 부른 것이므로 끝날 때 실패로 보지 않는다
+
+
+def test_incident_mutation_is_stopped_by_local_guard(monkeypatch, caplog, _forbid_real_external_calls):
+    """
+    2026-12-19 사고의 변이(select_collector 가 진짜 폴백 수집기를 돌려줌)를 아래 테스트와 같은 mock 으로 재현하면
+    기본 조회기 팩토리가 막혀 요청 없이 SystemExit(1) 로 끝나고 요약을 부르지 않는다.
+    """
+    monkeypatch.setenv("TWEET_COLLECTOR", "fx")
+    monkeypatch.setattr(app_main.tweet_collector, "select_collector",
+                        lambda environ=None: app_main.tweet_collector.FxProfileTweetCollector())
+    with patch("src.main.download_tweet_cookies", return_value=False), \
+         patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
+         patch("src.main.tweet_summarizer.main") as mock_summary_main:
+        with pytest.raises(SystemExit) as exc:
+            app_main.run_tweet_batch()
+
+    assert exc.value.code == 1
+    mock_scrape_main.assert_not_called()
+    mock_summary_main.assert_not_called()
+    assert _forbid_real_external_calls == ["tweet_collector._default_client_factory (FxProfileClient 생성)"]
+    _forbid_real_external_calls.clear()   # 막힌 것을 확인했으므로 끝날 때 실패로 보지 않는다
 
 
 def test_unknown_collector_value_still_stops_when_cookie_download_fails(monkeypatch, caplog):
