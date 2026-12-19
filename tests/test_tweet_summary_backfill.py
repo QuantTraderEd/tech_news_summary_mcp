@@ -171,6 +171,8 @@ def isolate(monkeypatch, tmp_path):
     forbidden = MagicMock()
     forbidden.models.generate_content.side_effect = AssertionError("테스트에서 실제 Gemini API 를 호출했습니다")
     monkeypatch.setattr(tweet_summarizer, "client", forbidden)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
     monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
 
     from google.cloud import storage
@@ -4436,8 +4438,6 @@ def test_main_non_gemini_commands_and_preview_succeed_without_config_json(tmp_pa
     no_config_home = tmp_path / "no_config_home"
     no_config_home.mkdir()
     monkeypatch.setattr(tweet_summarizer, "client", None)
-    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
-    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
     monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(no_config_home))
 
     # 1) fix-korean --execute
@@ -4465,8 +4465,6 @@ def test_main_summarize_execute_fails_with_gemini_config_error_without_config_js
     no_config_home = tmp_path / "no_config_home"
     no_config_home.mkdir()
     monkeypatch.setattr(tweet_summarizer, "client", None)
-    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
-    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
     monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(no_config_home))
 
     store = FakeStore({D1: [long_post(1, user="other")]}, {(D1, KAKA): [raw_post(10, EN, KAKA)]})

@@ -221,23 +221,41 @@ def test_import_src_main_has_no_config_or_client_side_effects():
     """새 프로세스에서 config.json 열기와 genai.Client 생성을 막아도 src.main import 가 성공한다(gunicorn --preload 무부작용)."""
     script = """
 import builtins
+import io
 import os
+import pathlib
 from google import genai
 
 _real_open = builtins.open
-def _guard_open(file, *args, **kwargs):
+_real_io_open = io.open
+_real_path_open = pathlib.Path.open
+
+def _check_not_config_json(file):
     try:
-        path = os.fspath(file)
+        path = os.fsdecode(file)
     except TypeError:
         path = str(file)
-    if isinstance(path, str) and "config.json" in path:
+    if "config.json" in path:
         raise AssertionError(f"import 시점에 config.json 을 열었습니다: {path}")
+
+def _guard_open(file, *args, **kwargs):
+    _check_not_config_json(file)
     return _real_open(file, *args, **kwargs)
+
+def _guard_io_open(file, *args, **kwargs):
+    _check_not_config_json(file)
+    return _real_io_open(file, *args, **kwargs)
+
+def _guard_path_open(self, *args, **kwargs):
+    _check_not_config_json(self)
+    return _real_path_open(self, *args, **kwargs)
 
 def _guard_client(*args, **kwargs):
     raise AssertionError("import 시점에 genai.Client 를 생성했습니다.")
 
 builtins.open = _guard_open
+io.open = _guard_io_open
+pathlib.Path.open = _guard_path_open
 genai.Client = _guard_client
 
 import src.main as m
