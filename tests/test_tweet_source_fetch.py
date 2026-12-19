@@ -615,8 +615,6 @@ def test_main_preview_does_not_create_client_or_out_dir(tmp_path, monkeypatch):
 
 
 def test_output_is_readable_by_restore_source_loader(tmp_path):
-    if not os.path.exists(os.path.join(pjt_home_path, "config.json")):
-        pytest.skip("config.json 이 없어 tweet_summary_backfill 을 import 할 수 없습니다.")
     from src.services import tweet_summary_backfill as tsb
 
     out = tmp_path / "out"

@@ -1,5 +1,5 @@
 import os
-import json
+import site
 
 from google import genai
 from google.genai import types
@@ -8,15 +8,16 @@ import pytest
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
+site.addsitedir(pjt_home_path)
+
+from src.services import gemini_config
 
 
-# config.json 파일에서 API 키 불러오기
-with open(f'{pjt_home_path}/config.json', 'r') as config_file:
-    config = json.load(config_file)
-    api_key = config.get("GEMINI_API_KEY")
-
-# Gemini API 클라이언트 생성
-client = genai.Client(api_key=api_key)
+def _get_client():
+    """실제 테스트 실행 시점에만 config.json 에서 API 키를 읽어 Gemini 클라이언트를 생성한다."""
+    config_path = os.path.join(pjt_home_path, gemini_config.DEFAULT_CONFIG_FILENAME)
+    api_key = gemini_config.load_gemini_api_key(config_path)
+    return genai.Client(api_key=api_key)
 
 # 모델 선택 (예: Gemini 3.5 Flash Lite)
 # https://cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions
@@ -28,7 +29,7 @@ request_config = types.GenerateContentConfig(
 @pytest.mark.skip('need API KEY')
 def test_call_gemini_api():
     # 프롬프트 설정 및 요청
-    response = client.models.generate_content(
+    response = _get_client().models.generate_content(
         model=model_name,
         contents="한국의 수도는 어디인가요?",
         config=request_config)
@@ -46,7 +47,7 @@ def test_translate_call_gemini_api():
                           f"Translate every sentence without omitting any, and provide only one translation "
                           f"without any other options or labels.:\n\n---\n{original_text}\n---\n"
                           f"Answer only in Korean, never in the original language of the text.")
-    response = client.models.generate_content(
+    response = _get_client().models.generate_content(
         model=model_name,
         contents=translation_prompt,
         config=request_config)
@@ -66,7 +67,7 @@ def test_summary_call_gemini_api():
         f"---\n{original_text}\n---\n"
         f"Answer only in Korean, never in the original language of the text.")
 
-    response = client.models.generate_content(
+    response = _get_client().models.generate_content(
         model=model_name,
         contents=summary_prompt,
         config=request_config)

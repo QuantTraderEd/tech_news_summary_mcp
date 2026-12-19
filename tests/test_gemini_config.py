@@ -2,6 +2,8 @@ import json
 import logging
 import os
 import site
+import subprocess
+import sys
 
 import pytest
 
@@ -142,3 +144,45 @@ def test_load_gemini_api_key_does_not_fallback_to_env_var(tmp_path, monkeypatch)
 
     with pytest.raises(GeminiConfigError):
         load_gemini_api_key(str(missing))
+
+
+def test_collect_test_gemini_api_call_without_opening_config_json():
+    """config.json 열기와 genai.Client 생성을 차단한 새 프로세스에서 test_gemini_api_call.py 3건이 오류 없이 수집된다."""
+    script = """
+import builtins
+import os
+import sys
+from google import genai
+import pytest
+
+_real_open = builtins.open
+def _guard_open(file, *args, **kwargs):
+    try:
+        path = os.fspath(file)
+    except TypeError:
+        path = str(file)
+    if isinstance(path, str) and "config.json" in path:
+        raise AssertionError(f"수집 시점에 config.json 을 열었습니다: {path}")
+    return _real_open(file, *args, **kwargs)
+
+def _guard_client(*args, **kwargs):
+    raise AssertionError("수집 시점에 genai.Client 를 생성했습니다.")
+
+builtins.open = _guard_open
+genai.Client = _guard_client
+
+sys.exit(pytest.main(["tests/test_gemini_api_call.py", "--collect-only", "-q"]))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=pjt_home_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    collected = [line.strip() for line in proc.stdout.splitlines() if "::test_" in line]
+    assert collected == [
+        "tests/test_gemini_api_call.py::test_call_gemini_api",
+        "tests/test_gemini_api_call.py::test_translate_call_gemini_api",
+        "tests/test_gemini_api_call.py::test_summary_call_gemini_api",
+    ]

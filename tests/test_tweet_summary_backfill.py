@@ -15,14 +15,10 @@ src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.abspath(os.path.join(src_path, os.pardir))
 site.addsitedir(pjt_home_path)
 
-# tweet_summary_backfill 은 tweet_summarizer 를 가져다 쓰고, tweet_summarizer 는 import 시점에
-# config.json 의 GEMINI_API_KEY 를 읽고 없으면 sys.exit(1) 한다.
-if not os.path.exists(os.path.join(pjt_home_path, 'config.json')):
-    pytest.skip("config.json 이 없어 tweet_summarizer 를 import 할 수 없습니다.", allow_module_level=True)
-
 from src.services import tweet_summarizer
 from src.services import tweet_image_url_backfill as bf
 from src.services import tweet_summary_backfill as sb
+from src.services.gemini_config import GeminiConfigError
 
 API_ERR = tweet_summarizer.API_ERROR_TEXT
 # autouse 픽스처가 바꾸기 전의 로컬 작업 폴더
@@ -4431,3 +4427,61 @@ def test_restore_reviewed_agg_conflict_keeps_user_file_then_rerun(tmp_path, gemi
     assert ops_count(store, "upload_agg") + ops_count(store, "upload_user_posts") == uploads   # 쓰기 0
     assert third.exit_code == 0 and gemini.count == 0
     assert reviewed_report(third)["unused"] == [{"url": sj_url(1), "reason": "already_source", "dates": [D1]}]
+
+
+# ------------------------------------------------------------------ config.json 부재 시 지연 초기화 동작
+
+def test_main_non_gemini_commands_and_preview_succeed_without_config_json(tmp_path, monkeypatch):
+    """config.json 이 없고 client 가 None 이어도 fix-korean --execute, patch --execute, summarize 미리보기는 exit_code 0 으로 완료된다."""
+    no_config_home = tmp_path / "no_config_home"
+    no_config_home.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(no_config_home))
+
+    # 1) fix-korean --execute
+    ko_store = FakeStore({D1: [agg_post(1, KO, translated_text="이미 한국어입니다.")]})
+    assert sb.main(["fix-korean", "--execute"], store=ko_store) == 0
+    assert ko_store.agg_posts(D1)[0]["translated_text"] == ""
+    assert len(ko_store.ops("upload_agg", D1)) == 1
+
+    # 2) patch --execute
+    patch_store = FakeStore({D1: [broken_post(1)]})
+    patches_path = write_patches(tmp_path, fix_all(D1, 1))
+    assert sb.main(["patch", "--patches", patches_path, "--execute"], store=patch_store) == 0
+    assert len(patch_store.ops("upload_agg", D1)) == 1
+
+    # 3) summarize 미리보기 (--execute 없음)
+    preview_store = FakeStore({D1: []}, {(D1, KAKA): [raw_post(10, EN, KAKA)]})
+    assert sb.main(["summarize", "--usernames", KAKA], store=preview_store) == 0
+    assert preview_store.ops("upload_agg") == []
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    assert reports[-1]["exit_code"] == 0 and reports[-1]["totals"]["expected_calls"] == 1
+
+
+def test_main_summarize_execute_fails_with_gemini_config_error_without_config_json(tmp_path, monkeypatch, caplog):
+    """config.json 이 없을 때 summarize --execute 는 GeminiConfigError 로 즉시 중단되며 GCS 업로드 없이 보고서에 exception 을 남긴다."""
+    no_config_home = tmp_path / "no_config_home"
+    no_config_home.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(no_config_home))
+
+    store = FakeStore({D1: [long_post(1, user="other")]}, {(D1, KAKA): [raw_post(10, EN, KAKA)]})
+    before = store.agg_bytes(D1)
+    caplog.set_level("ERROR", logger=sb.logger.name)
+
+    exit_code = sb.main(["summarize", "--execute", "--usernames", KAKA], store=store)
+
+    assert exit_code == 1
+    assert store.ops("upload_agg") == []
+    assert store.agg_bytes(D1) == before
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    assert len(reports) == 1
+    assert reports[0]["exit_code"] == 1 and reports[0]["stop_reason"] == "exception"
+    assert any(
+        r.exc_info is not None and isinstance(r.exc_info[1], GeminiConfigError)
+        for r in caplog.records
+    )
