@@ -28,6 +28,7 @@ from src.services import news_summarizer
 from src.services import send_mail
 
 from src.services import tweet_scrapper_post
+from src.services import tweet_collector
 from src.services import tweet_summarizer
 from src.services import tweet_daily_dup_check
 from src.services import send_mail_tweet
@@ -147,14 +148,26 @@ def download_tweet_cookies() -> bool:
 
     return True
 
+def prepare_tweet_collector():
+    """
+    환경 변수 TWEET_COLLECTOR 로 수집기를 고르고, 쿠키가 필요한 수집기면 쿠키 파일을 내려받습니다.
+    (기본값은 쿠키 로그인 수집기라 지금과 같이 쿠키를 내려받은 뒤 tweet_scrapper_post.main 을 부른다. src/services/tweet_collector.py 참고)
+    :return: 수집기, 쿠키를 내려받지 못했으면 None (배치 중단)
+    """
+    collector = tweet_collector.select_collector()
+    if collector.needs_cookies and not download_tweet_cookies():
+        logger.error("[쿠키 파일 오류] GCS 에서 tweet_cookies.json 을 내려받지 못해 배치를 중단합니다.")
+        return None
+    return collector
+
 def run_tweet_batch():
     base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
-    if not download_tweet_cookies():
-        logger.error("[쿠키 파일 오류] GCS 에서 tweet_cookies.json 을 내려받지 못해 배치를 중단합니다.")
+    collector = prepare_tweet_collector()
+    if collector is None:
         return
 
-    tweet_scrapper_post.main(base_ymd, True)
+    collector.collect(base_ymd, True)
     tweet_summarizer.main(base_ymd)
 
     # 임시 메일링 중단
@@ -166,11 +179,11 @@ def run_tweet_batch():
 def run_tweet_2nd_batch():
     base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
-    if not download_tweet_cookies():
-        logger.error("[쿠키 파일 오류] GCS 에서 tweet_cookies.json 을 내려받지 못해 배치를 중단합니다.")
+    collector = prepare_tweet_collector()
+    if collector is None:
         return
 
-    tweet_scrapper_post.main(base_ymd, True, tweet_usernames= tweet_scrapper_post.TARGET_USERNAMES_2ND)
+    collector.collect(base_ymd, True, tweet_usernames= tweet_scrapper_post.TARGET_USERNAMES_2ND)
     tweet_summarizer.main(base_ymd, tweet_usernames= tweet_scrapper_post.TARGET_USERNAMES_2ND)
 
     # 임시 메일링 중단
@@ -209,11 +222,11 @@ def run_tweet_single_user_batch(base_ymd=None, tweet_username=None):
     if not base_ymd:
         base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
         
-    if not download_tweet_cookies():
-        logger.error("[쿠키 파일 오류] GCS 에서 tweet_cookies.json 을 내려받지 못해 배치를 중단합니다.")
+    collector = prepare_tweet_collector()
+    if collector is None:
         return
 
-    tweet_scrapper_post.main(base_ymd, True, tweet_username)
+    collector.collect(base_ymd, True, tweet_username)
     
 def run_tweet_daily_dup_batch(base_ymd=None, mode='default'):
     

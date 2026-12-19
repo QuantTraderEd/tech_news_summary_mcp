@@ -20,6 +20,12 @@ from src import main as app_main
 # GCS 접근과 실제 수집·요약은 모두 mock 처리한다.
 
 
+@pytest.fixture(autouse=True)
+def _clear_tweet_collector_env(monkeypatch):
+    """트윗 배치는 환경 변수 TWEET_COLLECTOR 로 수집기를 고르므로, 테스트를 돌리는 셸의 값과 무관하게 기본 경로(쿠키)로 둔다."""
+    monkeypatch.delenv("TWEET_COLLECTOR", raising=False)
+
+
 @pytest.mark.parametrize("ret, expected", [(0, True), (1, False), (2, False)])
 def test_download_tweet_cookies_returns_success_flag(ret, expected):
     """download_gcs_to_local() 반환값이 0 일 때만 성공으로 본다 (1: GCS 에 파일 없음, 2: 버킷 접근 오류)."""
@@ -218,3 +224,141 @@ def test_rerun_end_to_end_nothing_in_gcs_does_not_touch_stale_local_files(rerun_
     assert gemini_calls == []
     assert gcs.store == {}
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 트윗 배치의 수집기 선택 (환경 변수 TWEET_COLLECTOR. 없으면 지금의 쿠키 로그인 수집 그대로)
+# ---------------------------------------------------------------------------
+import datetime as dt  # noqa: E402
+from unittest.mock import MagicMock, call  # noqa: E402
+
+from src.services import tweet_collector  # noqa: E402
+
+
+def _utc_today():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+
+
+# (배치 함수, 인자, 기준 일자 -> 수집 호출 모양). 수집 호출 모양은 지금 main.py 가 tweet_scrapper_post.main 을 부르는 모양과 같다
+COLLECT_CASES = [
+    ("run_tweet_batch", (), lambda ymd: call(ymd, True)),
+    ("run_tweet_2nd_batch", (),
+     lambda ymd: call(ymd, True, tweet_usernames=app_main.tweet_scrapper_post.TARGET_USERNAMES_2ND)),
+    ("run_tweet_single_user_batch", ("20261115", "fake_user"), lambda ymd: call("20261115", True, "fake_user")),
+    ("run_tweet_single_user_batch", ("20261115",), lambda ymd: call("20261115", True, None)),
+]
+
+
+def _summary_calls(batch_name, ymd):
+    """배치마다 수집 뒤에 부르는 요약·건수 집계의 호출 (단일 계정 배치는 둘 다 부르지 않음)"""
+    users_2nd = app_main.tweet_scrapper_post.TARGET_USERNAMES_2ND
+    if batch_name == "run_tweet_batch":
+        return [call(ymd)], [call()]
+    if batch_name == "run_tweet_2nd_batch":
+        return [call(ymd, tweet_usernames=users_2nd)], [call(tweet_usernames=users_2nd)]
+    return [], []
+
+
+@pytest.mark.parametrize("batch_name, args, expected", COLLECT_CASES)
+def test_default_collector_calls_scrapper_main_with_same_arguments(caplog, batch_name, args, expected):
+    """
+    환경 변수가 없으면 지금과 같이 download_tweet_cookies() -> tweet_scrapper_post.main(...) 순서로 부르고,
+    인자 모양(위치·키워드)도 지금과 같으며, WARNING 이상의 로그를 새로 남기지 않는다.
+    """
+    before = _utc_today()
+    with patch("src.main.download_tweet_cookies", return_value=True) as mock_download, \
+         patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
+         patch("src.main.tweet_summarizer.main") as mock_summary_main, \
+         patch("src.main.count_tweet_posts") as mock_count:
+        order = MagicMock()
+        order.attach_mock(mock_download, "download")
+        order.attach_mock(mock_scrape_main, "scrape")
+        getattr(app_main, batch_name)(*args)
+    after = _utc_today()
+
+    mock_download.assert_called_once_with()
+    ymd = mock_scrape_main.call_args.args[0]
+    if not args:
+        assert ymd in (before, after)
+    assert mock_scrape_main.call_args_list == [expected(ymd)]
+    assert [name for name, _, _ in order.mock_calls] == ["download", "scrape"]
+    summary_calls, count_calls = _summary_calls(batch_name, ymd)
+    assert mock_summary_main.call_args_list == summary_calls
+    assert mock_count.call_args_list == count_calls
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+
+
+def test_prepare_tweet_collector_default_path():
+    with patch("src.main.download_tweet_cookies", return_value=True):
+        assert type(app_main.prepare_tweet_collector()) is tweet_collector.CookieTweetCollector
+    with patch("src.main.download_tweet_cookies", return_value=False):
+        assert app_main.prepare_tweet_collector() is None
+
+
+@pytest.mark.parametrize("batch_name, args, expected", COLLECT_CASES)
+def test_fxtwitter_collector_skips_cookie_download_and_scrapper_main(monkeypatch, caplog, batch_name, args, expected):
+    """
+    TWEET_COLLECTOR=fxtwitter 면 쿠키를 내려받지 않고 tweet_scrapper_post.main 도 부르지 않으며,
+    폴백 수집기의 collect 를 같은 인자 모양으로 부른다. 요약·건수 집계는 지금과 같은 인자로 부른다.
+    """
+    monkeypatch.setenv("TWEET_COLLECTOR", "fxtwitter")
+    with patch("src.main.download_tweet_cookies") as mock_download, \
+         patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
+         patch.object(tweet_collector.FxProfileTweetCollector, "collect") as mock_collect, \
+         patch("src.main.tweet_summarizer.main") as mock_summary_main, \
+         patch("src.main.count_tweet_posts") as mock_count:
+        getattr(app_main, batch_name)(*args)
+
+    mock_download.assert_not_called()
+    mock_scrape_main.assert_not_called()
+    ymd = mock_collect.call_args.args[0]
+    assert mock_collect.call_args_list == [expected(ymd)]
+    summary_calls, count_calls = _summary_calls(batch_name, ymd)
+    assert mock_summary_main.call_args_list == summary_calls
+    assert mock_count.call_args_list == count_calls
+    assert any(r.levelno == logging.WARNING and "[폴백 수집기]" in r.getMessage() for r in caplog.records)
+
+
+def test_fxtwitter_collector_failure_stops_batch_before_summary(monkeypatch):
+    """폴백 수집이 SystemExit(1) 로 끝나면 쿠키 경로(sys.exit(1))와 같이 요약·건수 집계를 하지 않는다."""
+    monkeypatch.setenv("TWEET_COLLECTOR", "fxtwitter")
+    with patch.object(tweet_collector.FxProfileTweetCollector, "collect", side_effect=SystemExit(1)), \
+         patch("src.main.download_tweet_cookies") as mock_download, \
+         patch("src.main.tweet_summarizer.main") as mock_summary_main, \
+         patch("src.main.count_tweet_posts") as mock_count:
+        with pytest.raises(SystemExit):
+            app_main.run_tweet_batch()
+
+    mock_download.assert_not_called()
+    mock_summary_main.assert_not_called()
+    mock_count.assert_not_called()
+
+
+@pytest.mark.parametrize("batch_name, args, expected", COLLECT_CASES)
+def test_unknown_collector_value_uses_cookie_path(monkeypatch, caplog, batch_name, args, expected):
+    """알 수 없는 값이면 [수집기 설정 오류] ERROR 를 남기고 기본 경로(쿠키)로 돈다."""
+    monkeypatch.setenv("TWEET_COLLECTOR", "fx")
+    with patch("src.main.download_tweet_cookies", return_value=True) as mock_download, \
+         patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
+         patch.object(tweet_collector.FxProfileTweetCollector, "collect") as mock_collect, \
+         patch("src.main.tweet_summarizer.main"), \
+         patch("src.main.count_tweet_posts"):
+        getattr(app_main, batch_name)(*args)
+
+    mock_download.assert_called_once_with()
+    mock_collect.assert_not_called()
+    ymd = mock_scrape_main.call_args.args[0]
+    assert mock_scrape_main.call_args_list == [expected(ymd)]
+    assert any(r.levelno == logging.ERROR and "[수집기 설정 오류]" in r.getMessage() for r in caplog.records)
+
+
+def test_unknown_collector_value_still_stops_when_cookie_download_fails(monkeypatch, caplog):
+    monkeypatch.setenv("TWEET_COLLECTOR", "fx")
+    with patch("src.main.download_tweet_cookies", return_value=False), \
+         patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
+         patch("src.main.tweet_summarizer.main") as mock_summary_main:
+        app_main.run_tweet_batch()
+
+    mock_scrape_main.assert_not_called()
+    mock_summary_main.assert_not_called()
+    assert any(r.levelno == logging.ERROR and "[쿠키 파일 오류]" in r.getMessage() for r in caplog.records)
