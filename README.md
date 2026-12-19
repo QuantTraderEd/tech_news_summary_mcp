@@ -67,6 +67,7 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
 ./scripts/run_tweet_summary_backfill.sh resummarize --targets data/backfill_summary/fix18/targets18.txt   # 미리보기
 ./scripts/run_tweet_summary_backfill.sh patch --patches data/backfill_summary/fix18/patches37_final.json       # 미리보기
 ./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_history_recollect_20261218 --start-ymd 20261201 --end-ymd 20261216   # 미리보기
+./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_history_recollect_20261218 --reviewed-file data/backfill_summary/restore/reviewed.json   # 검토 값 미리보기
 ```
 
 | 명령 | 옵션 | 내용 |
@@ -76,7 +77,7 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
 | `summarize` | `--start-ymd`, `--end-ymd`, `--execute`, `--usernames`(기본 `kakashiii111,mems6934,news2082680`) | `news_data/{yyyymmdd}/{user}_posts.json` 에 있고 같은 일자 누적 파일에 url 이 없는 게시글을 요약해 누적 파일 끝에 추가합니다. 일자 안에서는 계정 순서, 파일 안 순서대로 추가합니다. |
 | `resummarize` | `--targets <파일>`(필수), `--execute` | 대상 파일(한 줄에 `yyyymmdd url`, 빈 줄과 `#` 주석 무시, 같은 줄은 한 번만)로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해 그 자리의 `translated_text`·`title`·`summary` 를 바꿉니다. 일자는 파일에서 정해지므로 일자 범위·계정 옵션은 받지 않습니다. |
 | `patch` | `--patches <파일>`(필수), `--execute` | 사람이 검토한 수정 목록(UTF-8 JSON 배열, 항목은 `{"ymd", "url", "field", "old", "new"}`)대로 지정한 글의 `translated_text`·`title`·`summary` 중 지정한 필드에서 `old` 부분만 `new` 로 바꿉니다. 다시 요약하지 않으므로 나머지 문장은 그대로이고 Gemini 를 호출하지 않습니다. 일자 범위·계정 옵션은 받지 않습니다. |
-| `restore-source` | `--source-dir <폴더>`(필수), `--start-ymd`, `--end-ymd`, `--usernames`(기본: 입력 폴더의 계정 전부), `--execute` | 재수집 결과 폴더(`{yyyymmdd}/{user}_posts.json`, 과거 일자 수집기의 `--no-gcs` 결과)의 원문으로 GCS 에 저장된 글의 `text` 를 바꾸고 원문에서 다시 요약합니다. X 자동 번역문(영어)이 원문으로 저장된 일본어 계정 글을 복구하는 데 씁니다(2026-12-18). 일자 범위는 GCS 일자 폴더 기준입니다. |
+| `restore-source` | `--source-dir <폴더>`(필수), `--start-ymd`, `--end-ymd`, `--usernames`(기본: 입력 폴더의 계정 전부), `--reviewed-file <파일>`, `--execute` | 재수집 결과 폴더(`{yyyymmdd}/{user}_posts.json`, 과거 일자 수집기의 `--no-gcs` 결과)의 원문으로 GCS 에 저장된 글의 `text` 를 바꾸고 원문에서 다시 요약합니다. X 자동 번역문(영어)이 원문으로 저장된 일본어 계정 글을 복구하는 데 씁니다(2026-12-18). 일자 범위는 GCS 일자 폴더 기준입니다. `--reviewed-file` 을 주면 그 파일에 url 이 있는 대상 글은 Gemini 대신 사람이 검토한 값을 씁니다. |
 
 - **실행 순서**: `fix-korean` → `retry-errors` → `summarize`. `retry-errors` 는 한국어 정리가 필요한 항목을 건너뛰므로 `fix-korean` 을 먼저 합니다. 각 `--execute` 전에 미리보기로 대상 수를 확인합니다.
 - **미리보기**: `--execute` 가 없으면 대상만 세고 GCS 에 쓰지 않습니다. `summarize` 미리보기는 Gemini 를 부르지 않고 예상 호출 수를 셉니다.
@@ -103,6 +104,19 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
   - 사용자별 파일(`{user}_posts.json`): 같은 일자의 누적 파일을 반영한 뒤 `text` 만 바꿉니다. 그 일자 누적 파일에 그 글의 원문이 들어 있거나(이번 실행·이전 실행) 그 글이 아예 없을 때만 바꾸고, 누적 파일 쪽이 실패·보류된 글은 그대로 둡니다(`waiting_agg`). 다시 실행하면 함께 처리됩니다.
   - 백업: `summary_backfill` 이 아니라 `gs://gcs-private-pjt-data/news_data_backup/source_restore/{yyyymmdd}/` 에 누적 파일과 사용자별 파일을 처음 덮어쓰기 전에 복사합니다(이미 있으면 덮어쓰지 않음). `summary_backfill` 백업은 대상 일자 대부분에 지난 작업 것이 이미 있어 이 작업 직전 상태가 남지 않기 때문입니다. 한 일자에 누적 파일과 그 일자에서 바꾼 사용자별 파일(계정마다 하나)이 백업되므로, 되돌릴 때는 이 경로의 누적 파일과 사용자별 파일을 각각 원래 위치로 복사합니다.
   - 미리보기: Gemini 를 부르지 않고 일자별·합계로 대상 글 수(원문에서 번역·제목·요약 `target_long` / 번역만 `target_short`), 이미 원문, 공백류만 다름, 사유별로 건너뛴 글(`skipped_<사유>`), 바꿀 사용자별 파일 글(`user_targets`), 예상 Gemini 호출 수(`expected_calls`)를 셉니다. 실행 보고서의 `items` 에 글별로 일자·파일·url·저장된 길이·원문 길이·분류가 남고(본문은 넣지 않음), `url_totals`·`multi_date_urls`·`not_found` 에 범위 안에서 찾은 url 집계가 남습니다.
+  - 검토 값(`--reviewed-file`): 같은 곳에서 품질 검사에 계속 걸려 넣지 못한 글을 사람이 검토한 한국어 값으로 넣을 때 씁니다. 파일은 UTF-8 JSON 배열이고 항목은 `{"url", "translated_text", "title", "summary"}` 입니다(`url`·`translated_text` 필수, 그 밖의 키 `note` 등은 무시). 배열이 아님, 빈 배열, 항목이 객체가 아님, `url`·`translated_text` 가 없거나 빈 문자열, 값이 문자열이 아님, 같은 url 이 두 번 나옴, JSON 형식 오류는 GCS 에 접속하기 전에 인자 오류(종료 코드 2)로 거부합니다.
+    - 쓰는 곳: 이번 실행에서 본문을 바꿀 대상 글(`target_long`·`target_short`)에만 씁니다. 그 글은 Gemini 를 부르지 않고(미리보기의 `expected_calls` 에서도 뺌), 같은 글이 두 일자 폴더에 있으면 두 곳 모두 같은 검토 값을 씁니다. 파일에 없는 글은 지금처럼 Gemini 로 만듭니다. 사용자별 파일은 기존 규칙 그대로입니다.
+    - 쓰는 필드: 번역만 글은 `translated_text` 만 씁니다. 파일에 `title`·`summary` 가 있어도 적용하지 않고 저장된 값을 그대로 두며, 실행 보고서 `reviewed.unapplied_fields` 에 남깁니다. 모두 다시 글은 세 필드가 모두 있어야 하고, 하나라도 없으면 Gemini 로 대신 만들지 않고 실패(`reviewed_incomplete`, 빠진 필드는 `missing_fields`)로 남깁니다.
+    - 검사: 검토 값도 Gemini 결과와 같은 품질 검사(`non_korean`, `mixed_script`, `japanese_leftover`)와 반영 전 검사(`check_failed`: 저장된 값과 같음, 빈 값 등)를 그대로 거칩니다. 걸리면 다시 시도하지 않고 실패로 남기며 `text` 도 바꾸지 않습니다(실행 보고서 `failed` 에 `source: "reviewed"`, 쓰려던 값 `rejected`, 걸린 곳). 검사를 건너뛰는 방법은 없으니 걸린 값은 고쳐서 다시 실행합니다. 검토 값으로 인한 실패는 중단 규칙(연속 실패·쿨다운)에 넣지 않습니다.
+    - 쓰지 않는 경우: 이미 원문인 글, 공백류만 다른 글, 건너뛴 글(`no_kana` 등), 입력 폴더나 `--usernames` 밖의 url(`not_in_source`), 범위 안 누적 파일에 없는 url(`not_found_in_agg`)에는 쓰지 않고 `reviewed.unused` 에 url 과 사유를 남깁니다. `unused` 는 어느 일자 폴더에서도 쓰이지 않은 검토 값만 담으므로, 한 폴더에서라도 대상 글에 쓰인 url 은 다른 폴더의 사본(이미 원문, 공백류만 다름, 건너뜀)이 있어도 넣지 않습니다(그 사본의 분류는 `items`·`skipped` 에 그대로 남습니다). 이미 원문인 글의 번역은 검토 값으로 덮어쓰지 않습니다(그건 `patch` 의 일).
+    - 보고: 검토 값을 쓴 글은 `items`·`changed`·`failed` 에 `source: "reviewed"` 가 붙고, `items` 에는 검사 결과(`review_check`: `ok` 또는 사유)도 남습니다. `reviewed.checks` 에 대상마다의 검사 결과(실행이면 처리 결과 `result`), `reviewed.totals` 에 검토 값 수·대상 수·검사 통과/걸림·반영 수·적용하지 않은 필드·쓰지 않은 검토 값 수가 남습니다. 미리보기도 GCS 에 쓰지 않고 Gemini 도 부르지 않은 채 검사까지 해 보므로, 검토 값을 쓸 글·검사에 걸릴 글과 사유·쓰지 않을 검토 값을 미리 확인할 수 있습니다(미리보기에서 걸린 글은 종료 코드에 반영하지 않고, 그 글의 사용자별 파일은 `waiting_agg` 로 셉니다).
+
+    ```json
+    [
+      {"url": "https://x.com/semi_journal_jp/status/1", "translated_text": "보쉬의 …", "note": "번역만 글"},
+      {"url": "https://x.com/semi_journal_jp/status/2", "translated_text": "…", "title": "…", "summary": "…"}
+    ]
+    ```
 - **백업**: 처음 덮어쓰기 전에 원본을 `gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json` 으로 복사합니다. 이미 있으면 덮어쓰지 않으므로 어느 명령을 먼저 하든 이 배치를 하기 전 상태가 남습니다.
 - **롤백**: 해당 일자의 백업을 원래 위치로 복사합니다. 다섯 명령의 변경이 모두 되돌아가므로, 일부만 되돌리려면 복사한 뒤 남길 명령을 그 일자에 위 실행 순서대로 다시 실행합니다(`fix-korean` 이 항상 먼저, `resummarize` 는 대상 파일에서 그 일자의 줄만 남겨 그 뒤에, `patch` 는 수정 목록에서 그 일자의 항목만 남겨 맨 나중에. `resummarize` 를 다시 하면 값이 바뀌므로 그 글의 `patch` 수정 목록은 새 값에 맞게 다시 만들어야 합니다).
 

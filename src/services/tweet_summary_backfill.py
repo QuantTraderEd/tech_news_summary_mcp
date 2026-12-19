@@ -20,6 +20,8 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
                  사용자별 파일({user}_posts.json)은
                  같은 일자 누적 파일에 그 글의 원문이 들어간 뒤(또는 누적 파일에 그 글이 없을 때) text 만 바꿉니다.
                  백업은 summary_backfill 이 아니라 news_data_backup/source_restore/{yyyymmdd}/ 에 둡니다.
+                 --reviewed-file 로 사람이 검토한 값(JSON, 항목은 {"url", "translated_text", ["title"], ["summary"]})을 주면
+                 그 url 의 대상 글은 Gemini 대신 그 값을 씁니다. 같은 검사를 거치고, 걸리면 다시 시도하지 않고 실패로 남깁니다.
 
 요약은 일일 배치와 같은 tweet_summarizer.process_posts() 로 합니다. 프롬프트와 길이 기준은 이 파일에 두지 않습니다.
 
@@ -1830,6 +1832,19 @@ ITEM_FAILED = "failed"
 ITEM_NOT_UPLOADED = "not_uploaded"            # 글은 만들었지만 그 파일을 올리지 못함 (conflict, verify_failed)
 ITEM_PENDING = "pending"                      # 중단돼 처리하지 않음
 
+# --- 사람이 검토한 값 (--reviewed-file) ---
+# 검토 값 파일 항목에서 읽는 키 (url 과 translated_text 는 필수, 그 밖의 키는 무시한다)
+REVIEWED_KEYS = ("url",) + SUMMARY_FIELDS
+# 실행 보고서 items·changed·failed 의 source (검토 값을 쓴 글)
+REVIEWED_SOURCE = "reviewed"
+# 검토 값의 검사 결과 (items 의 review_check). 걸리면 실패 사유(non_korean, mixed_script, japanese_leftover,
+# check_failed, reviewed_incomplete)를 쓴다
+REVIEW_CHECK_OK = "ok"
+REASON_REVIEWED_INCOMPLETE = "reviewed_incomplete"    # 원문에서 만들 필드(planned_summary_fields) 중 검토 값에 없는 것이 있음
+# 쓰지 않은 검토 값의 사유. 이 밖에는 누적 파일에서의 분류(already_source, whitespace_only)나 건너뛴 사유(no_kana 등)를 쓴다
+REVIEW_UNUSED_NOT_IN_SOURCE = "not_in_source"         # 입력 폴더(--usernames 로 거른 뒤)에 없는 url
+REVIEW_UNUSED_NOT_IN_AGG = "not_found_in_agg"         # 범위 안의 누적 파일에 없는 url
+
 # 가나: 히라가나(ぁ~ゖ), 가타카나(ァ~ヺ), 가타카나 음성 확장, 반각 가타카나. 장음 부호·가운뎃점 같은 부호는 세지 않는다
 _KANA_LETTER_PATTERN = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u31f0-\u31ff\uff66-\uff9d]")
 # 공백류로 보는 문자: str.isspace() 인 문자와 폭 없는 문자(ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM)
@@ -1977,6 +1992,56 @@ def load_source_dir(source_dir: str, usernames=None) -> SourceIndex:
     if index.posts == 0:
         raise ValueError(f"읽은 글이 없습니다 ({source_dir}, 계정 {sorted(wanted) if wanted else '전체'})")
     return index
+
+
+# --- 검토 값 파일 (--reviewed-file) ---
+
+def parse_reviewed(items) -> dict:
+    """
+    검토 값 파일(JSON 에서 읽은 값)을 확인해 {url: {요약 필드 이름: 값}} 으로 돌려줍니다. 파일 순서 그대로입니다.
+    항목은 {"url", "translated_text", ["title"], ["summary"]} 객체입니다. url·translated_text 는 비어 있지 않은 문자열이어야 하고,
+    title·summary 는 있으면 문자열이어야 합니다. (어느 필드를 쓸지는 글마다 정한다: restore_post_from_reviewed)
+    그 밖의 키(note 등)는 무시합니다.
+    :raise ValueError: 목록이 아니거나 비었음, 항목이 객체가 아님, url·translated_text 가 없거나 비었음,
+                       값이 문자열이 아님, 같은 url 이 두 번 나옴
+    """
+    if not isinstance(items, list):
+        raise ValueError("검토 값 파일은 JSON 배열이어야 합니다")
+    if not items:
+        raise ValueError("검토 값 파일이 비어 있습니다")
+    reviewed, first_seen = {}, {}
+    for item_no, item in enumerate(items, start=1):
+        where = f"{item_no}번째 항목"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}이 객체가 아닙니다")
+        for key in REVIEWED_KEYS:
+            if key in item and not isinstance(item[key], str):
+                raise ValueError(f"{where}의 {key} 가 문자열이 아닙니다")
+        for key in ("url", "translated_text"):
+            if key not in item:
+                raise ValueError(f"{where}에 {key} 가 없습니다")
+            if not item[key]:
+                raise ValueError(f"{where}의 {key} 가 비어 있습니다")
+        review_url = item["url"]
+        if review_url in first_seen:
+            raise ValueError(f"{first_seen[review_url]}번째 항목과 {item_no}번째 항목의 url 이 같습니다: {review_url}")
+        first_seen[review_url] = item_no
+        reviewed[review_url] = {name: item[name] for name in SUMMARY_FIELDS if name in item}
+    return reviewed
+
+
+def read_reviewed_file(path: str) -> dict:
+    """
+    검토 값 파일(UTF-8 JSON)을 읽어 parse_reviewed 결과를 돌려줍니다.
+    :raise OSError: 파일을 읽지 못함
+    :raise ValueError: JSON 형식 오류, UTF-8 이 아님, parse_reviewed 의 형식 오류
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        try:
+            items = json.load(f)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"JSON 형식 오류: {e}") from e
+    return parse_reviewed(items)
 
 
 # --- GCS 입출력 ---
@@ -2205,17 +2270,67 @@ def restore_post(stored: dict, source: str, stats) -> tuple:
     return new_post, attempts, None, None, None, values
 
 
+@dataclass
+class ReviewedRestore:
+    """검토 값으로 만든 글 1건의 결과 (restore_post_from_reviewed)"""
+    new_post: dict = None                               # 검사를 통과한 새 글. 걸렸으면 None
+    reason: str = None                                  # 걸린 사유 (통과했으면 None)
+    values: dict = field(default_factory=dict)          # 쓰는(걸렸으면 쓰려던) 요약 필드 값
+    unapplied: list = field(default_factory=list)       # 파일에 있지만 적용하지 않은 필드 (번역만 글의 title·summary)
+    detail: dict = field(default_factory=dict)          # 걸린 곳 {"missing_fields" | "non_korean" | "mixed_script" |
+                                                        #          "japanese_leftover" | "detail": ...}
+
+
+def restore_post_from_reviewed(stored: dict, source: str, reviewed: dict, planned: list) -> ReviewedRestore:
+    """
+    저장된 글(stored)의 text 를 원문(source)으로 바꾸고, Gemini 대신 사람이 검토한 값(reviewed)을 쓴 새 글을 만듭니다.
+    stored 는 바꾸지 않고 Gemini 도 부르지 않습니다. 쓰는 필드는 restore_post 와 같은 규칙이다.
+      - planned(원문으로 요약할 때 만들 필드, planned_summary_fields)만 검토 값으로 바꾼다. 하나라도 없으면 reviewed_incomplete
+        (모두 다시 글에 title·summary 가 없는 경우. Gemini 로 대신 만들지 않는다)
+      - planned 에 없는 필드(번역만 글의 title·summary)는 파일에 있어도 적용하지 않고 unapplied 로 돌려준다
+    검사는 restore_post 와 같다: 한국어가 아님 -> 다른 문자가 섞임(원문과 대조) -> 일본어가 남음 순서로 보고,
+    마지막으로 check_only_source_restored 로 글 단위 검사를 한다. 걸리면 다시 시도하지 않는다.
+    """
+    values = {name: reviewed[name] for name in planned if name in reviewed}
+    unapplied = [name for name in SUMMARY_FIELDS if name in reviewed and name not in planned]
+    missing = [name for name in planned if name not in reviewed]
+    if missing:
+        return ReviewedRestore(reason=REASON_REVIEWED_INCOMPLETE, values=values, unapplied=unapplied,
+                               detail={"missing_fields": missing})
+    checked = {"text": source, **values}       # resummarize_post 가 검사하는 결과와 같은 모양 (원문 + 만든 필드)
+    bad_fields = non_korean_fields(checked)
+    if bad_fields:
+        return ReviewedRestore(reason=REASON_NON_KOREAN, values=values, unapplied=unapplied,
+                               detail={"non_korean": bad_fields})
+    mixed = mixed_script_fields(checked)
+    if mixed:
+        return ReviewedRestore(reason=REASON_MIXED_SCRIPT, values=values, unapplied=unapplied,
+                               detail={"mixed_script": mixed})
+    japanese = japanese_leftover_fields(checked)
+    if japanese:
+        return ReviewedRestore(reason=REASON_JAPANESE_LEFTOVER, values=values, unapplied=unapplied,
+                               detail={"japanese_leftover": japanese})
+    new_post = build_restored_post(stored, source, values)
+    ok, check_reason = check_only_source_restored([stored], [new_post], {0: source})
+    if not ok:
+        return ReviewedRestore(reason=REASON_CHECK_FAILED, values=values, unapplied=unapplied,
+                               detail={"detail": check_reason})
+    return ReviewedRestore(new_post=new_post, values=values, unapplied=unapplied)
+
+
 # --- 일자 1개 ---
 
 class _RestoreContext:
     """run_restore_source 의 실행 상태 (일자를 넘어 쌓는 값)"""
 
-    def __init__(self, store, source: SourceIndex, execute: bool, summary: RunSummary, rules: StopRules):
+    def __init__(self, store, source: SourceIndex, execute: bool, summary: RunSummary, rules: StopRules,
+                 reviewed: dict = None):
         self.store = store
         self.source = source
         self.execute = execute
         self.summary = summary
         self.rules = rules
+        self.reviewed = reviewed or {}   # url -> 검토 값 (--reviewed-file, parse_reviewed)
         self.totals = Counter()
         self.problems = {}          # url -> (사유 또는 None, 만들 필드) 캐시
         self.agg_dates = {}         # url -> 누적 파일에서 찾은 일자 목록
@@ -2275,6 +2390,7 @@ def _restore_agg(ctx: _RestoreContext, ymd: str, agg, row: dict) -> dict:
     url_counts = Counter(post.get("url") for post in posts)
     states = {}
     targets = []     # (인덱스, url, item)
+    reviews = {}     # 인덱스 -> ReviewedRestore (검토 값을 쓰는 대상. 미리보기에서도 검사까지 해 본다)
     for index, post in enumerate(posts):
         post_url = post.get("url")
         if not ctx.source.has_url(post_url):
@@ -2297,14 +2413,35 @@ def _restore_agg(ctx: _RestoreContext, ymd: str, agg, row: dict) -> dict:
         long = "title" in planned
         item["class"] = CLASS_TARGET_LONG if long else CLASS_TARGET_SHORT
         row[item["class"]] += 1
-        calls = 0 if post_url in ctx.planned_urls else len(planned)    # 앞 일자의 값을 다시 쓰면 호출하지 않는다
-        ctx.planned_urls.add(post_url)
+        if post_url in ctx.reviewed:
+            # 검토 값을 쓰는 글: Gemini 를 부르지 않는다. 같은 글이 다른 일자 폴더에 있어도 그 폴더의 글로 다시 검사한다
+            review = restore_post_from_reviewed(post, ctx.source.texts[post_url], ctx.reviewed[post_url], planned)
+            reviews[index] = review
+            item["source"] = REVIEWED_SOURCE
+            item["review_check"] = review.reason or REVIEW_CHECK_OK
+            if review.reason:
+                item["review_detail"] = review.detail
+            if review.unapplied:
+                item["unapplied_fields"] = review.unapplied
+            calls = 0
+        else:
+            calls = 0 if post_url in ctx.planned_urls else len(planned)    # 앞 일자의 값을 다시 쓰면 호출하지 않는다
+            ctx.planned_urls.add(post_url)
         row["expected_calls"] += calls
-        states[post_url] = "target"
+        # 검토 값이 검사에 걸리면 반영되지 않으므로 미리보기에서도 사용자별 파일은 누적 파일을 기다리는 것으로 센다
+        states[post_url] = "blocked" if index in reviews and reviews[index].reason else "target"
         targets.append((index, post_url, item))
-        logger.info(f"[{ymd}] 대상 ({'원문에서 번역·제목·요약' if long else '원문에서 번역만, 제목·요약 유지'}): {post_url} "
-                    f"(저장된 길이 {item['stored_len']} -> 원문 {item['source_len']}, 예상 Gemini 호출 {calls}회"
-                    + (", 앞 일자의 값을 다시 씀" if not calls else "") + ")")
+        if index in reviews:
+            review = reviews[index]
+            logger.info(f"[{ymd}] 대상 ({'원문 + 검토한 번역·제목·요약' if long else '원문 + 검토한 번역만, 제목·요약 유지'}): "
+                        f"{post_url} (저장된 길이 {item['stored_len']} -> 원문 {item['source_len']}, Gemini 호출 없음)"
+                        + (f", 적용하지 않는 검토 값: {', '.join(review.unapplied)}" if review.unapplied else ""))
+            if review.reason:
+                logger.warning(f"[{ymd}] 검토 값이 검사에 걸려 쓸 수 없습니다 ({review.reason}): {post_url} - {review.detail}")
+        else:
+            logger.info(f"[{ymd}] 대상 ({'원문에서 번역·제목·요약' if long else '원문에서 번역만, 제목·요약 유지'}): {post_url} "
+                        f"(저장된 길이 {item['stored_len']} -> 원문 {item['source_len']}, 예상 Gemini 호출 {calls}회"
+                        + (", 앞 일자의 값을 다시 씀" if not calls else "") + ")")
 
     if not targets or not execute:
         if targets:
@@ -2322,10 +2459,15 @@ def _restore_agg(ctx: _RestoreContext, ymd: str, agg, row: dict) -> dict:
         source = ctx.source.texts[post_url]
         stats = Counter()
         new_post, reused = None, False
-        if post_url in ctx.generated:
+        review = reviews.get(index)
+        if review is None and post_url in ctx.generated:
             new_post = build_restored_post(stored, source, ctx.generated[post_url])
             reused, _ = check_only_source_restored([stored], [new_post], {0: source})
-        if reused:
+        if review is not None:
+            # 검토 값: 분류할 때 거친 검사 결과를 그대로 쓴다 (Gemini 를 부르지 않고, 걸렸으면 다시 시도하지 않는다)
+            new_post, attempts, reason, values = review.new_post, 0, review.reason, review.values
+            rejected = dict(values) if reason else None
+        elif reused:
             attempts, reason, values = 0, None, ctx.generated[post_url]
             logger.info(f"[{ymd}] 앞 일자에서 원문으로 만든 값을 다시 씁니다: {post_url}")
         else:
@@ -2340,18 +2482,26 @@ def _restore_agg(ctx: _RestoreContext, ymd: str, agg, row: dict) -> dict:
                       "old": summary_values(stored)}
             if rejected is not None:
                 failed["rejected"] = rejected
-            if reason == REASON_MIXED_SCRIPT and mixed:
+            if review is not None:
+                failed["source"] = REVIEWED_SOURCE
+                failed.update(review.detail)             # 빠진 필드 또는 걸린 곳 (실행 보고서)
+            elif reason == REASON_MIXED_SCRIPT and mixed:
                 failed["mixed_script"] = mixed
             elif reason == REASON_JAPANESE_LEFTOVER and mixed:
                 failed["japanese_leftover"] = mixed      # 어떤 조각이 걸렸는지 (실행 보고서)
             summary.failed.append(failed)
             states[post_url] = "blocked"
+            if review is not None:
+                # Gemini 실패가 아니므로 중단 규칙(연속 실패·쿨다운)에 넣지 않는다
+                logger.warning(f"[{ymd}] 검토 값이 검사에 걸려 text 도 바꾸지 않습니다 ({reason}): {post_url}")
+                continue
             logger.warning(f"[{ymd}] 다시 요약하지 못해 text 도 바꾸지 않습니다 ({reason}): {post_url}")
             if ctx.rules.record_failure():
                 break
             continue
         ctx.rules.record_success(stats["gemini_calls"])
-        ctx.generated.setdefault(post_url, values)
+        if review is None:
+            ctx.generated.setdefault(post_url, values)
         replaced = list(values)
         updated[index] = new_post
         changed[index] = source
@@ -2361,8 +2511,13 @@ def _restore_agg(ctx: _RestoreContext, ymd: str, agg, row: dict) -> dict:
                         "old": summary_values(stored), "new": summary_values(new_post)}
         if reused:
             item["reused"] = changed_item["reused"] = True
+        if review is not None:
+            changed_item["source"] = REVIEWED_SOURCE
+            if review.unapplied:
+                changed_item["unapplied_fields"] = review.unapplied
         changed_items.append(changed_item)
-        logger.info(f"[{ymd}] 원문으로 바꿈 (시도 {attempts}회, {', '.join(replaced)}): {post_url}")
+        logger.info(f"[{ymd}] 원문으로 바꿈 ({'검토 값' if review is not None else f'시도 {attempts}회'}, "
+                    f"{', '.join(replaced)}): {post_url}")
 
     for index, post_url, item in targets:
         if index not in done:
@@ -2484,10 +2639,82 @@ def _restore_user_file(ctx: _RestoreContext, ymd: str, username: str, user_file:
         summary.verify_failed_dates.append(ymd)
 
 
+def build_reviewed_report(ctx: _RestoreContext) -> dict:
+    """
+    (--reviewed-file) 실행 보고서의 reviewed 값. 누적 파일의 글별 분류(summary.items)에서 만든다.
+      checks: 검토 값을 쓴 대상(일자 폴더마다) {"date", "url", "class", "check", [걸린 곳], ["unapplied_fields"], ["result"]}
+              check 는 "ok" 또는 실패 사유. result 는 --execute 일 때 글별 처리 결과
+      unapplied_fields: 파일에 있지만 적용하지 않은 필드 {"date", "url", "fields"} (번역만 글의 title·summary)
+      unused: 대상이 아니라 쓰지 않은 검토 값 {"url", "reason", ["dates"]}. 사유는 not_in_source, not_found_in_agg,
+              또는 누적 파일에서의 분류(already_source, whitespace_only)·건너뛴 사유(no_kana 등). 일자 폴더마다 사유가 다르면 사유마다 하나
+              어느 일자 폴더에서도 쓰이지 않은 검토 값만 넣는다. 한 폴더에서라도 쓰인 url 은 다른 폴더의 사본(이미 원문 등)을 넣지 않는다(그 분류는 items 에 남음)
+      totals: 검토 값 수(entries), 대상 url 수(target_urls), 대상 수(targets, 일자 폴더마다), 검사 통과·걸림, 반영한 수(restored),
+              적용하지 않은 필드가 있는 대상 수(unapplied), 쓰지 않은 검토 값 수(unused, url 수)
+    """
+    agg_items = [item for item in ctx.summary.items if item["file"] == AGG_FILE_NAME]
+    used_items = [item for item in agg_items if item.get("source") == REVIEWED_SOURCE]
+    used_urls = {item["url"] for item in used_items}
+    checks, unapplied = [], []
+    for item in used_items:
+        check = {"date": item["date"], "url": item["url"], "class": item["class"], "check": item["review_check"]}
+        check.update(item.get("review_detail", {}))
+        if item.get("unapplied_fields"):
+            check["unapplied_fields"] = item["unapplied_fields"]
+            unapplied.append({"date": item["date"], "url": item["url"], "fields": item["unapplied_fields"]})
+        if "result" in item:
+            check["result"] = item["result"]
+        checks.append(check)
+    unused = []
+    for review_url in ctx.reviewed:
+        if review_url in used_urls:
+            continue
+        if not ctx.source.has_url(review_url):
+            unused.append({"url": review_url, "reason": REVIEW_UNUSED_NOT_IN_SOURCE})
+            continue
+        by_reason = {}
+        for item in agg_items:
+            if item["url"] == review_url:
+                reason = item.get("reason") if item.get("class") == CLASS_SKIPPED else item.get("class")
+                by_reason.setdefault(reason, []).append(item["date"])
+        if not by_reason:
+            unused.append({"url": review_url, "reason": REVIEW_UNUSED_NOT_IN_AGG})
+        for reason, found_dates in by_reason.items():
+            unused.append({"url": review_url, "reason": reason, "dates": found_dates})
+    totals = {"entries": len(ctx.reviewed), "target_urls": len(used_urls), "targets": len(used_items),
+              "check_ok": sum(1 for item in used_items if item["review_check"] == REVIEW_CHECK_OK),
+              "check_failed": sum(1 for item in used_items if item["review_check"] != REVIEW_CHECK_OK),
+              "restored": sum(1 for item in used_items if item.get("result") == ITEM_RESTORED),
+              "unapplied": len(unapplied), "unused": len({entry["url"] for entry in unused})}
+    return {"totals": totals, "checks": checks, "unapplied_fields": unapplied, "unused": unused}
+
+
+def log_reviewed_report(report: dict, execute: bool):
+    """(--reviewed-file) 실행 끝의 검토 값 요약 로그"""
+    totals = report["totals"]
+    logger.info(f"  검토 값: {totals['entries']}개 중 대상 url {totals['target_urls']}개(일자 폴더마다 {totals['targets']}건), "
+                f"검사 통과 {totals['check_ok']}건, 검사에 걸림 {totals['check_failed']}건"
+                + (f", 반영 {totals['restored']}건" if execute else "")
+                + f", 적용하지 않은 필드가 있는 글 {totals['unapplied']}건, 쓰지 않은 검토 값 {totals['unused']}개")
+    for check in report["checks"]:
+        if check["check"] != REVIEW_CHECK_OK:
+            detail = {key: value for key, value in check.items()
+                      if key not in ("date", "url", "class", "check", "unapplied_fields", "result")}
+            logger.warning(f"  검토 값이 검사에 걸림 [{check['date']}] {check['url']} ({check['check']}): {detail}")
+    for entry in report["unapplied_fields"]:
+        logger.info(f"  적용하지 않은 검토 값 필드 [{entry['date']}] {entry['url']}: {', '.join(entry['fields'])}")
+    for entry in report["unused"]:
+        logger.warning(f"  쓰지 않은 검토 값 {entry['url']} ({entry['reason']}"
+                       + (f", {entry['dates']}" if entry.get("dates") else "") + ")")
+
+
 def run_restore_source(store, source: SourceIndex, start_ymd: str = None, end_ymd: str = None, execute: bool = False,
-                       stop_requested=lambda: False, summary: RunSummary = None, today: dt.date = None) -> RunSummary:
+                       stop_requested=lambda: False, summary: RunSummary = None, today: dt.date = None,
+                       reviewed: dict = None) -> RunSummary:
     """
     재수집한 원문(source)으로 GCS 에 저장된 글의 text 를 바꾸고, 원문에서 다시 요약합니다.
+    - reviewed(--reviewed-file, parse_reviewed)에 url 이 있는 대상 글은 Gemini 대신 검토 값을 쓴다(restore_post_from_reviewed).
+      같은 품질 검사·반영 전 검사를 거치고, 걸리면 다시 시도하지 않고 실패로 남긴다(text 도 그대로).
+      대상이 아닌 글(이미 원문, 범위·계정 밖 등)에는 쓰지 않고 실행 보고서의 reviewed.unused 에 남긴다. None 이면 기존 동작 그대로.
     - 범위 안의 모든 일자 폴더(UTC 오늘·어제 제외)를 오래된 순으로 보고, url 로 찾은 글을 그 글이 든 모든 폴더에서 바꾼다.
     - 일자마다 누적 파일을 먼저 처리하고 반영한 뒤, 사용자별 파일을 처리한다.
       누적 파일: 원문이 제목·요약 대상이면 번역·제목·요약을, 아니면 번역만 원문에서 다시 만든다(제목·요약은 그대로).
@@ -2500,7 +2727,7 @@ def run_restore_source(store, source: SourceIndex, start_ymd: str = None, end_ym
     """
     summary = summary if summary is not None else RunSummary()
     rules = StopRules(summary, stop_requested)
-    ctx = _RestoreContext(store, source, execute, summary, rules)
+    ctx = _RestoreContext(store, source, execute, summary, rules, reviewed)
     user_dates = {username: set(store.list_user_posts_dates(username)) for username in source.usernames}
     all_dates = set(store.list_agg_dates()).union(*user_dates.values())
     dates = select_dates(all_dates, start_ymd, end_ymd, today=today)
@@ -2508,6 +2735,8 @@ def run_restore_source(store, source: SourceIndex, start_ymd: str = None, end_ym
                 f"(파일 {source.files}개, 글 {source.posts}건, url {len(source.texts) + len(source.conflicts)}개, "
                 f"원문이 엇갈린 url {len(source.conflicts)}개), 계정 {source.usernames}, "
                 f"대상 일자 {len(dates)}개 {dates[0] + '~' + dates[-1] if dates else ''}")
+    if reviewed is not None:
+        logger.info(f"검토 값 {len(reviewed)}개: 이 url 의 대상 글은 Gemini 대신 검토 값을 씁니다 (같은 검사를 거침)")
     for post_url, files in source.conflicts.items():
         logger.warning(f"입력 폴더에 원문이 서로 다른 같은 url 이 있어 바꾸지 않습니다: {post_url} ({files})")
 
@@ -2576,6 +2805,8 @@ def run_restore_source(store, source: SourceIndex, start_ymd: str = None, end_ym
         "multi_date_urls": multi_dates,
         "not_found": not_found,
     }
+    if reviewed is not None:
+        summary.report_extra["reviewed"] = build_reviewed_report(ctx)
 
     finish_summary(summary)
     totals = sum_date_rows(summary.dates)
@@ -2597,6 +2828,8 @@ def run_restore_source(store, source: SourceIndex, start_ymd: str = None, end_ym
                 f"누적 파일 두 곳 이상 {len(multi_dates)}개, 범위 안에서 찾지 못함 {len(not_found)}개")
     if skipped_counts:
         logger.warning(f"  사유가 있어 바꾸지 않은 글: {dict(skipped_counts)}")
+    if reviewed is not None:
+        log_reviewed_report(summary.report_extra["reviewed"], execute)
     for item in summary.failed:
         logger.warning(f"  처리하지 못한 대상 [{item['date']}] {item['url']} ({item['reason']})")
     if summary.pending:
@@ -2658,6 +2891,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="재수집 결과 폴더 ({yyyymmdd}/{user}_posts.json, 8자리 일자 이름이 아닌 폴더는 무시)")
     p_restore.add_argument("--usernames", type=_usernames_arg, default=None,
                            help="쉼표로 구분한 계정 (기본: 입력 폴더에 있는 계정 전부)")
+    p_restore.add_argument("--reviewed-file", default=None,
+                           help='사람이 검토한 값 파일 (UTF-8 JSON 배열, 항목은 {"url", "translated_text", ["title"], ["summary"]}). '
+                                "이 url 의 대상 글은 Gemini 대신 이 값을 쓴다 (같은 검사를 거침)")
     return parser
 
 
@@ -2712,6 +2948,8 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
         report["planned"] = summary.planned
     elif args.command == "restore-source":
         report["source_dir"] = args.source_dir
+        if getattr(args, "reviewed_file", None) is not None:
+            report["reviewed_file"] = args.reviewed_file
         report["pending"] = summary.pending
         report["skipped"] = summary.skipped
         report.update(summary.report_extra)
@@ -2731,6 +2969,7 @@ def main(argv=None, store=None) -> int:
     if getattr(args, "start_ymd", None) and getattr(args, "end_ymd", None) and args.start_ymd > args.end_ymd:
         parser.error("--start-ymd 가 --end-ymd 보다 늦습니다.")
     targets = None
+    reviewed = None      # (restore-source --reviewed-file) parse_reviewed 결과
     if args.command == "resummarize":
         # 대상 파일 오류는 인자 오류로 거부한다 (저장소를 만들기 전)
         try:
@@ -2749,6 +2988,12 @@ def main(argv=None, store=None) -> int:
             targets = load_source_dir(args.source_dir, args.usernames)
         except (OSError, ValueError) as e:
             parser.error(f"입력 폴더를 읽지 못했습니다 ({args.source_dir}): {e}")
+        # 검토 값 파일 오류도 인자 오류로 거부한다 (저장소를 만들기 전)
+        if args.reviewed_file is not None:
+            try:
+                reviewed = read_reviewed_file(args.reviewed_file)
+            except (OSError, ValueError) as e:
+                parser.error(f"검토 값 파일을 읽지 못했습니다 ({args.reviewed_file}): {e}")
 
     logger.info(f"==== tweet_summary_backfill {args.command} ({'실행' if args.execute else '미리보기'}) ====")
     logger.info(f"args => {vars(args)}")
@@ -2781,7 +3026,7 @@ def main(argv=None, store=None) -> int:
                 run_resummarize(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
             elif args.command == "restore-source":
                 run_restore_source(store, targets, args.start_ymd, args.end_ymd, execute=args.execute,
-                                   stop_requested=stop_requested, summary=summary)
+                                   stop_requested=stop_requested, summary=summary, reviewed=reviewed)
             else:
                 run_patch(store, targets, execute=args.execute, stop_requested=stop_requested, summary=summary)
         finally:
