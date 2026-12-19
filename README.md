@@ -227,7 +227,7 @@ mkdir -p data/tweet_history_import_20261212 && tar xzf ~/tweet_history_mac_20261
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_history_import.py -q`
 
 ## X 글 원문을 로그인 없이 받기 (수동 실행)
-X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API(`https://api.fxtwitter.com/2/status/<글 id>`)로 글을 받아 `restore-source` 의 입력 폴더 형식(`{yyyymmdd}/{user}_posts.json`)으로 저장합니다. **X(x.com)에 접속하지 않고, 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다**(`config.json` 도 읽지 않음). 과거 일자 재적재에 쿠키 로그인을 쓰지 않기로 해(2026-12-19) 만든 경로입니다. 검토 문서: `doc/analysis/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md`
+X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API(`https://api.fxtwitter.com/2/status/<글 id>`)로 글을 받아 `restore-source` 의 입력 폴더 형식(`{yyyymmdd}/{user}_posts.json`)으로 저장합니다. **`by-url`·`by-profile` 은 X(x.com)에 접속하지 않고, `verify-screen` 만 로그인하지 않은 브라우저로 X 글 화면을 엽니다. 세 하위 명령 모두 로그인·쿠키 파일을 쓰지 않고 GCS 에 쓰지 않습니다**(`config.json` 도 읽지 않음). 과거 일자 재적재에 쿠키 로그인을 쓰지 않기로 해(2026-12-19) 만든 경로입니다. 검토 문서: `doc/analysis/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md`
 
 ```bash
 ./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls.txt --out-dir data/tweet_source_fetch/out             # 미리보기 (요청·쓰기 없음)
@@ -260,7 +260,7 @@ X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_source_fetch.py -q` (실제로 요청하지 않습니다. `restore-source` 입력 읽기 확인 테스트는 `config.json` 이 없으면 건너뜁니다)
 
 ### 계정 글 목록으로 기간 글 받기 (`by-profile`)
-URL 을 모르는 과거 글(예: GCS 에 없는 기간)을 받으려고, FxTwitter 계정 글 목록(`https://api.fxtwitter.com/2/profile/<계정>/statuses?with_replies=1`)을 `cursor.bottom` 으로 넘겨 가며 지정 기간(UTC)의 본인 글을 `by-url` 과 같은 형식으로 저장합니다. `by-url` 과 같이 X 접속·로그인·쿠키·GCS 쓰기가 없고, 요청에는 쿼리 `with_replies=1`(없으면 HTTP 500)과 2쪽부터의 `cursor` 만 붙입니다. 빠짐없이 받은 날만 과거 일자 수집기 상태 파일 형식으로 적어, 과거 일자 수집기의 로그인 없는 업로드 경로(다음 단계)가 그 날만 올릴 수 있게 합니다. 개발 계획서: `doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md`
+URL 을 모르는 과거 글(예: GCS 에 없는 기간)을 받으려고, FxTwitter 계정 글 목록(`https://api.fxtwitter.com/2/profile/<계정>/statuses?with_replies=1`)을 `cursor.bottom` 으로 넘겨 가며 지정 기간(UTC)의 본인 글을 `by-url` 과 같은 형식으로 저장합니다. `by-url` 과 같이 X 접속·로그인·쿠키·GCS 쓰기가 없고, 요청에는 쿼리 `with_replies=1`(없으면 HTTP 500)과 2쪽부터의 `cursor` 만 붙입니다. 빠짐없이 받은 날만 과거 일자 수집기 상태 파일 형식으로 적어, 과거 일자 수집기의 로그인 없는 업로드(`tweet_scrapper_history.py --upload-only --work-dir <출력 폴더>`, 위 "로그인 없는 업로드")가 그 날만 올릴 수 있게 합니다. 개발 계획서: `doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md`
 
 ```bash
 OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
@@ -307,8 +307,8 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
 | `--source-dir` | 필수 | 저장 본문을 찾을 `by-url`·`by-profile` 출력 폴더. 없는 폴더는 인자 오류입니다. 보고서와 `--save-html` 화면을 이 폴더 안에 씁니다. |
 | `--execute` | 없음 | 화면을 열어 대조합니다. 없으면 미리보기(브라우저를 띄우지 않고 아무것도 쓰지 않음. 표본별로 저장 본문을 찾았는지, 답글이라 건너뛸지, 지금이 배치 시간대인지를 로그로만 보여 줌, 종료 코드 0)입니다. |
 | `--lang` | `en-US` | 브라우저 언어(`--lang`, `intl.accept_languages`). 언어 코드 형식(예: `ko-KR`)이 아니면 인자 오류입니다. |
-| `--delay-min`, `--delay-max` | 20초, 30초 | 화면 사이 무작위 대기. `--delay-min` 은 20초보다 작게 줄 수 없습니다. 첫 화면 전에는 기다리지 않습니다. |
-| `--save-html` | 없음 | 연 화면을 `{source-dir}/screens/{글 id}.html` 로 저장합니다(사람이 볼 때. 글 본문이 들어 있음). |
+| `--delay-min`, `--delay-max` | 20초, 30초 | 화면 사이 무작위 대기. `--delay-min` 은 20초보다 작게 줄 수 없고 `--delay-max` 는 3600초(실수로 몇 시간·며칠을 자는 실행 방지)보다 크게 줄 수 없습니다. 두 값은 유한한 수여야 하며(`nan`·`inf` 불가) 어기면 미리보기에서도 인자 오류(종료 코드 2)로 화면을 열기 전에 끝납니다. 첫 화면 전에는 기다리지 않습니다. |
+| `--save-html` | 없음 | 연 화면을 `{source-dir}/screens/{글 id}.html` 로 저장합니다(사람이 볼 때. 글 본문이 들어 있음). UTF-8 로 쓸 수 없는 글자는 `\ud800` 같은 표기로 바꿔 저장하고, 저장에 실패하면 경고만 남기고 대조는 계속합니다(보고서 `saved_html` 은 저장에 성공했을 때만 경로가 적힘). |
 
 - **표본 읽기**: 글 id 로 계산한 UTC 날짜 폴더의 `{user}_posts.json` 에서 같은 id 의 글을 찾습니다(파일 이름의 계정은 대소문자 무시. `by-url` 은 응답 표기, `by-profile` 은 `--user` 표기로 쓰기 때문). 답글 여부는 `raw/{글 id}.json` 또는 `profile/*/pages/*.json` 의 `replying_to` 로 판정합니다(원본이 없으면 모름으로 두고 엽니다). 저장 글이 없으면 `not_in_source`, 답글이면 `skipped_reply` 로 화면을 열지 않습니다(답글 화면은 원글이 위에 나와 이 규칙으로 대조할 수 없음).
 - **화면 읽기 규칙**(2026-12-19 에 로그인 없이 연 화면 HTML 7건으로 정함): 본문은 `<html>` 을 뺀 첫 `lang` 속성 요소의 글자(`<br>` 은 줄바꿈), 사진은 본문 요소 뒤부터 본문의 부모가 닫히거나 다음 `lang` 요소·인용 글 틀이 열리는 곳까지의 `pbs.twimg.com/media/` 이미지입니다. 사진·동영상이 없으면 본문 끝 링크(카드로 보이는 링크)를 지우고, `…` 로 끝나는 링크 표시는 `…` 앞에서 줄을 바꾸고, `U+200B` 와 끝 공백을 지워 저장 형식 본문과 글자 단위로 비교합니다. 사진은 키 목록(순서 포함)을 비교합니다. 저장 HTML 7건에서 FxTwitter 변환과 7/7, 정답이 있는 5건과 5/5, 사진 키 7/7 이 같았습니다.
@@ -351,6 +351,7 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
   ```bash
   .venv/bin/python -m pytest tests --ignore=tests/test_gemini_api_call.py -q
   ```
+- **외부 접속 안전장치** (`tests/conftest.py`): 테스트는 실제 네트워크(루프백 제외)·브라우저(selenium·chromedriver)·운영 GCS 접속과 프로젝트 `data/` 쓰기를 막은 채 돕니다. 막힌 시도가 있으면 그 테스트는 실패로 표시됩니다(예외는 `tests/test_gemini_api_call.py` 하나). 변이 검사처럼 테스트를 별도 프로세스로 돌릴 때도 `tests/conftest.py` 가 적용되게 pytest 로 돌립니다(테스트가 띄우는 자식 파이썬 프로세스에는 적용되지 않습니다).
 
 ## 프로젝트 구조
 
