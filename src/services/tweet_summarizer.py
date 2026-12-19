@@ -6,6 +6,7 @@ import traceback
 import json
 import math
 import re
+import threading
 import time
 import datetime as dt
 from collections import Counter
@@ -28,6 +29,7 @@ site.addsitedir(pjt_home_path)
 
 from src.services import gcs_upload_json
 from src.services import gcs_download_json
+from src.services import gemini_config
 from src.services import tweet_scrapper_post
 
 # 로깅 설정
@@ -40,36 +42,54 @@ logger.addHandler(stream_log)
 
 # --- 1. 설정 ---
 
-def load_api_key_from_config():
-    """
-    config.json 파일에서 API 키를 로드합니다.
-    """
-    config_path = os.path.join(pjt_home_path, 'config.json')
-    try:
-        with open(config_path, 'r', encoding='utf-8') as config_file:
-            config = json.load(config_file)
-            api_key = config.get("GEMINI_API_KEY")
-            if not api_key:
-                raise ValueError("config.json 파일에 'GEMINI_API_KEY'가 없거나 값이 비어있습니다.")
-            return api_key
-    except FileNotFoundError:
-        logger.error(f"오류: 설정 파일 '{config_path}'을(를) 찾을 수 없습니다.")
-        return None
-    except json.JSONDecodeError:
-        logger.error(f"오류: '{config_path}' 파일이 올바른 JSON 형식이 아닙니다.")
-        return None
-    except ValueError as e:
-        logger.error(e)
-        return None
+# Gemini API 클라이언트 (지연 초기화). import 시점에는 config.json 을 읽지 않고 클라이언트를 만들지 않는다.
+# 테스트에서 tweet_summarizer.client 를 직접 교체(monkeypatch / patch.object)하면 get_gemini_client() 가 그 대역을 반환한다.
+client = None
+_client_lock = threading.Lock()
+_managed_client = None      # get_gemini_client() 가 직접 생성해 캐싱한 인스턴스
+_managed_client_pid = None  # _managed_client 를 생성한 프로세스 PID (fork 뒤 워커에서 재초기화용)
 
-# API 키 설정
-api_key = load_api_key_from_config()
-if not api_key:
-    # 프로그램 종료
-    sys.exit(1)
 
-# Gemini API 클라이언트 생성
-client = genai.Client(api_key=api_key)
+def load_api_key_from_config(config_path: str = None) -> str:
+    """config.json 에서 GEMINI_API_KEY 를 읽습니다. 없거나 잘못되면 GeminiConfigError 를 올립니다."""
+    path = config_path if config_path is not None else os.path.join(
+        pjt_home_path, gemini_config.DEFAULT_CONFIG_FILENAME
+    )
+    return gemini_config.load_gemini_api_key(path, log=logger)
+
+
+def get_gemini_client():
+    """
+    Gemini API 클라이언트를 반환합니다. 최초 호출 시 config.json 을 읽어 생성하고 프로세스 내에서 재사용합니다.
+      - 외부(테스트 등)에서 module.client 를 직접 주입한 경우(cached is not _managed_client)에는 PID 와 무관하게 그대로 반환합니다.
+      - gunicorn --preload 등 fork 이후 자식 프로세스(PID 변경)에서는 부모에서 만든 _managed_client 를 재사용하지 않고 새로 만듭니다.
+      - 다중 스레드(FastAPI BackgroundTasks 등) 동시 첫 호출에서도 Lock 으로 한 번만 생성합니다.
+    """
+    global client, _managed_client, _managed_client_pid
+    current_pid = os.getpid()
+    cached = client
+    if cached is not None and (cached is not _managed_client or _managed_client_pid == current_pid):
+        return cached
+
+    with _client_lock:
+        cached = client
+        if cached is not None and (cached is not _managed_client or _managed_client_pid == current_pid):
+            return cached
+        api_key = load_api_key_from_config()
+        new_client = genai.Client(api_key=api_key)
+        client = new_client
+        _managed_client = new_client
+        _managed_client_pid = current_pid
+        return new_client
+
+
+def reset_gemini_client() -> None:
+    """캐싱된 Gemini 클라이언트를 초기화합니다 (테스트·재초기화용)."""
+    global client, _managed_client, _managed_client_pid
+    with _client_lock:
+        client = None
+        _managed_client = None
+        _managed_client_pid = None
 
 # 사용할 모델: Gemini 3.5 Flash Lite
 GEMINI_MODEL = 'gemini-3.5-flash-lite'
@@ -222,7 +242,7 @@ def _block_gemini_calls(reason: str):
     _gemini_blocked_until = time.monotonic() + GEMINI_COOLDOWN
     logger.error(f"{reason} -> 이후 {GEMINI_COOLDOWN:.0f}초 동안 Gemini API 호출을 건너뜁니다.")
 
-def call_gemini_api(prompt_text):
+def call_gemini_api(prompt_text, client=None):
     """
     주어진 프롬프트로 Gemini API를 호출하고 결과를 반환합니다. 실패하면 API_ERROR_TEXT 를 반환합니다.
 
@@ -246,6 +266,10 @@ def call_gemini_api(prompt_text):
         logger.warning("Gemini API 를 당분간 쓸 수 없는 상태라 호출을 건너뜁니다.")
         return API_ERROR_TEXT
 
+    # 설정 오류(GeminiConfigError)는 API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 올려
+    # 오류 문구가 누적 파일·GCS 에 저장되지 않게 한다.
+    active_client = client if client is not None else get_gemini_client()
+
     deadline = time.monotonic() + GEMINI_CALL_TIME_LIMIT
 
     for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
@@ -256,7 +280,7 @@ def call_gemini_api(prompt_text):
             return API_ERROR_TEXT
 
         try:
-            response = client.models.generate_content(
+            response = active_client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=prompt_text,
                 config=_gemini_request_config(timeout_ms),
@@ -372,7 +396,7 @@ def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER
     """프롬프트 끝에 붙는 원문 부분: --- 로 감싼 원문과 그 뒤의 언어 지시"""
     return f"\n\n---\n{original_text}\n---\n{reminder}"
 
-def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None):
+def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None):
     """
     JSON 파일을 읽고, 각 게시물을 처리한 후, summarized_posts 리스트에 추가
 
@@ -497,7 +521,10 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 reused_fields.append(field)
             else:
                 stats['gemini_calls'] += 1
-                post[field] = call_gemini_api(prompt_text)
+                if client is not None:
+                    post[field] = call_gemini_api(prompt_text, client=client)
+                else:
+                    post[field] = call_gemini_api(prompt_text)
 
         if reused_fields:
             if len(reused_fields) == len(field_prompts):
@@ -573,7 +600,7 @@ def save_summarized_posts_agg(summarized_posts: list, summarized_old_posts_agg: 
     return summarized_posts_agg
 
 # --- 3. 메인 로직 ---
-def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None):
+def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, client=None):
     """
     번역&요약 스크립트 메인 실행 함수
 
@@ -648,7 +675,10 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None):
             input_filename = os.path.join(pjt_home_path, 'data', f'{tweet_user}_posts.json')
             processed_cnt_before = len(summarized_posts)
 
-            process_posts(input_filename, summarized_posts, reuse_posts, summary_stats)
+            if client is not None:
+                process_posts(input_filename, summarized_posts, reuse_posts, summary_stats, client=client)
+            else:
+                process_posts(input_filename, summarized_posts, reuse_posts, summary_stats)
 
             # 사용자 한 명의 처리가 끝날 때마다 당일 누적 파일을 저장한다. (처리한 게시물이 없으면 건너뜀)
             if gcs_mode and len(summarized_posts) > processed_cnt_before:

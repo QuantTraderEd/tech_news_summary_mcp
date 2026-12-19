@@ -1,6 +1,11 @@
 import os
 import site
+import subprocess
+import sys
 import json
+import threading
+import time
+from unittest.mock import MagicMock
 
 import httpx2
 import pytest
@@ -12,11 +17,8 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-# tweet_summarizer 는 import 시점에 config.json 의 GEMINI_API_KEY 를 읽고, 없으면 sys.exit(1) 한다.
-if not os.path.exists(os.path.join(pjt_home_path, 'config.json')):
-    pytest.skip("config.json 이 없어 tweet_summarizer 를 import 할 수 없습니다.", allow_module_level=True)
-
 from src.services import tweet_summarizer
+from src.services.gemini_config import GeminiConfigError
 
 BASE_YMD = "20250628"
 PREV_YMD = "20250627"
@@ -563,12 +565,15 @@ class _ForbiddenClient:
 @pytest.fixture(autouse=True)
 def _forbid_real_gemini_calls(monkeypatch):
     """
-    모든 테스트에 자동 적용: 모듈이 import 시 실제 키로 만든 client 를 '호출되면 실패하는' 대역으로 바꾸고,
-    httpx2 / httpx 의 실제 네트워크 전송도 막는다. call_gemini_api 는 모든 예외를 삼키므로,
+    모든 테스트에 자동 적용: 지연 초기화되는 client 슬롯을 '호출되면 실패하는' 대역으로 바꾸고
+    관리 캐시 상태(_managed_client, _managed_client_pid)도 함께 초기화하며,
+    httpx2 / httpx 의 실제 네트워크 전송도 막는다. call_gemini_api 는 일반 예외를 삼키므로,
     대역이 호출됐는지는 테스트가 끝난 뒤 따로 확인한다.
     """
     forbidden = _ForbiddenClient()
     monkeypatch.setattr(tweet_summarizer, "client", forbidden)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
 
     def _no_network(self, request):
         raise RuntimeError(f"테스트에서 실제 네트워크 요청을 보냈습니다: {request.method} {request.url.host}")
@@ -2203,3 +2208,267 @@ def test_today_agg_ret_1_starts_empty_and_runs_normally(resume_env):
     final_posts = env.gcs.get(BASE_YMD, 'summarized_posts.json')
     assert final_posts[0]['title'] == f"[중복] {prev_post['title']}"
     assert final_posts[1] == _expected_mid(p1b)
+
+
+# --- 지연 초기화 · fork/스레드 안전성 · 의존성 주입 · 설정 오류 전파 ---
+
+def test_import_has_no_config_or_client_side_effects():
+    """새 프로세스에서 config.json 열기와 genai.Client 생성을 막아도 tweet_summarizer import 가 성공한다."""
+    script = """
+import builtins
+import os
+from google import genai
+
+_real_open = builtins.open
+def _guard_open(file, *args, **kwargs):
+    try:
+        path = os.fspath(file)
+    except TypeError:
+        path = str(file)
+    if isinstance(path, str) and "config.json" in path:
+        raise AssertionError(f"import 시점에 config.json 을 열었습니다: {path}")
+    return _real_open(file, *args, **kwargs)
+
+def _guard_client(*args, **kwargs):
+    raise AssertionError("import 시점에 genai.Client 를 생성했습니다.")
+
+builtins.open = _guard_open
+genai.Client = _guard_client
+
+from src.services import tweet_summarizer
+assert tweet_summarizer.client is None
+assert not hasattr(tweet_summarizer, "api_key")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=pjt_home_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_get_gemini_client_lazy_creation_caching_and_reset(tmp_path, monkeypatch):
+    """get_gemini_client() 는 최초 호출 시 1회만 생성·캐싱하고, reset_gemini_client() 후 다시 생성한다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "  lazy-tweet-key \n"}), encoding="utf-8")
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+
+    created_keys = []
+
+    def fake_client(api_key):
+        created_keys.append(api_key)
+        return object()
+
+    monkeypatch.setattr(tweet_summarizer.genai, "Client", fake_client)
+
+    first = tweet_summarizer.get_gemini_client()
+    second = tweet_summarizer.get_gemini_client()
+    assert first is second
+    assert created_keys == ["lazy-tweet-key"]
+
+    tweet_summarizer.reset_gemini_client()
+    assert tweet_summarizer.client is None
+
+    third = tweet_summarizer.get_gemini_client()
+    assert third is not first
+    assert created_keys == ["lazy-tweet-key", "lazy-tweet-key"]
+
+
+def test_get_gemini_client_is_thread_safe(tmp_path, monkeypatch):
+    """여러 스레드가 동시에 get_gemini_client() 를 처음 호출해도 genai.Client 생성은 1회뿐이고 같은 인스턴스를 받는다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "thread-safe-key"}), encoding="utf-8")
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+
+    created = []
+
+    def slow_client(api_key):
+        time.sleep(0.02)
+        inst = object()
+        created.append(inst)
+        return inst
+
+    monkeypatch.setattr(tweet_summarizer.genai, "Client", slow_client)
+
+    num_threads = 6
+    barrier = threading.Barrier(num_threads)
+    results = []
+    errors_caught = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            results.append(tweet_summarizer.get_gemini_client())
+        except Exception as exc:
+            errors_caught.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert errors_caught == []
+    assert len(created) == 1
+    assert len(results) == num_threads
+    assert all(r is created[0] for r in results)
+
+
+def test_get_gemini_client_fork_safety_and_preserves_injected_fake(tmp_path, monkeypatch):
+    """PID 가 바뀌면 관리 클라이언트는 새로 생성하되, 테스트가 직접 주입한 대역은 PID 와 무관하게 유지한다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "fork-key"}), encoding="utf-8")
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+
+    created = []
+
+    def fake_client(api_key):
+        inst = object()
+        created.append(inst)
+        return inst
+
+    monkeypatch.setattr(tweet_summarizer.genai, "Client", fake_client)
+
+    pid = {"value": 3001}
+    monkeypatch.setattr(tweet_summarizer.os, "getpid", lambda: pid["value"])
+
+    parent_client = tweet_summarizer.get_gemini_client()
+    assert tweet_summarizer.get_gemini_client() is parent_client
+    assert len(created) == 1
+
+    # fork 후 자식 프로세스(PID 변경)에서는 부모 클라이언트를 재사용하지 않고 새로 생성한다
+    pid["value"] = 3002
+    child_client = tweet_summarizer.get_gemini_client()
+    assert child_client is not parent_client
+    assert tweet_summarizer.get_gemini_client() is child_client
+    assert len(created) == 2
+
+    # 테스트가 module.client 에 직접 대역을 주입한 경우 PID 가 바뀌어도 대역을 그대로 반환한다
+    injected = object()
+    monkeypatch.setattr(tweet_summarizer, "client", injected)
+    pid["value"] = 4001
+    assert tweet_summarizer.get_gemini_client() is injected
+    pid["value"] = 4002
+    assert tweet_summarizer.get_gemini_client() is injected
+    assert len(created) == 2
+
+
+def test_client_dependency_injection_without_config_json(tmp_path, monkeypatch, mocker):
+    """tweet_summarizer.client 가 None 이고 config.json 이 없어도 client= 주입으로 call_gemini_api/process_posts/main 이 동작한다."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
+    monkeypatch.setattr(
+        tweet_summarizer,
+        "load_api_key_from_config",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("config.json 을 읽으면 안 됩니다")),
+    )
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = _ok_response("주입 번역 결과")
+
+    # 1) call_gemini_api
+    assert tweet_summarizer.call_gemini_api("p", client=fake_client) == "주입 번역 결과"
+
+    # 2) process_posts
+    post = _make_post("di1", _mid_text("di1"))
+    user_file = data_dir / "u1_posts.json"
+    user_file.write_text(json.dumps({"data": [post]}, ensure_ascii=False), encoding="utf-8")
+    out_posts = []
+    tweet_summarizer.process_posts(str(user_file), out_posts, client=fake_client)
+    assert len(out_posts) == 1
+    assert out_posts[0]["translated_text"] == "주입 번역 결과"
+
+    # 3) main
+    gcs = FakeGcs(data_dir)
+    mocker.patch.object(tweet_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=gcs.download)
+    mocker.patch.object(tweet_summarizer.gcs_upload_json, "upload_local_file_to_gcs", side_effect=gcs.upload)
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=["u1"], client=fake_client)
+    assert gcs.get(BASE_YMD, "summarized_posts.json")[0]["translated_text"] == "주입 번역 결과"
+    assert gcs.get(BASE_YMD, "summarized_posts_agg.json")[0]["translated_text"] == "주입 번역 결과"
+
+
+def test_call_gemini_api_propagates_config_error_without_blocking(tmp_path, monkeypatch):
+    """client 가 None 이고 config.json 이 없으면 API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 GeminiConfigError 를 올린다."""
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
+
+    with pytest.raises(GeminiConfigError):
+        tweet_summarizer.call_gemini_api("p")
+
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+
+
+def test_main_aborts_safely_on_config_error_without_saving_or_uploading(tmp_path, monkeypatch, mocker):
+    """번역이 필요한 게시물이 있고 config.json 이 없으면 main() 이 SystemExit(1) 로 종료하며 저장·업로드를 하지 않는다."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
+
+    gcs = FakeGcs(data_dir)
+    mocker.patch.object(tweet_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=gcs.download)
+    mocker.patch.object(tweet_summarizer.gcs_upload_json, "upload_local_file_to_gcs", side_effect=gcs.upload)
+
+    post = _make_post("err1", _mid_text("err1"))
+    (data_dir / "u1_posts.json").write_text(json.dumps({"data": [post]}, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc_info:
+        tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=["u1"])
+
+    assert exc_info.value.code == 1
+    assert not (data_dir / "summarized_posts.json").exists()
+    assert not (data_dir / "summarized_posts_agg.json").exists()
+    assert gcs.uploads == []
+
+
+def test_main_succeeds_without_config_json_when_zero_gemini_calls_needed(tmp_path, monkeypatch, mocker):
+    """전량 재사용 또는 한국어 짧은 글만 있어 Gemini 호출이 0건이면 config.json 이 없어도 main() 이 정상 완료된다."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
+    spy_get_client = mocker.spy(tweet_summarizer, "get_gemini_client")
+
+    gcs = FakeGcs(data_dir)
+    reused_post = _summarized_long("reused1")
+    gcs.put(BASE_YMD, "summarized_posts_agg.json", [reused_post])
+    mocker.patch.object(tweet_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=gcs.download)
+    mocker.patch.object(tweet_summarizer.gcs_upload_json, "upload_local_file_to_gcs", side_effect=gcs.upload)
+
+    raw_reused = _make_post("reused1", _long_text("reused1"))
+    korean_short = _make_post("ko1", "한국어로 작성된 짧은 기술 뉴스 트윗입니다.")
+    (data_dir / "u1_posts.json").write_text(
+        json.dumps({"data": [raw_reused, korean_short]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=["u1"])
+
+    spy_get_client.assert_not_called()
+    saved_posts = gcs.get(BASE_YMD, "summarized_posts.json")
+    assert len(saved_posts) == 2
+    assert saved_posts[0] == reused_post
+    assert saved_posts[1]["translated_text"] == ""
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, "{invalid json", json.dumps({"GEMINI_API_KEY": ""})],
+    ids=["missing", "invalid_json", "empty_key"],
+)
+def test_load_api_key_from_config_raises_gemini_config_error(tmp_path, monkeypatch, content):
+    """load_api_key_from_config() 가 파일 누락·JSON 파손·빈 키 시 GeminiConfigError 를 올린다."""
+    if content is not None:
+        (tmp_path / "config.json").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(tmp_path))
+
+    with pytest.raises(GeminiConfigError):
+        tweet_summarizer.load_api_key_from_config()
