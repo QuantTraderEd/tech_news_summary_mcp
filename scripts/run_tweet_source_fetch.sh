@@ -7,6 +7,15 @@
 #         --out-dir  : {yyyymmdd}/{user}_posts.json(restore-source 입력 형식), raw/{id}.json(응답 원본), reports/(실행 보고서)
 #         그 밖의 옵션: --refetch, --max-requests(기본 100), --max-consecutive-not-found(기본 3),
 #                       --delay-min/--delay-max(기본 3~5초, 최소 3초), --timeout(기본 15초)
+# 사용: ./scripts/run_tweet_source_fetch.sh by-profile --user <계정> --start-ymd <yyyymmdd> --end-ymd <yyyymmdd> --out-dir <폴더> [--execute] [옵션...]
+#   예) ./scripts/run_tweet_source_fetch.sh by-profile --user semi_journal_jp --start-ymd 20261201 --end-ymd 20261217 --out-dir data/tweet_source_fetch/profile_semi_journal_jp_2026 --expect-lang ja              (미리보기)
+#       ./scripts/run_tweet_source_fetch.sh by-profile --user semi_journal_jp --start-ymd 20261201 --end-ymd 20261217 --out-dir data/tweet_source_fetch/profile_semi_journal_jp_2026 --expect-lang ja --execute
+#         계정 글 목록(FxTwitter /2/profile/<계정>/statuses)을 cursor 로 넘겨 기간(UTC, 양 끝 포함, 종료일은 UTC 어제까지)의
+#         본인 글(답글·리포스트·다른 계정 글 제외)을 받는다. 다시 실행하면 저장한 쪽(profile/<계정>/pages/)은 요청하지 않고 이어 받는다
+#         --user     : 파일·상태·쪽 폴더 이름에 이 표기를 그대로 쓰므로 같은 계정은 늘 같은 대소문자 표기로 준다
+#         --out-dir  : {yyyymmdd}/{user}_posts.json, state/{user}.json(다 받은 날만), profile/{user}/(쪽 원본·meta), reports/. 과거 일자 수집기 작업 폴더 data/tweet_history 와 그 안쪽은 쓸 수 없다
+#         그 밖의 옵션: --include-replies(출력 폴더마다 고정), --expect-lang, --restart(쪽을 archived/ 로 옮기고 1쪽부터, --execute 와 함께만),
+#                       --max-requests(기본 100), --delay-min/--delay-max(기본 3~5초, 최소 3초), --timeout(기본 15초)
 
 PJT_HOME="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PJT_HOME" || exit 1
