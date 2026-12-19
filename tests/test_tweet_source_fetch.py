@@ -3250,3 +3250,10 @@ def test_load_screen_samples_rejects_bad_files_before_reading_source(tmp_path, m
         sf.load_screen_samples(str(empty), str(tmp_path))
     with pytest.raises(OSError):
         sf.load_screen_samples(str(tmp_path / "missing.txt"), str(tmp_path))
+
+
+def test_find_is_reply_same_id_on_two_pages_reply_on_first_page_stays_reply(tmp_path):
+    # 독립 검증이 더함: 뒤 쪽 값으로 덮어쓰지 않고 "하나라도 답글이면 답글" 이어야 한다 (기존 테스트는 답글이 뒤 쪽에만 있음)
+    write_profile_page(tmp_path, 1, [make_status(ID1, replying_to=REPLYING_TO)])
+    write_profile_page(tmp_path, 2, [make_status(ID1)])
+    assert sf.find_is_reply(str(tmp_path), ID1) is True

@@ -1099,3 +1099,193 @@ def test_option_copies_in_tweet_source_fetch_match_screen_module():
     assert sf.VERIFY_SCREEN_LANG == tsv.DEFAULT_BROWSER_LANG
     args = sf.build_parser().parse_args(["verify-screen", "--urls-file", "u", "--source-dir", "s"])
     assert (args.delay_min, args.delay_max, args.lang, args.execute, args.save_html) == (20.0, 30.0, "en-US", False, False)
+
+
+# ------------------------------------------------------------------ 독립 검증이 더한 테스트 (변이 검사에서 살아남은 틈, 인자 값 검사)
+# 모두 가짜 브라우저·가짜 시계만 쓴다. 네트워크·실제 브라우저에 닿지 않는다.
+
+def test_wait_is_kept_between_opened_screens_even_when_unopened_samples_are_between(tmp_path):
+    # not_in_source·skipped_reply 는 화면을 열지 않으므로, 그 앞뒤로 열린 두 화면 사이에도 대기가 있어야 한다
+    pids = [id_for(dt.datetime(2026, 12, 5, 9, 0, n, tzinfo=UTC)) for n in range(5)]
+    lab = Lab({status_url(p): same_page(p) for p in pids})
+    clock = Clock()
+    samples = [sample(pids[0]), sample(pids[1], stored=False), sample(pids[2]), sample(pids[3], is_reply=True),
+               sample(pids[4])]
+    summary = run(samples, lab, tmp_path, clock=clock)
+    assert results_of(summary) == ["same", "not_in_source", "same", "skipped_reply", "same"]
+    assert clock.sleeps == [20.0, 20.0]
+    assert len(lab.browsers) == 3
+
+
+def test_custom_delay_range_is_used_and_every_wait_stays_inside_it(tmp_path):
+    pids = [id_for(dt.datetime(2026, 12, 5, 9, 0, n, tzinfo=UTC)) for n in range(4)]
+    lab = Lab({status_url(p): same_page(p) for p in pids})
+    clock = Clock()
+    summary = tsv.run_verify_screen([sample(p) for p in pids], str(tmp_path / "r"), lab.factory, execute=True,
+                                    delay_range=(40.0, 50.0), now=clock.now, sleep=clock.sleep)   # 진짜 random.uniform
+    assert summary.exit_code == 0
+    assert len(clock.sleeps) == 3 and all(40.0 <= seconds <= 50.0 for seconds in clock.sleeps)
+
+
+@pytest.mark.parametrize("hhmm", ["00:40", "07:40", "11:40", "13:40", "18:00", "19:40", "21:40"])
+def test_batch_window_each_time_covers_5_minutes_before_to_20_minutes_after_and_not_one_minute_beyond(hhmm):
+    hour, minute = (int(part) for part in hhmm.split(":"))
+    batch = dt.datetime(2026, 12, 19, hour, minute, tzinfo=KST)
+    for offset in (-5, 0, 10, 20):
+        assert tsv.batch_window_at(batch + dt.timedelta(minutes=offset)) == hhmm, offset
+    assert tsv.batch_window_at(batch + dt.timedelta(minutes=-5, seconds=-1)) is None
+    assert tsv.batch_window_at(batch + dt.timedelta(minutes=20, seconds=1)) is None
+
+
+def test_batch_window_at_matches_simple_minute_calculation_for_a_whole_day():
+    times = [(int(t[:2]) * 60 + int(t[3:]), t) for t in tsv.DAILY_BATCH_TIMES_KST]
+    assert [t for _, t in times] == ["00:40", "07:40", "11:40", "13:40", "18:00", "19:40", "21:40"]
+    midnight = dt.datetime(2026, 12, 19, 0, 0, tzinfo=KST)
+    for minute_of_day in range(1440):
+        expected = next((t for start, t in times if start - 5 <= minute_of_day <= start + 20), None)
+        assert tsv.batch_window_at(midnight + dt.timedelta(minutes=minute_of_day)) == expected, minute_of_day
+
+
+def test_judge_order_login_wall_before_captcha_and_wrong_page_before_translated():
+    both = tsv.ScreenRead(body_text="本文", canonical_url=status_url(PID), has_captcha=True)
+    assert tsv.judge_screen(both, LOGIN_URL, PID, USER) == tsv.STOP_LOGIN_WALL
+    other_and_translated = tsv.ScreenRead(body_text="本文", canonical_url=status_url(PID2), has_show_original=True)
+    assert tsv.judge_screen(other_and_translated, status_url(PID), PID, USER) == tsv.STOP_WRONG_PAGE
+    only_translated = tsv.ScreenRead(body_text="本文", canonical_url=status_url(PID), has_show_original=True)
+    assert tsv.judge_screen(only_translated, status_url(PID), PID, USER) == tsv.STOP_TRANSLATED
+
+
+def test_saved_text_keeps_leading_whitespace_and_only_trims_the_end():
+    read = tsv.ScreenRead(body_text="\n\u3000先頭に空白と改行がある文\n\n  ")
+    assert tsv.screen_saved_text(read) == "\n\u3000先頭に空白と改行がある文"
+
+
+def test_photo_region_ends_at_quote_frame_by_article_alone_and_by_data_slot_alone():
+    frame = quote_frame(text=None, key="QuoteKey003")
+    article_only = frame.replace(' data-slot="embedded-tweet-frame"', "")
+    slot_only = frame.replace("<article>", "<div>").replace("</article>", "</div>")
+    assert "data-slot" not in article_only and "<article>" in article_only
+    assert "data-slot" in slot_only and "<article>" not in slot_only
+    for variant in (article_only, slot_only):
+        read = tsv.parse_screen_html(page(span("本文です。"), media(photo_imgs("OwnKeyAAA02") + variant)))
+        assert read.photo_keys == ["OwnKeyAAA02"]
+
+
+def test_quit_exception_in_close_still_removes_profile_folder(fake_selenium):
+    browser = tsv.NoLoginBrowser(sleep=lambda s: None)
+    browser.open(status_url(PID))
+    profile = browser.profile_dir
+    assert os.path.isdir(profile)
+
+    def failing_quit():
+        raise RuntimeError("quit failed")
+    fake_selenium["drivers"][0].quit = failing_quit
+    with pytest.raises(RuntimeError, match="quit failed"):
+        browser.close()
+    assert not os.path.exists(profile)
+    browser.close()                                   # 다시 불러도 오류 없음
+
+
+def test_open_exception_in_real_browser_object_is_closed_and_profile_removed_by_runner(fake_selenium, tmp_path):
+    # run_verify_screen -> _open_and_compare 가 NoLoginBrowser 를 close 해 임시 프로필까지 지운다 (가짜 selenium)
+    fake_selenium["page_source"] = same_page(PID).page_source
+    summary = tsv.run_verify_screen([sample(PID)], str(tmp_path / "r"), lambda: tsv.NoLoginBrowser(sleep=lambda s: None),
+                                    execute=True, now=lambda: QUIET, sleep=lambda s: None)
+    assert results_of(summary) == ["same"]
+    profile = fake_selenium["drivers"][0].profile
+    assert profile and not os.path.exists(profile)
+    assert "quit" in fake_selenium["drivers"][0].calls
+
+
+def _runs_of(text, size=5):
+    return {text[i:i + size] for i in range(len(text) - size + 1)}
+
+
+def _scan_for_body_runs(texts, *blobs):
+    found = set()
+    for text in texts:
+        for run_text in _runs_of(text):
+            if any(run_text in blob for blob in blobs):
+                found.add(run_text)
+    return found
+
+
+SECRET_SCREEN = "量子計算機の新しい研究成果について詳しく解説する長めの文章です。続きの説明もここに入ります。"
+SECRET_STORED = "量子計算機の新しい研究成果について詳しく解説する長めの文章です。続きの説明もここに入ります！"
+
+
+@pytest.mark.parametrize("scenario", ["same", "text_different", "login_wall", "wrong_page", "translated"])
+def test_report_and_log_never_contain_five_consecutive_body_characters(tmp_path, caplog, scenario):
+    first = PID
+    second = PID2
+    stored_text = SECRET_SCREEN if scenario == "same" else SECRET_STORED
+    translated = page(span(SECRET_SCREEN), pid=first).replace("</article>", "<button>Show original</button></article>", 1)
+    pages = {
+        "same": capture(status_url(first), page(span(SECRET_SCREEN), pid=first)),
+        "text_different": capture(status_url(first), page(span(SECRET_SCREEN), pid=first)),
+        "login_wall": capture(LOGIN_URL, page(span(SECRET_SCREEN), pid=first)),
+        "wrong_page": capture(status_url(first), page(span(SECRET_SCREEN), pid=PID3)),
+        "translated": capture(status_url(first), translated),
+    }
+    lab = Lab({status_url(first): pages[scenario], status_url(second): same_page(second, SECRET_STORED)})
+    caplog.set_level("DEBUG")
+    summary = run([sample(first, text=stored_text), sample(second, text=SECRET_STORED)], lab, tmp_path)
+    report_text = open(summary.report_path, encoding="utf-8").read()
+    assert _scan_for_body_runs([SECRET_SCREEN, SECRET_STORED], report_text, caplog.text, json.dumps(summary.report,
+                                                                                                    ensure_ascii=False)) == set()
+    item = summary.report["samples"][0]
+    expected = {"same": "same", "text_different": "text_different"}.get(scenario, "stopped")
+    assert item["result"] == expected
+    for key in ("screen_char", "stored_char"):
+        value = item.get(key)
+        if value is not None:
+            assert len(eval(value)) == 1          # repr 로 남긴 글자 한 개
+
+
+def test_main_without_save_html_creates_no_screens_folder_and_leaves_stored_files_untouched(tmp_path, monkeypatch):
+    monkeypatch.setattr(tsv, "_utc_now", lambda: QUIET)
+    source = write_source(tmp_path, [stored_post("本文です。")])
+    before = {str(p.relative_to(source)): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    lab = Lab({status_url(PID): same_page(PID)})
+    code = sf.main(["verify-screen", "--urls-file", str(write_urls(tmp_path, [PID])), "--source-dir", str(source),
+                    "--execute"], browser_factory=lab.factory)
+    assert code == 0
+    assert not (source / "screens").exists()
+    after = {str(p.relative_to(source)): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    assert {k: v for k, v in after.items() if not k.startswith("reports")} == before
+    assert [k for k in after if k.startswith("reports")] and all(k.endswith("_verify-screen.json") for k in after if k.startswith("reports"))
+
+
+@pytest.mark.xfail(strict=True, reason="발견한 틈: nan·inf 지연 값이 인자 검사(< 20, min > max)를 통과해 첫 화면을 연 뒤 sleep 에서 예외가 난다. "
+                                      "고쳐지면(인자 오류 / ValueError, 브라우저 0회) 이 표시를 지운다")
+@pytest.mark.parametrize("extra", [["--delay-min", "nan"], ["--delay-max", "nan"], ["--delay-min", "inf", "--delay-max", "inf"],
+                                   ["--delay-max", "inf"]])
+def test_main_nan_or_inf_delay_is_argument_error_before_any_screen_is_opened(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(tsv, "_utc_now", lambda: QUIET)
+    source = write_source(tmp_path, [stored_post("本文です。", pid=PID), stored_post("本文です。", pid=PID2)])
+    lab = Lab({status_url(PID): same_page(PID), status_url(PID2): same_page(PID2)})
+    with pytest.raises(SystemExit) as exc:
+        sf.main(["verify-screen", "--urls-file", str(write_urls(tmp_path, [PID, PID2])), "--source-dir", str(source),
+                 "--execute", *extra], browser_factory=lab.factory)
+    assert exc.value.code == 2
+    assert lab.browsers == []
+
+
+@pytest.mark.xfail(strict=True, reason="발견한 틈: run_verify_screen 직접 호출도 nan·inf 대기 범위를 처음에 거르지 않는다(첫 화면을 연 뒤 sleep 예외)")
+@pytest.mark.parametrize("delay_range", [(float("nan"), float("nan")), (20.0, float("nan")), (float("inf"), float("inf")),
+                                          (20.0, float("inf"))])
+def test_run_rejects_nan_or_inf_delay_before_opening_any_screen(tmp_path, delay_range):
+    lab = Lab({status_url(PID): same_page(PID), status_url(PID2): same_page(PID2)})
+    with pytest.raises(ValueError):
+        tsv.run_verify_screen([sample(PID), sample(PID2)], str(tmp_path / "r"), lab.factory, execute=True,
+                              delay_range=delay_range, now=lambda: QUIET)
+    assert lab.browsers == []
+
+
+def test_start_inside_batch_window_stops_before_any_sample_even_if_none_would_be_opened(tmp_path):
+    # 시작할 때의 배치 시간대 확인: 열 화면이 없는 표본(답글·저장 본문 없음)만 있어도 시간대이면 멈춘다
+    lab = Lab()
+    summary = run([sample(PID, is_reply=True)], lab, tmp_path, clock=Clock(kst(2026, 12, 19, 19, 40)))
+    assert summary.stop_reason == tsv.STOP_BATCH_WINDOW and summary.batch_window == "19:40"
+    assert summary.exit_code == 1
+    assert results_of(summary) == ["pending"] and lab.browsers == []
