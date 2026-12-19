@@ -40,7 +40,24 @@ GCS 처리 결과
 
 쿠키 다운로드와 브라우저 시작·로그인은 실제로 검색할 첫 건에서 합니다. 수집할 건이 하나도 없으면(모두 끝났거나
 반영만 남았거나 GCS 기존 파일로 모두 걸러짐) 쿠키를 내려받지 않고 브라우저도 띄우지 않습니다.
+거꾸로 상태 파일에 기록이 없거나 다시 수집할 건(incomplete·error·답글 설정 다름·ok 인데 로컬 파일 없음)이 하나라도
+있으면, 미리보기와 --no-gcs 도 그 건을 검색하려고 쿠키 로그인을 합니다. (예외는 --execute --on-exists skip 에서 GCS 에
+같은 파일이 이미 있는 건뿐) 쿠키 로그인은 처리 순서상 첫 수집 건에서 하므로 그 앞의 반영만 하는 건은 이미 처리된 뒤입니다.
+로그인하지 않고 올리기만 하려면 --upload-only 를 씁니다.
 config.json 은 읽지 않습니다. 쿠키 로그인(tweet_cookies.json)만 씁니다.
+
+업로드만 (--upload-only, 쿠키 로그인 없이 이미 있는 로컬 파일만 GCS 에 올릴 때)
+  쿠키를 내려받지 않고, 수집기(SearchCollector)를 만들지 않으며(브라우저·쿠키 로그인 코드에 닿지 않음), 검색하지 않습니다.
+  상태가 ok 이고 로컬 파일이 있으며 GCS none(--on-exists merge 이면 skipped 도)인 건만 위 4 처럼 GCS 에 반영합니다.
+  수집이 필요한 건은 검색하지 않고 '받지 못함'으로 세며(사유: 상태 없음·미완료·답글 설정 다름·로컬 파일 없음), 상태 파일에도
+  기록하지 않습니다. tweet_source_fetch.py by-profile 이 쓴 출력 폴더(다 받은 날만 ok·empty, GCS none)를 --work-dir 로 주어
+  올리는 데 씁니다. --execute 가 없으면 업로드 미리보기로, GCS 클라이언트를 만들지 않고 올릴 건·받지 못할 건만 로그로 남기며
+  파일·상태를 바꾸지 않습니다. --no-gcs, --local-cookies 와 함께 쓸 수 없습니다(종료 코드 1).
+  종료 코드: 종료 신호 또는 GCS 반영 실패가 있으면 1, 그 밖에는 0 (받지 못한 건은 WARNING 만).
+
+작업 폴더 (--work-dir, 모든 모드)
+  상태 파일·로컬 수집 결과를 data/tweet_history 대신 이 폴더에서 읽고 씁니다. 이미 있는 폴더여야 합니다(없으면 종료 코드 1).
+  실행 스크립트(scripts/run_tweet_scrapper_history.sh)의 잠금 파일·로그는 --work-dir 와 관계없이 data/tweet_history 에 남습니다.
 
 GCS 없이 미리보기 (--no-gcs, GCS 인증이 없는 장비에서 수집만 할 때)
   GCS 클라이언트를 만들지 않고 GCS 를 읽지도 쓰지도 않습니다. --local-cookies 를 자동으로 켜고(프로젝트 루트의
@@ -175,6 +192,15 @@ ON_EXISTS_MERGE = "merge"
 ACTION_COLLECT = "collect"   # 검색 화면에서 수집
 ACTION_UPLOAD = "upload"     # 다시 수집하지 않고 로컬 파일로 GCS 반영만
 ACTION_SKIP = "skip"         # 이미 끝남
+
+# --- --upload-only 에서 수집이 필요한 건(ACTION_COLLECT)을 받지 못한 사유 (explain_collect 의 반환값) ---
+NOT_COLLECTED_NO_STATE = "no_state"                  # 상태 기록 없음
+NOT_COLLECTED_NOT_FINISHED = "not_finished"          # incomplete·error·알 수 없는 상태
+NOT_COLLECTED_REPLIES_MISMATCH = "replies_mismatch"  # 기록된 답글 포함 여부가 이번 실행과 다름
+NOT_COLLECTED_LOCAL_MISSING = "local_missing"        # ok 인데 로컬 파일을 읽지 못함
+# 요약 로그에 남기는 순서와 이름
+NOT_COLLECTED_LABELS = ((NOT_COLLECTED_NO_STATE, "상태 없음"), (NOT_COLLECTED_NOT_FINISHED, "미완료"),
+                        (NOT_COLLECTED_REPLIES_MISMATCH, "답글 설정 다름"), (NOT_COLLECTED_LOCAL_MISSING, "로컬 파일 없음"))
 
 # --- --user-list ---
 USER_LIST_CHOICES = ("1st", "2nd", "all")
@@ -470,6 +496,27 @@ def decide_action(entry, execute: bool, on_exists: str, has_local_file: bool, in
     if gcs == GCS_SKIPPED and on_exists != ON_EXISTS_MERGE:
         return ACTION_SKIP
     return ACTION_UPLOAD if has_local_file else ACTION_COLLECT
+
+
+def explain_collect(entry, include_replies: bool) -> str:
+    """
+    decide_action 이 collect 로 정한 건의 사유를 돌려줍니다. (--upload-only 의 받지 못함 집계)
+    decide_action 과 같은 순서로 봅니다.
+    - 기록 없음 -> NOT_COLLECTED_NO_STATE
+    - ok·empty 인데 기록된 답글 포함 여부(키가 없으면 False)가 이번 실행과 다름 -> NOT_COLLECTED_REPLIES_MISMATCH
+    - ok (반영해야 하는데 로컬 파일을 읽지 못함) -> NOT_COLLECTED_LOCAL_MISSING
+    - 그 밖(incomplete, error, 알 수 없는 상태) -> NOT_COLLECTED_NOT_FINISHED
+    :param entry: 상태 파일의 항목 (없으면 None)
+    :param include_replies: 이번 실행의 답글 포함 여부
+    """
+    if not isinstance(entry, dict):
+        return NOT_COLLECTED_NO_STATE
+    status = entry.get("status")
+    if status in (STATUS_OK, STATUS_EMPTY) and recorded_include_replies(entry) != bool(include_replies):
+        return NOT_COLLECTED_REPLIES_MISMATCH
+    if status == STATUS_OK:
+        return NOT_COLLECTED_LOCAL_MISSING
+    return NOT_COLLECTED_NOT_FINISHED
 
 
 def judge_search_page(has_articles: bool, has_empty_state: bool) -> str:
@@ -1149,6 +1196,9 @@ class RunSummary:
     processed: list = field(default_factory=list)          # 이번 실행에서 처리(수집·반영)한 (user, ymd)
     # 이번 실행에서 GCS 에 기존 파일이 있어 검색하지 않은 (user, ymd) (--execute --on-exists skip). 건수는 len()
     existing_skipped: list = field(default_factory=list)
+    # --upload-only: 수집이 필요해 검색하지 않고 넘긴 (user, ymd, 사유 NOT_COLLECTED_*). 건수는 len()
+    not_collected: list = field(default_factory=list)
+    upload_planned: int = 0                                # --upload-only 미리보기: 올릴 건수
 
 
 def _urls_for_log(posts: list) -> list:
@@ -1191,11 +1241,15 @@ def _collect_one(collector, user: str, ymd: str, include_replies: bool, work_dir
         return CollectResult(STATUS_ERROR, detail=short_error(e))
 
 
-def log_run_summary(summary: RunSummary, users: list, dates: list, states: dict, mode: str):
+def log_run_summary(summary: RunSummary, users: list, dates: list, states: dict, mode: str,
+                    upload_only: bool = False, execute: bool = False):
     """
     대상 유저·일자의 상태별 건수, GCS 처리 결과별 건수(ok 인 건), 이번 실행의 처리 건수를 한 줄로 남깁니다.
     이번 실행에서 GCS 기존 파일이 있어 검색하지 않은 건은 상태 파일의 예전 기록과 관계없이 '검색 생략'으로 셉니다.
     error·incomplete 가 있거나 이번 실행에서 GCS 반영에 실패한 건이 있으면 WARNING 입니다.
+    upload_only 이면 '이번 실행 [...]' 뒤(중단 사유 앞)에 받지 못한 건수와 사유별 건수를, 미리보기(execute 아님)면 그 뒤에
+    올릴 건수를 덧붙이고, 받지 못한 건이나 GCS 반영 실패가 있으면 WARNING 입니다.
+    기존 모드의 문장은 바꾸지 않습니다. (scripts/run_tweet_scrapper_history_driver.sh 가 grep 함)
     """
     status_counts, gcs_counts = summarize_states(users, dates, states, summary.existing_skipped)
     msg = (f"수집 결과 ({mode}): 대상 {len(users) * len(dates)}건 "
@@ -1207,10 +1261,22 @@ def log_run_summary(summary: RunSummary, users: list, dates: list, states: dict,
            f"이번 실행 [수집 {sum(summary.collected.values())}건, 반영만 {summary.reflected}건, "
            f"GCS 기존 파일이 있어 검색하지 않음 {len(summary.existing_skipped)}건, "
            f"건너뜀 {summary.planned[ACTION_SKIP]}건, GCS 반영 실패 {summary.gcs_failures}건]")
+    if upload_only:
+        reasons = Counter(reason for _user, _ymd, reason in summary.not_collected)
+        msg += (f", 받지 못함 {len(summary.not_collected)}건 ("
+                + ", ".join(f"{label} {reasons[reason]}" for reason, label in NOT_COLLECTED_LABELS) + ")")
+        if not execute:
+            msg += f", 올릴 건 {summary.upload_planned}건"
     if summary.stop_reason:
         msg += f", 중단 사유 {summary.stop_reason} (종료 코드 {summary.exit_code})"
 
-    if status_counts[STATUS_ERROR] or status_counts[STATUS_INCOMPLETE] or summary.gcs_failures:
+    if upload_only:
+        if summary.not_collected or summary.gcs_failures:
+            logger.warning(msg + " - 받지 못한 건은 --upload-only 로 올리지 않습니다. "
+                                 "GCS 반영에 실패한 건은 같은 명령으로 다시 실행하면 다시 올립니다.")
+        else:
+            logger.info(msg)
+    elif status_counts[STATUS_ERROR] or status_counts[STATUS_INCOMPLETE] or summary.gcs_failures:
         logger.warning(msg + " - error·incomplete 는 같은 명령으로 다시 실행하면 다시 수집합니다.")
     else:
         logger.info(msg)
@@ -1220,7 +1286,7 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                 on_exists: str = ON_EXISTS_SKIP, include_replies: bool = False, local_cookies: bool = False,
                 max_minutes: float = None, delay_range: tuple = DEFAULT_DELAY_RANGE,
                 stop_requested=None, work_dir: str = None, sleep=None, uniform=None,
-                monotonic=None, now=None, no_gcs: bool = False) -> RunSummary:
+                monotonic=None, now=None, no_gcs: bool = False, upload_only: bool = False) -> RunSummary:
     """
     유저 순서대로, 각 유저 안에서 오래된 일자부터 유저·일자 1건씩 처리합니다. (모듈 설명의 1~4)
     - execute 이고 on_exists 가 skip 이면, 수집할 건(collect)마다 검색 전에 GCS 에 같은 유저·일자 파일이 있는지
@@ -1238,18 +1304,27 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
       시간 한도는 종료 코드 0, 종료 신호는 1 입니다.
     - no_gcs 이면 store 를 전혀 쓰지 않습니다(None 이어도 됨). 미리보기의 GCS 기존 파일 비교를 생략하고(INFO 로그 1번),
       상태 파일은 미리보기와 같게(GCS none, compare 없음) 기록합니다.
+    - upload_only 이면 쿠키를 내려받지 않고 collector 를 전혀 쓰지 않습니다(None 이어도 됨). 계획은 execute 와 같게 세워
+      (ok·GCS none 은 반영, --on-exists merge 이면 GCS skipped 도 반영) 반영할 건만 처리하고, 수집할 건(collect)은
+      검색·GCS 기존 파일 확인 없이 summary.not_collected 에 사유(explain_collect)와 함께 남기고 넘깁니다(상태 파일 기록 없음).
+      execute 가 아니면(업로드 미리보기) store 도 쓰지 않고(None 이어도 됨) 반영할 건을 summary.upload_planned 로만 셉니다.
+      종료 코드는 종료 신호 또는 GCS 반영 실패가 있으면 1, 그 밖에는 0 입니다. (받지 못한 건은 요약 로그의 WARNING 만)
     :param collector: start() -> bool, collect_day(user, ymd, include_replies) -> CollectResult,
-                      abort(tag, reason), close() 를 가진 수집기 (SearchCollector)
+                      abort(tag, reason), close() 를 가진 수집기 (SearchCollector). upload_only 이면 쓰지 않음
     :param store: download_cookies() -> bool, read_posts(ymd, user) -> GcsPostsFile|None,
                   upload_posts(ymd, user, content, if_generation_match) -> str 를 가진 저장소 (GcsHistoryStore)
     :param stop_requested: 종료 신호를 받았으면 True 를 돌려주는 함수
     :param work_dir: 로컬 작업 폴더 (None 이면 WORK_DIR)
     :param sleep, uniform, monotonic, now: 테스트용 (None 이면 time.sleep, random.uniform, time.monotonic, utc_now)
     :param no_gcs: GCS 를 쓰지 않음 (--no-gcs). execute=False, local_cookies=True 일 때만 받습니다.
-    :raise ValueError: no_gcs 인데 execute 이거나 local_cookies 가 아닐 때 (GCS 를 써야 하는 조합)
+    :param upload_only: 수집하지 않고 로컬 파일만 반영 (--upload-only). no_gcs 와 함께 받지 않습니다.
+    :raise ValueError: no_gcs 인데 execute 이거나 local_cookies 가 아닐 때 (GCS 를 써야 하는 조합),
+                       upload_only 와 no_gcs 를 함께 줬을 때
     """
     if no_gcs and (execute or not local_cookies):
         raise ValueError("no_gcs 는 execute=False, local_cookies=True 일 때만 쓸 수 있습니다.")
+    if upload_only and no_gcs:
+        raise ValueError("upload_only 는 no_gcs 와 함께 쓸 수 없습니다.")
     work_dir = work_dir or WORK_DIR
     stop_requested = stop_requested or (lambda: False)
     sleep = sleep or time.sleep
@@ -1259,20 +1334,31 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
 
     summary = RunSummary()
     # 시작·요약 로그에 --no-gcs 를 드러낸다 (요약의 GCS 건수는 상태 파일 기록일 뿐 이번 실행은 GCS 를 읽지 않음)
-    mode = "실행" if execute else ("미리보기 --no-gcs" if no_gcs else "미리보기")
+    if upload_only:
+        mode = "업로드만 실행" if execute else "업로드만 미리보기"
+    else:
+        mode = "실행" if execute else ("미리보기 --no-gcs" if no_gcs else "미리보기")
     deadline = monotonic() + max_minutes * 60 if max_minutes else None
 
     include_replies = bool(include_replies)
-    check_gcs_before_search = execute and on_exists == ON_EXISTS_SKIP
+    # 업로드만 모드는 수집할 건을 검색하지 않으므로 검색 전 GCS 확인도 하지 않는다
+    check_gcs_before_search = execute and on_exists == ON_EXISTS_SKIP and not upload_only
     states = {user: load_state(state_path(user, work_dir)) for user in users}
-    work = plan_work(users, dates, states, execute, on_exists,
+    # 업로드만 미리보기도 --execute 때와 같은 계획을 세운다 (올릴 건·받지 못할 건을 미리 보여 줌)
+    work = plan_work(users, dates, states, execute or upload_only, on_exists,
                      has_local_file=lambda u, d: load_local_posts(local_posts_path(u, d, work_dir)) is not None,
                      include_replies=include_replies)
     summary.planned.update(item.action for item in work)
-    logger.info(f"run ({mode}): 대상 {len(work)}건 (유저 {len(users)}명 x 일자 {len(dates)}일) - "
-                f"수집 {summary.planned[ACTION_COLLECT]}건"
-                f"{' (검색 전에 GCS 기존 파일 확인)' if check_gcs_before_search else ''}, "
-                f"반영만 {summary.planned[ACTION_UPLOAD]}건, 건너뜀 {summary.planned[ACTION_SKIP]}건")
+    if upload_only:
+        logger.info(f"run ({mode}): 대상 {len(work)}건 (유저 {len(users)}명 x 일자 {len(dates)}일) - "
+                    f"올릴 건 {summary.planned[ACTION_UPLOAD]}건, "
+                    f"받지 못함(수집이 필요해 검색하지 않음) {summary.planned[ACTION_COLLECT]}건, "
+                    f"건너뜀 {summary.planned[ACTION_SKIP]}건")
+    else:
+        logger.info(f"run ({mode}): 대상 {len(work)}건 (유저 {len(users)}명 x 일자 {len(dates)}일) - "
+                    f"수집 {summary.planned[ACTION_COLLECT]}건"
+                    f"{' (검색 전에 GCS 기존 파일 확인)' if check_gcs_before_search else ''}, "
+                    f"반영만 {summary.planned[ACTION_UPLOAD]}건, 건너뜀 {summary.planned[ACTION_SKIP]}건")
     if no_gcs:
         logger.info("GCS 비교 생략(--no-gcs): GCS 를 읽거나 쓰지 않습니다. ok 건은 상태 파일에 GCS none 으로 남아, "
                     "data/tweet_history 를 옮겨 같은 범위를 --execute 로 실행하면 다시 검색하지 않고 로컬 파일로 반영합니다.")
@@ -1328,6 +1414,19 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                 logger.info(f"{tag} 중단 조건({summary.stop_reason})에 걸려 이 건부터 처리하지 않습니다.")
                 break
 
+            if item.action == ACTION_UPLOAD and upload_only and not execute:
+                # 업로드 미리보기: GCS 를 읽지 않고 올릴 건만 센다 (파일·상태를 바꾸지 않음)
+                local_path = local_posts_path(user, ymd, work_dir)
+                posts = load_local_posts(local_path)
+                if posts is None:
+                    # 계획한 뒤 파일이 사라졌거나 깨짐. --execute 였다면 반영하지 못할 건이라 받지 못함으로 센다
+                    logger.warning(f"{tag} 로컬 수집 결과 파일을 다시 읽지 못해 올릴 건에서 뺍니다: {local_path} (미리보기)")
+                    summary.not_collected.append((user, ymd, NOT_COLLECTED_LOCAL_MISSING))
+                    continue
+                summary.upload_planned += 1
+                logger.info(f"{tag} 올릴 건 (미리보기, 게시글 {len(posts)}건)")
+                continue
+
             if item.action == ACTION_UPLOAD:
                 # 미리보기로 수집했거나(none) 기존 파일이 있어 건너뛴(skipped) 건: 다시 수집하지 않고 로컬 파일로 반영만
                 logger.info(f"{tag} 이미 수집한 로컬 파일로 GCS 반영만 합니다. (--on-exists {on_exists})")
@@ -1354,6 +1453,13 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                 continue
 
             # --- 수집 ---
+            if upload_only:
+                # 검색·GCS 기존 파일 확인·쿠키 다운로드·수집기 준비를 하지 않는다 (collector 가 None 이어도 됨).
+                # 상태 파일에도 기록하지 않는다.
+                reason = explain_collect(states[user].get(ymd), include_replies)
+                summary.not_collected.append((user, ymd, reason))
+                logger.info(f"{tag} 받지 못한 건이라 건너뜁니다. (사유 {reason}, --upload-only 는 검색하지 않음)")
+                continue
             if check_gcs_before_search and gcs_posts_exists(store, user, ymd):
                 # 수집하지 않았으므로 상태 파일에 기록하지 않는다. (다음 실행에서도 GCS 확인만 다시 하고,
                 # --on-exists merge 로 실행하면 수집해 병합한다) 검색 사이 대기·연속 실패 수에도 넣지 않는다.
@@ -1420,11 +1526,14 @@ def run_history(users: list, dates: list, collector, store, execute: bool = Fals
                     # _abort_scraping 은 사유를 ERROR 로그로 남긴 뒤 예외를 올린다
                     pass
                 break
+        if upload_only and summary.gcs_failures:
+            # 업로드만 모드는 반영이 할 일의 전부라 반영 실패를 종료 코드에 넣는다 (기존 모드는 WARNING 만)
+            summary.exit_code = 1
         return summary
     finally:
         if browser["started"]:
             collector.close()
-        log_run_summary(summary, users, dates, states, mode)
+        log_run_summary(summary, users, dates, states, mode, upload_only=upload_only, execute=execute)
 
 
 # ============================================================
@@ -1453,8 +1562,14 @@ def build_parser() -> argparse.ArgumentParser:
                 "  GCS 없이 미리보기 (GCS 인증 없는 장비. 로컬 tweet_cookies.json 사용, GCS 비교 생략):\n"
                 "    --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203 --no-gcs\n"
                 "    (data/tweet_history 를 GCS 를 쓸 수 있는 장비로 옮겨 같은 범위를 --execute 로 실행하면 반영)\n"
+                "  업로드만 (쿠키 로그인 없이 by-profile 출력 폴더의 다 받은 날만 GCS 에 올림):\n"
+                "    --usernames semi_journal_jp --start-ymd 20260101 --end-ymd 20261128 --upload-only "
+                "--work-dir <폴더>            (업로드 미리보기)\n"
+                "    --usernames semi_journal_jp --start-ymd 20260101 --end-ymd 20261128 --upload-only "
+                "--work-dir <폴더> --execute  (업로드)\n"
                 "중단돼도 같은 명령으로 다시 실행하면 남은 것만 이어서 수집합니다.\n"
-                "로컬 결과: data/tweet_history/{yyyymmdd}/{user}_posts.json, 상태: data/tweet_history/state/{user}.json"))
+                "로컬 결과: data/tweet_history/{yyyymmdd}/{user}_posts.json, 상태: data/tweet_history/state/{user}.json "
+                "(--work-dir 로 바꿀 수 있음)"))
 
     user_group = parser.add_mutually_exclusive_group()
     user_group.add_argument("--usernames", default=None,
@@ -1477,6 +1592,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-gcs", action="store_true",
                         help="GCS 를 쓰지 않음 (GCS 인증 불필요, 미리보기 전용). GCS 기존 파일 비교를 생략하고 "
                              "--local-cookies 를 자동으로 켬. --execute 와 함께 쓸 수 없음")
+    parser.add_argument("--upload-only", action="store_true",
+                        help="쿠키를 내려받지 않고 브라우저를 띄우지 않으며 검색하지 않음. 상태 ok·로컬 파일 있음·GCS none "
+                             "(--on-exists merge 이면 skipped 도)인 건만 GCS 에 올리고, 수집이 필요한 건은 받지 못함으로 셈. "
+                             "--execute 가 없으면 GCS 를 쓰지 않는 업로드 미리보기. --no-gcs, --local-cookies 와 함께 쓸 수 없음")
+    parser.add_argument("--work-dir", default=None,
+                        help="작업 폴더 (상태 파일·로컬 수집 결과를 읽고 쓰는 곳, 기본값: data/tweet_history). "
+                             "이미 있는 폴더여야 함")
     parser.add_argument("--max-minutes", type=float, default=None,
                         help="실행 시간 한도(분). 넘으면 처리 중이던 유저·일자까지 저장하고 끝냄")
     parser.add_argument("--delay-min", type=float, default=DEFAULT_DELAY_RANGE[0],
@@ -1489,6 +1611,7 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(parser: argparse.ArgumentParser, args, today: dt.date) -> tuple:
     """
     파싱한 인자를 검증하고 (유저 목록, 일자 목록)을 돌려줍니다. 오류면 parser.error 로 끝냅니다(SystemExit).
+    --work-dir 는 있는 폴더인지 확인하고 절대 경로로 바꿔 args.work_dir 에 다시 넣습니다. (폴더를 만들지 않음)
     네트워크에 접근하지 않습니다.
     """
     if not (math.isfinite(args.delay_min) and math.isfinite(args.delay_max)
@@ -1499,6 +1622,16 @@ def validate_args(parser: argparse.ArgumentParser, args, today: dt.date) -> tupl
     if args.no_gcs and args.execute:
         parser.error("--no-gcs 는 --execute 와 함께 쓸 수 없습니다. (GCS 에 반영하려면 GCS 를 쓸 수 있는 장비에서 "
                      "--no-gcs 없이 실행)")
+    if args.upload_only and args.no_gcs:
+        parser.error("--upload-only 는 --no-gcs 와 함께 쓸 수 없습니다. (업로드에는 GCS 가 필요하고, "
+                     "--execute 없는 --upload-only 미리보기는 GCS 를 쓰지 않습니다)")
+    if args.upload_only and args.local_cookies:
+        parser.error("--upload-only 는 --local-cookies 와 함께 쓸 수 없습니다. (쿠키를 쓰지 않는 모드입니다)")
+    if args.work_dir is not None:
+        # 오타로 빈 폴더를 만들어 모든 날을 기록 없음으로 보는 일을 막으려고 없는 폴더는 받지 않는다
+        if not os.path.isdir(args.work_dir):
+            parser.error(f"--work-dir 폴더가 없습니다: {args.work_dir} (이미 있는 폴더를 지정하세요)")
+        args.work_dir = os.path.abspath(args.work_dir)
     try:
         users = resolve_usernames(args.usernames, args.user_list)
         dates = build_dates(args.start_ymd, args.end_ymd, today)
@@ -1523,6 +1656,13 @@ def main(argv=None, collector=None, store=None) -> int:
     if args.no_gcs and not args.local_cookies:
         args.local_cookies = True
         logger.info("--no-gcs 라 --local-cookies 를 자동으로 켭니다. (프로젝트 루트의 tweet_cookies.json 사용)")
+    if args.work_dir:
+        logger.info(f"작업 폴더(--work-dir): {args.work_dir}")
+    if args.upload_only:
+        logger.info("업로드만(--upload-only): 쿠키를 내려받지 않고 브라우저를 띄우지 않습니다. "
+                    "수집이 필요한 건은 검색하지 않고 받지 못함으로 셉니다.")
+        if not args.execute:
+            logger.info("--execute 가 없어 업로드 미리보기입니다. GCS 를 읽거나 쓰지 않고 파일·상태도 바꾸지 않습니다.")
 
     stop_flag = {"stop": False}
 
@@ -1532,9 +1672,12 @@ def main(argv=None, collector=None, store=None) -> int:
 
     try:
         # --no-gcs 이면 GCS 클라이언트를 만들지 않는다 (GCS 인증 없이 실행. run_history 는 store 를 쓰지 않음)
-        if store is None and not args.no_gcs:
+        # 업로드 미리보기(--upload-only, --execute 없음)도 GCS 를 쓰지 않으므로 만들지 않는다
+        upload_preview = args.upload_only and not args.execute
+        if store is None and not args.no_gcs and not upload_preview:
             store = create_store()
-        if collector is None:
+        # --upload-only 이면 수집기를 만들지 않는다 (브라우저·쿠키 로그인 코드에 닿지 않음. run_history 는 collector 를 쓰지 않음)
+        if collector is None and not args.upload_only:
             collector = SearchCollector()
         previous_handlers = {sig: signal.signal(sig, handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
@@ -1543,7 +1686,8 @@ def main(argv=None, collector=None, store=None) -> int:
                                   local_cookies=args.local_cookies, max_minutes=args.max_minutes,
                                   delay_range=(args.delay_min, args.delay_max),
                                   stop_requested=lambda: stop_flag["stop"],
-                                  work_dir=WORK_DIR, now=utc_now, no_gcs=args.no_gcs)
+                                  work_dir=args.work_dir or WORK_DIR, now=utc_now, no_gcs=args.no_gcs,
+                                  upload_only=args.upload_only)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)

@@ -5,6 +5,7 @@ src/services/tweet_scrapper_history.py 단위 테스트
 X(Selenium)와 GCS 에는 접속하지 않는다. 수집기·저장소는 가짜 객체를 주입하고, 파일은 tmp_path 에만 쓴다.
 """
 import os
+import re
 import site
 import json
 import signal
@@ -2279,3 +2280,658 @@ def test_gcs_store_download_cookies(ret, exc, expected):
     assert kwargs["file_name"] == "tweet_cookies.json"
     assert kwargs["bucket_name"] == "gcs-private-pjt-data"
     assert (kwargs["gcs_base_path"], kwargs["date_str"]) == ("config", "20000101")
+
+
+# ------------------------------------------------------------------ 18. 업로드만 (--upload-only), 작업 폴더 (--work-dir)
+# 기대값은 doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md 3.2 절과 4장 단계 B 에서 가져온다.
+# 업로드만 모드는 쿠키를 내려받지 않고, 수집기를 만들거나 부르지 않으며, 검색하지 않는다.
+
+
+OLD_UPDATED_AT = "2026-12-01T00:00:00Z"
+UPLOAD_ARGV = ["--usernames", USER, "--start-ymd", "20261101", "--end-ymd", "20261105", "--upload-only"]
+
+
+def state_entry(status, posts=0, gcs="none", include_replies=False, **extra):
+    entry = dict(status=status, posts=posts, gcs=gcs, include_replies=include_replies, updated_at=OLD_UPDATED_AT)
+    entry.update(extra)
+    return entry
+
+
+def ok_entry(posts=1, gcs="none", include_replies=False, **extra):
+    return state_entry("ok", posts, gcs, include_replies, **extra)
+
+
+def prepare_upload_dir(env, dates):
+    """
+    업로드만 모드의 표준 작업 폴더 (일자 5개)
+      d0 ok·gcs none·로컬 파일 2건 -> 올림
+      d1 empty                      -> 건너뜀
+      d2 ok·gcs uploaded            -> 건너뜀
+      d3 기록 없음                  -> 받지 못함 (no_state)
+      d4 ok·gcs none·로컬 파일 1건 -> 올림
+    """
+    env.write_state({dates[0]: ok_entry(2), dates[1]: state_entry("empty"), dates[2]: ok_entry(1, gcs="uploaded"),
+                     dates[4]: ok_entry(1)})
+    env.write_local(dates[0], [make_post(USER, dates[0], 1), make_post(USER, dates[0], 2)])
+    env.write_local(dates[2], [make_post(USER, dates[2], 1)])
+    env.write_local(dates[4], [make_post(USER, dates[4], 1)])
+
+
+def capture_run_history(monkeypatch):
+    """main 이 run_history 에 넘긴 위치 인자·키워드 인자와 돌려받은 RunSummary 를 기록한다"""
+    seen = {}
+    real_run_history = hist.run_history
+
+    def spy(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        seen["summary"] = real_run_history(*args, **kwargs)
+        return seen["summary"]
+    monkeypatch.setattr(hist, "run_history", spy)
+    return seen
+
+
+def summary_records(caplog):
+    return [r for r in caplog.records if r.getMessage().startswith("수집 결과 (")]
+
+
+def test_upload_only_main_uploads_ok_none_items_without_collector_or_cookies(env, monkeypatch):
+    """
+    1. --upload-only --execute 는 collector 를 주지 않아도 SearchCollector()(isolate 가 막음)·쿠키 다운로드·브라우저 없이
+       ok·gcs none·로컬 파일 있음 건만 올리고 상태를 uploaded 로 바꾼다.
+    """
+    d = dates_n(5)
+    prepare_upload_dir(env, d)
+    seen = capture_run_history(monkeypatch)
+    store = env.store(cookies_ok=False)   # 쿠키를 내려받으려 하면 실패하도록 둔다
+    code = hist.main(UPLOAD_ARGV + ["--execute", "--work-dir", env.work_dir], store=store)
+    assert code == 0
+    assert seen["args"][2] is None                       # 수집기를 만들지 않음
+    assert seen["kwargs"]["upload_only"] is True and seen["kwargs"]["execute"] is True
+    assert store.cookie_calls == 0 and "cookies" not in env.events
+    assert [(u["ymd"], u["if_generation_match"]) for u in store.uploads] == [(d[0], 0), (d[4], 0)]
+    assert store.uploaded_posts(0) == [make_post(USER, d[0], 1), make_post(USER, d[0], 2)]
+    entries = env.entries()
+    assert {ymd: e["gcs"] for ymd, e in entries.items()} == \
+        {d[0]: "uploaded", d[1]: "none", d[2]: "uploaded", d[4]: "uploaded"}
+    assert entries[d[0]] == ok_entry(2, gcs="uploaded", updated_at=FIXED_NOW_STR)
+    assert entries[d[2]] == ok_entry(1, gcs="uploaded")  # 이미 올린 건은 그대로
+    assert d[3] not in entries                           # 받지 못한 건은 상태 파일에 기록하지 않음
+    assert seen["summary"].not_collected == [(USER, d[3], "no_state")]
+
+
+def test_upload_only_collect_items_are_not_collected_and_reasons_are_recorded(env):
+    """
+    2. 기록 없음·error·incomplete·알 수 없는 상태·답글 설정 다름·ok 인데 로컬 파일 없음 건은
+       collect_day·start·GCS 기존 파일 확인 없이 summary.not_collected 에 사유와 함께 남고 상태도 바뀌지 않는다.
+    """
+    d = dates_n(8)
+    entries = {d[1]: state_entry("error", detail="boom"), d[2]: state_entry("incomplete", detail="limit"),
+               d[3]: ok_entry(1, include_replies=True), d[4]: state_entry("empty", include_replies=True),
+               d[5]: ok_entry(1),                       # 로컬 파일 없음
+               d[6]: {"posts": 0, "gcs": "none"},        # status 가 없는 항목 (알 수 없는 상태)
+               d[7]: ok_entry(1)}
+    env.write_state(entries)
+    env.write_local(d[3], [make_post(USER, d[3], 1)])
+    env.write_local(d[7], [make_post(USER, d[7], 1)])
+    collector, store = env.collector(), env.store()
+    summary = env.run(collector, store, dates=d, execute=True, upload_only=True)
+
+    assert collector.calls == [] and collector.started == 0 and collector.closed == 0
+    assert store.cookie_calls == 0 and env.sleeps == []
+    assert summary.not_collected == [(USER, d[0], "no_state"), (USER, d[1], "not_finished"),
+                                     (USER, d[2], "not_finished"), (USER, d[3], "replies_mismatch"),
+                                     (USER, d[4], "replies_mismatch"), (USER, d[5], "local_missing"),
+                                     (USER, d[6], "not_finished")]
+    # 받지 못한 건은 GCS 기존 파일도 확인하지 않는다 (--on-exists skip 이지만 read 는 올린 d7 의 1번뿐)
+    assert env.events == ["read", "upload"]
+    assert [u["ymd"] for u in store.uploads] == [d[7]]
+    assert summary.exit_code == 0 and summary.stop_reason is None
+    assert summary.existing_skipped == [] and sum(summary.collected.values()) == 0 and summary.processed == [(USER, d[7])]
+    after = env.entries()
+    assert {ymd: after[ymd] for ymd in entries if ymd != d[7]} == {ymd: e for ymd, e in entries.items() if ymd != d[7]}
+
+
+def test_upload_only_run_history_accepts_none_collector(env):
+    """3. collector=None 이어도 받지 못할 건과 올릴 건이 섞인 실행이 예외 없이 끝난다."""
+    d = dates_n(3)
+    env.write_state({d[1]: ok_entry(1)})
+    env.write_local(d[1], [make_post(USER, d[1], 1)])
+    store = env.store()
+    summary = env.run(None, store, dates=d, execute=True, upload_only=True)
+    assert summary.exit_code == 0 and summary.stop_reason is None
+    assert [u["ymd"] for u in store.uploads] == [d[1]]
+    assert summary.not_collected == [(USER, d[0], "no_state"), (USER, d[2], "no_state")]
+
+
+@pytest.mark.parametrize("on_exists", ["merge", "skip"])
+def test_upload_only_gcs_skipped_item_follows_on_exists(env, on_exists):
+    """4. gcs skipped 건은 --on-exists merge 면 로컬 파일로 병합해 올리고, skip 이면 GCS 를 읽지도 않고 그대로 둔다."""
+    ymd = "20261101"
+    existing = [make_post(USER, ymd, 9)]
+    env.write_state({ymd: ok_entry(2, gcs="skipped")})
+    env.write_local(ymd, [make_post(USER, ymd, 1), make_post(USER, ymd, 9)])
+    store = env.store(files={(ymd, USER): (existing, 7)})
+    summary = env.run(None, store, dates=[ymd], execute=True, upload_only=True, on_exists=on_exists)
+    assert summary.exit_code == 0 and summary.not_collected == []
+    if on_exists == "merge":
+        assert [(u["ymd"], u["if_generation_match"]) for u in store.uploads] == [(ymd, 7)]
+        assert store.uploaded_posts() == existing + [make_post(USER, ymd, 1)]
+        assert env.entries()[ymd]["gcs"] == "merged" and summary.reflected == 1
+    else:
+        assert store.uploads == [] and env.events == []
+        assert env.entries()[ymd] == ok_entry(2, gcs="skipped")
+        assert summary.planned[hist.ACTION_SKIP] == 1 and summary.reflected == 0
+
+
+def test_upload_only_preview_via_main_touches_no_gcs_and_changes_nothing(env, monkeypatch, caplog):
+    """
+    5. --execute 없는 --upload-only (업로드 미리보기): create_store·SearchCollector 없이(isolate 가 막음) 올릴 건만 세고
+       파일·상태를 바꾸지 않으며 종료 코드 0 이다.
+    """
+    d = dates_n(5)
+    prepare_upload_dir(env, d)
+    before = snapshot_tree(env.work_dir)
+    seen = capture_run_history(monkeypatch)
+    with caplog.at_level("INFO"):
+        code = hist.main(UPLOAD_ARGV + ["--work-dir", env.work_dir])
+    assert code == 0
+    assert seen["args"][2] is None and seen["args"][3] is None   # 수집기·GCS 저장소를 만들지 않음
+    summary = seen["summary"]
+    assert summary.upload_planned == 2 and summary.reflected == 0 and summary.gcs_failures == 0
+    assert sum(summary.gcs_results.values()) == 0 and summary.processed == []
+    assert summary.not_collected == [(USER, d[3], "no_state")]
+    assert snapshot_tree(env.work_dir) == before
+    assert f"[{USER} {d[0]}] 올릴 건 (미리보기, 게시글 2건)" in caplog.text
+    assert f"[{USER} {d[4]}] 올릴 건 (미리보기, 게시글 1건)" in caplog.text
+
+
+def test_upload_only_preview_never_touches_store_and_counts_merge_candidates(env):
+    """5. 업로드 미리보기는 store 가 주어져도 쓰지 않고, --on-exists merge 면 gcs skipped 건도 올릴 건으로 센다."""
+    d = dates_n(4)
+    env.write_state({d[0]: ok_entry(1), d[1]: ok_entry(1, gcs="skipped"), d[2]: ok_entry(1, gcs="merged"),
+                     d[3]: state_entry("error")})
+    for ymd in d[:3]:
+        env.write_local(ymd, [make_post(USER, ymd, 1)])
+    before = snapshot_tree(env.work_dir)
+    store = UntouchableStore()
+    summary = env.run(None, store, dates=d, upload_only=True, on_exists=hist.ON_EXISTS_MERGE)
+    assert summary.exit_code == 0 and store.touched == []
+    assert summary.upload_planned == 2 and summary.planned[hist.ACTION_SKIP] == 1
+    assert summary.not_collected == [(USER, d[3], "not_finished")]
+    assert snapshot_tree(env.work_dir) == before
+
+
+@pytest.mark.parametrize("extra,message", [
+    (["--no-gcs"], "--upload-only 는 --no-gcs 와 함께 쓸 수 없습니다"),
+    (["--local-cookies"], "--upload-only 는 --local-cookies 와 함께 쓸 수 없습니다"),
+    (["--local-cookies", "--execute"], "--upload-only 는 --local-cookies 와 함께 쓸 수 없습니다"),
+], ids=["no-gcs", "local-cookies", "local-cookies execute"])
+def test_upload_only_rejects_no_gcs_and_local_cookies_with_exit_1(env, capsys, extra, message):
+    """6. --upload-only 와 --no-gcs·--local-cookies 는 인자 오류(종료 코드 1)이고 수집기·저장소에 닿지 않는다."""
+    collector, store = env.collector(), env.store()
+    assert hist.main(UPLOAD_ARGV + extra, collector=collector, store=store) == 1
+    assert env.events == [] and collector.calls == [] and collector.started == 0 and store.cookie_calls == 0
+    assert not os.path.exists(hist.WORK_DIR)
+    assert message in capsys.readouterr().err
+
+
+def test_run_history_rejects_upload_only_with_no_gcs(env):
+    """6. run_history 도 upload_only 와 no_gcs 를 함께 받지 않는다."""
+    with pytest.raises(ValueError):
+        env.run(None, None, dates=dates_n(1), upload_only=True, no_gcs=True, local_cookies=True)
+    assert not os.path.exists(env.state_file())
+
+
+def test_work_dir_must_be_an_existing_folder(env, tmp_path, capsys):
+    """7. --work-dir 가 없는 폴더이거나 파일이면 어느 모드든 인자 오류(종료 코드 1)이고 폴더를 만들지 않는다."""
+    missing = str(tmp_path / "no_such_dir")
+    a_file = tmp_path / "a_file"
+    a_file.write_text("x", encoding="utf-8")
+    collector, store = env.collector(), env.store()
+    for work_dir in (missing, str(a_file)):
+        for extra in ([], ["--execute"], ["--upload-only"], ["--upload-only", "--execute"]):
+            argv = ["--usernames", USER, "--start-ymd", "20261101", "--end-ymd", "20261102",
+                    "--work-dir", work_dir] + extra
+            assert hist.main(argv, collector=collector, store=store) == 1, (work_dir, extra)
+    assert env.events == [] and collector.calls == []
+    assert not os.path.exists(missing) and not os.path.exists(hist.WORK_DIR)
+    assert "--work-dir" in capsys.readouterr().err
+
+
+def test_work_dir_is_used_for_state_and_local_files_in_every_mode(env, tmp_path, monkeypatch):
+    """
+    7. --work-dir 를 주면 수집(미리보기)과 업로드만 모두 그 폴더의 상태·로컬 파일을 쓰고 hist.WORK_DIR 은 건드리지 않는다.
+       상대 경로는 절대 경로로 바꿔 넘긴다.
+    """
+    os.makedirs(env.work_dir)
+    monkeypatch.chdir(tmp_path)
+    seen = capture_run_history(monkeypatch)
+    base = ["--usernames", USER, "--start-ymd", "20261101", "--end-ymd", "20261102",
+            "--delay-min", "0", "--delay-max", "0", "--work-dir", "work"]
+
+    collector = env.collector()
+    assert hist.main(base, collector=collector, store=env.store()) == 0   # 기존 수집 미리보기
+    passed = seen["kwargs"]["work_dir"]
+    assert os.path.isabs(passed) and os.path.realpath(passed) == os.path.realpath(env.work_dir)
+    assert seen["kwargs"]["upload_only"] is False
+    assert collector.collected == [(USER, "20261101"), (USER, "20261102")]
+    assert sorted(env.entries()) == ["20261101", "20261102"]
+    assert os.path.isfile(env.local_path("20261101"))
+
+    store = env.store()
+    assert hist.main(base + ["--upload-only", "--execute"], store=store) == 0
+    assert sorted(u["ymd"] for u in store.uploads) == ["20261101", "20261102"]
+    assert all(e["gcs"] == "uploaded" for e in env.entries().values())
+    assert not os.path.exists(hist.WORK_DIR)
+
+
+def test_main_without_work_dir_still_uses_work_dir_constant(env, monkeypatch):
+    """7. --work-dir 를 주지 않으면 지금처럼 WORK_DIR 을 쓴다 (upload_only=False)."""
+    seen = capture_run_history(monkeypatch)
+    code, _, _ = run_main(env, ["--usernames", USER])
+    assert code == 0
+    assert seen["kwargs"]["work_dir"] == hist.WORK_DIR and seen["kwargs"]["upload_only"] is False
+    assert os.path.isfile(hist.state_path(USER))
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("network"), hist.ConcurrentModificationError("conflict")])
+def test_upload_only_gcs_failure_exits_1_and_keeps_gcs_none(env, exc):
+    """8. 업로드만 모드에서 GCS 반영에 실패하면 다음 건은 계속 올리고 종료 코드 1, 실패한 건의 상태는 gcs none 그대로다."""
+    d = dates_n(2)
+    env.write_state({ymd: ok_entry(1) for ymd in d})
+    for ymd in d:
+        env.write_local(ymd, [make_post(USER, ymd, 1)])
+    store = env.store()
+    store.upload_exc_for[d[0]] = exc
+    summary = env.run(None, store, dates=d, execute=True, upload_only=True)
+    assert summary.exit_code == 1 and summary.gcs_failures == 1 and summary.stop_reason is None
+    assert env.entries()[d[0]] == ok_entry(1)        # 다음 실행에서 다시 올림
+    assert env.entries()[d[1]]["gcs"] == "uploaded"
+
+
+def test_upload_only_unreadable_local_file_at_upload_is_a_gcs_failure(env, monkeypatch):
+    """8. 계획 뒤 로컬 파일을 읽지 못하면(경합) 올리지 않고 GCS 반영 실패로 세어 종료 코드 1 이다."""
+    ymd = "20261101"
+    env.write_state({ymd: ok_entry(1)})
+    env.write_local(ymd, [make_post(USER, ymd, 1)])
+    real_load = hist.load_local_posts
+    calls = {"n": 0}
+
+    def load_once(path):
+        calls["n"] += 1
+        return real_load(path) if calls["n"] == 1 else None   # 계획 때만 읽힌다
+    monkeypatch.setattr(hist, "load_local_posts", load_once)
+    store = env.store()
+    summary = env.run(None, store, dates=[ymd], execute=True, upload_only=True)
+    assert summary.exit_code == 1 and summary.gcs_failures == 1 and store.uploads == []
+    assert env.entries()[ymd] == ok_entry(1)
+
+
+def test_upload_only_preview_unreadable_local_file_is_counted_as_local_missing(env, monkeypatch):
+    """5. 업로드 미리보기에서 계획 뒤 로컬 파일을 읽지 못하면 올릴 건에서 빼고 받지 못함(local_missing)으로 센다."""
+    ymd = "20261101"
+    env.write_state({ymd: ok_entry(1)})
+    env.write_local(ymd, [make_post(USER, ymd, 1)])
+    real_load = hist.load_local_posts
+    calls = {"n": 0}
+
+    def load_once(path):
+        calls["n"] += 1
+        return real_load(path) if calls["n"] == 1 else None   # 계획 때만 읽힌다
+    monkeypatch.setattr(hist, "load_local_posts", load_once)
+    summary = env.run(None, UntouchableStore(), dates=[ymd], upload_only=True)
+    assert summary.exit_code == 0 and summary.upload_planned == 0
+    assert summary.not_collected == [(USER, ymd, "local_missing")]
+
+
+def test_existing_execute_mode_gcs_failure_still_exits_0(env):
+    """8. 기존 --execute 의 종료 코드 규칙은 그대로다 (같은 상황에서 upload_only 가 아니면 0)."""
+    d = dates_n(2)
+    env.write_state({ymd: ok_entry(1) for ymd in d})
+    for ymd in d:
+        env.write_local(ymd, [make_post(USER, ymd, 1)])
+    store = env.store()
+    store.upload_exc_for[d[0]] = RuntimeError("network")
+    summary = env.run(env.collector(), store, dates=d, execute=True)
+    assert summary.exit_code == 0 and summary.gcs_failures == 1
+
+
+def test_upload_only_stop_signal_exits_1(env):
+    """9. 업로드만 모드에서 종료 신호를 받으면 그 뒤 건은 올리지 않고 종료 코드 1 이다."""
+    d = dates_n(3)
+    env.write_state({ymd: ok_entry(1) for ymd in d})
+    for ymd in d:
+        env.write_local(ymd, [make_post(USER, ymd, 1)])
+    store = env.store()
+    summary = env.run(None, store, dates=d, execute=True, upload_only=True,
+                      stop_requested=lambda: len(store.uploads) >= 1)
+    assert summary.exit_code == 1 and summary.stop_reason == "signal"
+    assert [u["ymd"] for u in store.uploads] == [d[0]]
+    assert env.entries()[d[1]] == ok_entry(1) and env.entries()[d[2]] == ok_entry(1)
+
+
+def test_upload_only_sigterm_through_main_exits_1_and_restores_handlers(env):
+    """9. main 으로 실행 중 SIGTERM 을 받으면 처리 중인 건까지 올리고 종료 코드 1, 신호 처리기는 되돌린다."""
+    d = dates_n(5)
+    prepare_upload_dir(env, d)
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    class SigtermStore(FakeStore):
+        def upload_posts(self, ymd, user, content, if_generation_match):
+            uri = super().upload_posts(ymd, user, content, if_generation_match)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return uri
+
+    store = SigtermStore(events=env.events)
+    assert hist.main(UPLOAD_ARGV + ["--execute", "--work-dir", env.work_dir], store=store) == 1
+    assert [u["ymd"] for u in store.uploads] == [d[0]]
+    assert env.entries()[d[0]]["gcs"] == "uploaded" and env.entries()[d[4]]["gcs"] == "none"
+    assert {sig: signal.getsignal(sig) for sig in before} == before
+
+
+def prepare_summary_dir(env, d):
+    """요약 로그 확인용: d0 올림, d1 error, d2 답글 설정 다름, d3 ok 인데 로컬 파일 없음, d4 기록 없음"""
+    env.write_state({d[0]: ok_entry(1), d[1]: state_entry("error"), d[2]: ok_entry(1, include_replies=True),
+                     d[3]: ok_entry(1)})
+    env.write_local(d[0], [make_post(USER, d[0], 1)])
+    env.write_local(d[2], [make_post(USER, d[2], 1)])
+
+
+def test_upload_only_summary_log_appends_not_collected_counts(env, caplog):
+    """10. 요약 로그는 '수집 결과 (업로드만 실행): ' 로 시작하고 기존 형식 뒤에 받지 못함 건수가 붙으며, 받지 못함이 있으면 WARNING 이다."""
+    d = dates_n(5)
+    prepare_summary_dir(env, d)
+    with caplog.at_level("INFO"):
+        env.run(None, env.store(), dates=d, execute=True, upload_only=True)
+    [record] = summary_records(caplog)
+    message = record.getMessage()
+    assert record.levelno == logging.WARNING
+    assert message.startswith(
+        "수집 결과 (업로드만 실행): 대상 5건 [ok 3, empty 0, incomplete 0, error 1, 검색 생략(GCS 기존 파일) 0, 미수집 1], "
+        "GCS(ok 건) [uploaded 1, merged 0, skipped 0, none 2], "
+        "이번 실행 [수집 0건, 반영만 1건, GCS 기존 파일이 있어 검색하지 않음 0건, 건너뜀 0건, GCS 반영 실패 0건], "
+        "받지 못함 4건 (상태 없음 1, 미완료 1, 답글 설정 다름 1, 로컬 파일 없음 1)")
+    assert "올릴 건" not in message and "다시 수집합니다" not in message
+
+
+def test_upload_only_preview_summary_log_has_upload_planned(env, caplog):
+    """10. 업로드 미리보기의 요약 로그는 '수집 결과 (업로드만 미리보기): ' 로 시작하고 받지 못함 뒤에 올릴 건 수가 붙는다."""
+    d = dates_n(5)
+    prepare_summary_dir(env, d)
+    with caplog.at_level("INFO"):
+        env.run(None, None, dates=d, upload_only=True)
+    [record] = summary_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().startswith(
+        "수집 결과 (업로드만 미리보기): 대상 5건 [ok 3, empty 0, incomplete 0, error 1, 검색 생략(GCS 기존 파일) 0, "
+        "미수집 1], GCS(ok 건) [uploaded 0, merged 0, skipped 0, none 3], "
+        "이번 실행 [수집 0건, 반영만 0건, GCS 기존 파일이 있어 검색하지 않음 0건, 건너뜀 0건, GCS 반영 실패 0건], "
+        "받지 못함 4건 (상태 없음 1, 미완료 1, 답글 설정 다름 1, 로컬 파일 없음 1), 올릴 건 1건")
+
+
+def test_upload_only_summary_log_is_info_when_everything_uploaded_and_shows_stop_reason_last(env, caplog):
+    """10. 받지 못함·GCS 반영 실패가 없으면 INFO 이고, 중단 사유는 기존처럼 맨 뒤에 붙는다."""
+    d = dates_n(2)
+    env.write_state({ymd: ok_entry(1) for ymd in d})
+    for ymd in d:
+        env.write_local(ymd, [make_post(USER, ymd, 1)])
+    with caplog.at_level("INFO"):
+        env.run(None, env.store(), dates=d, execute=True, upload_only=True)
+    [record] = summary_records(caplog)
+    assert record.levelno == logging.INFO
+    assert record.getMessage().endswith(
+        "받지 못함 0건 (상태 없음 0, 미완료 0, 답글 설정 다름 0, 로컬 파일 없음 0)")
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        env.run(None, env.store(), dates=dates_n(2, "20261201"), execute=True, upload_only=True,
+                stop_requested=lambda: True)
+    [record] = summary_records(caplog)
+    assert record.getMessage().endswith(
+        "받지 못함 0건 (상태 없음 0, 미완료 0, 답글 설정 다름 0, 로컬 파일 없음 0), 중단 사유 signal (종료 코드 1)")
+
+
+def test_existing_mode_summary_log_is_unchanged(env, caplog):
+    """10. 기존 모드의 요약 로그는 한 글자도 바뀌지 않는다 (scripts/run_tweet_scrapper_history_driver.sh 가 grep 함)."""
+    d = dates_n(3)
+    results = {d[0]: ok_result(USER, d[0], 2), d[1]: hist.CollectResult(hist.STATUS_EMPTY), d[2]: err_result("boom")}
+    with caplog.at_level("INFO"):
+        env.run(env.collector(results=results), env.store(), dates=d)
+    [record] = summary_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        "수집 결과 (미리보기): 대상 3건 [ok 1, empty 1, incomplete 0, error 1, 검색 생략(GCS 기존 파일) 0, 미수집 0], "
+        "GCS(ok 건) [uploaded 0, merged 0, skipped 0, none 1], "
+        "이번 실행 [수집 3건, 반영만 0건, GCS 기존 파일이 있어 검색하지 않음 0건, 건너뜀 0건, GCS 반영 실패 0건]"
+        " - error·incomplete 는 같은 명령으로 다시 실행하면 다시 수집합니다.")
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        env.run(env.collector(), env.store(), dates=dates_n(2, "20261201"), execute=True)
+    [record] = summary_records(caplog)
+    message = record.getMessage()
+    assert record.levelno == logging.INFO
+    assert message == (
+        "수집 결과 (실행): 대상 2건 [ok 2, empty 0, incomplete 0, error 0, 검색 생략(GCS 기존 파일) 0, 미수집 0], "
+        "GCS(ok 건) [uploaded 2, merged 0, skipped 0, none 0], "
+        "이번 실행 [수집 2건, 반영만 0건, GCS 기존 파일이 있어 검색하지 않음 0건, 건너뜀 0건, GCS 반영 실패 0건]")
+    assert re.search(r"incomplete 0, error 0, .*미수집 0\]", message)   # 드라이버의 완료 판정
+
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        env.run(env.collector(), env.store(), dates=dates_n(2, "20261205"), stop_requested=lambda: True)
+    [record] = summary_records(caplog)
+    assert record.getMessage() == (
+        "수집 결과 (미리보기): 대상 2건 [ok 0, empty 0, incomplete 0, error 0, 검색 생략(GCS 기존 파일) 0, 미수집 2], "
+        "GCS(ok 건) [uploaded 0, merged 0, skipped 0, none 0], "
+        "이번 실행 [수집 0건, 반영만 0건, GCS 기존 파일이 있어 검색하지 않음 0건, 건너뜀 0건, GCS 반영 실패 0건], "
+        "중단 사유 signal (종료 코드 1)")
+    assert "받지 못함" not in caplog.text and "올릴 건" not in caplog.text
+
+
+def test_upload_only_keeps_source_key_and_changes_only_gcs_fields(env):
+    """11. 상태 항목에 "source": "fx_profile" 가 있어도 반영 뒤 남고 gcs·updated_at 만 바뀐다."""
+    ymd = "20261101"
+    entry = ok_entry(2, source="fx_profile")
+    env.write_state({ymd: entry})
+    env.write_local(ymd, [make_post(USER, ymd, 1), make_post(USER, ymd, 2)])
+    env.run(None, env.store(), dates=[ymd], execute=True, upload_only=True)
+    assert env.entries()[ymd] == dict(entry, gcs="uploaded", updated_at=FIXED_NOW_STR)
+
+
+@pytest.mark.parametrize("entry,include_replies,reason", [
+    (None, False, "no_state"),
+    ({"status": "error"}, False, "not_finished"),
+    ({"status": "incomplete"}, False, "not_finished"),
+    ({"status": "weird"}, False, "not_finished"),
+    ({"posts": 1, "gcs": "none"}, False, "not_finished"),
+    ({"status": "ok", "gcs": "none", "include_replies": True}, False, "replies_mismatch"),
+    ({"status": "empty", "gcs": "none"}, True, "replies_mismatch"),       # 키가 없으면 False 로 봄
+    ({"status": "ok", "gcs": "none", "include_replies": True}, True, "local_missing"),
+    ({"status": "ok", "gcs": "skipped"}, False, "local_missing"),
+])
+def test_explain_collect_matches_decide_action(entry, include_replies, reason):
+    """decide_action 이 collect 로 정한 건의 사유. 각 경우는 실제로 collect 인 건이다."""
+    assert hist.decide_action(entry, execute=True, on_exists=hist.ON_EXISTS_MERGE, has_local_file=False,
+                              include_replies=include_replies) == hist.ACTION_COLLECT
+    assert hist.explain_collect(entry, include_replies) == reason
+
+
+@pytest.mark.parametrize("extra", [["--include-replies"], ["--max-minutes", "5"], ["--on-exists", "merge"],
+                                   ["--delay-min", "0", "--delay-max", "0"]],
+                         ids=["include-replies", "max-minutes", "on-exists merge", "delay"])
+def test_upload_only_accepts_other_options(env, extra):
+    """3.2.2: --include-replies·--max-minutes·--on-exists·--delay-* 는 --upload-only 와 함께 쓸 수 있다."""
+    d = dates_n(5)
+    prepare_upload_dir(env, d)
+    store = env.store()
+    assert hist.main(UPLOAD_ARGV + ["--execute", "--work-dir", env.work_dir] + extra, store=store) == 0
+    assert store.cookie_calls == 0
+    if extra == ["--include-replies"]:
+        # 기록된 답글 설정(제외)과 달라 받지 못함(replies_mismatch)이 되고 아무것도 올리지 않는다
+        assert store.uploads == []
+    else:
+        assert [u["ymd"] for u in store.uploads] == [d[0], d[4]]
+
+
+def test_help_lists_upload_only_and_work_dir(env, capsys):
+    assert hist.main(["--help"]) == 0
+    out = capsys.readouterr().out
+    assert "--upload-only" in out and "--work-dir" in out
+
+
+# 단계 A(tweet_source_fetch by-profile)와의 연결. 목록 응답은 지어낸 글로 만들고 모양만 FxTwitter
+# /2/profile/{계정}/statuses 의 results[] 를 따른다. (tests/test_tweet_source_fetch.py 의 도우미를 줄여 따로 둠)
+FX_USER = "fx_sample"
+FX_EPOCH_MS = 1288834974657
+FX_NOW = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def fx_post_id(month, day, hour, minute=0):
+    """2026년 그 시각(UTC)에 쓴 글의 id ((id >> 22) + 1288834974657 = 밀리초)"""
+    when = dt.datetime(2026, month, day, hour, minute, tzinfo=dt.timezone.utc)
+    return str((int(when.timestamp() * 1000) - FX_EPOCH_MS) << 22)
+
+
+def fx_status(post_id, text):
+    ts = ((int(post_id) >> 22) + FX_EPOCH_MS) // 1000
+    return {"type": "status", "url": f"https://x.com/{FX_USER}/status/{post_id}", "id": post_id, "text": text,
+            "raw_text": {"text": text, "display_text_range": [0, len(text)], "facets": []},
+            "author": {"screen_name": FX_USER, "id": "999", "name": "Sample"},
+            "created_timestamp": ts, "is_note_tweet": False, "lang": "ja",
+            "replying_to": None, "media": None, "quote": None, "reposted_by": None}
+
+
+class FxPagesClient:
+    """FxProfileClient 대신 쓰는 가짜 조회기. cursor(1쪽은 None) -> FetchResult"""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.cursors = []
+        self.request_count = 0
+
+    def fetch_page(self, handle, cursor=None):
+        self.cursors.append(cursor)
+        self.request_count += 1
+        return self.pages[cursor]
+
+
+def test_upload_only_uploads_by_profile_output_complete_days_only(env, tmp_path, monkeypatch):
+    """
+    12. 단계 A 의 run_by_profile 로 만든 출력 폴더(가짜 조회기)를 --upload-only --execute --work-dir 로 올리면
+        다 받은 ok 날만 올라가고, 다 받은 empty 날은 건너뛰며, 다 받지 못한 날은 no_state 로 남는다.
+    """
+    from src.services import tweet_source_fetch as sf   # 이 테스트만 쓰므로 여기서 읽는다
+
+    def page(statuses, bottom):
+        return sf.FetchResult(kind=sf.FETCH_OK, http_status=200,
+                              body={"code": 200, "results": statuses, "cursor": {"top": "TOP", "bottom": bottom}})
+
+    # p1 상한 12-07 10:00, p2 상한 12-04 15:00 -> 완료 경계 12-04 15:00. 12-05·12-06 은 다 받은 날, 12-02~12-04 는 아님
+    p1 = [fx_status(fx_post_id(12, 7, 10), "架空の投稿です。期間の後。"),
+          fx_status(fx_post_id(12, 5, 20), "架空の投稿です。五日の夜。"),
+          fx_status(fx_post_id(12, 5, 9), "架空の投稿です。五日の朝。")]
+    p2 = [fx_status(fx_post_id(12, 4, 15), "架空の投稿です。四日の午後。"),
+          fx_status(fx_post_id(12, 4, 8), "架空の投稿です。四日の朝。")]
+    out = str(tmp_path / "fx_out")
+    dates = ["20261202", "20261203", "20261204", "20261205", "20261206"]
+    client = FxPagesClient({None: page(p1, "C1"), "C1": page(p2, None)})
+    fx_summary = sf.run_by_profile(FX_USER, dates, out, client=client, execute=True, now=lambda: FX_NOW)
+    assert fx_summary.exit_code == 0 and client.cursors == [None, "C1"]
+    state = hist.load_state(hist.state_path(FX_USER, out))
+    assert {ymd: (e["status"], e["gcs"], e["source"]) for ymd, e in state.items()} == \
+        {"20261205": ("ok", "none", "fx_profile"), "20261206": ("empty", "none", "fx_profile")}
+    assert os.path.isfile(hist.local_posts_path(FX_USER, "20261204", out))   # 다 받지 못한 날도 일자 파일은 있음
+
+    seen = capture_run_history(monkeypatch)
+    store = env.store(cookies_ok=False)
+    argv = ["--usernames", FX_USER, "--start-ymd", dates[0], "--end-ymd", dates[-1],
+            "--upload-only", "--execute", "--work-dir", out]
+    assert hist.main(argv, store=store) == 0
+    assert store.cookie_calls == 0
+    assert [(u["ymd"], u["user"], u["if_generation_match"]) for u in store.uploads] == [("20261205", FX_USER, 0)]
+    with open(hist.local_posts_path(FX_USER, "20261205", out), encoding="utf-8") as f:
+        assert store.uploaded_posts(0) == json.load(f)["data"]
+    assert [p["text"] for p in store.uploaded_posts(0)] == ["架空の投稿です。五日の夜。", "架空の投稿です。五日の朝。"]
+    assert seen["summary"].not_collected == [(FX_USER, "20261202", "no_state"), (FX_USER, "20261203", "no_state"),
+                                             (FX_USER, "20261204", "no_state")]
+    after = hist.load_state(hist.state_path(FX_USER, out))
+    assert after["20261205"] == dict(state["20261205"], gcs="uploaded", updated_at=FIXED_NOW_STR)
+    assert after["20261206"] == state["20261206"]
+    assert sorted(after) == ["20261205", "20261206"]
+    assert not os.path.exists(hist.WORK_DIR)
+
+
+# ------------------------------------------------------------------ 19. 단계 B 독립 검증에서 추가 (변이 확인으로 찾은 틈)
+
+
+def test_upload_only_execute_creates_store_once_but_never_a_collector(env, monkeypatch):
+    """
+    --upload-only --execute 를 store 없이 부르면 GCS 저장소는 만들고(create_store 1번) 수집기는 만들지 않는다.
+    (isolate 픽스처가 SearchCollector() 를 막으므로 만들면 실패한다. 저장소를 안 만들면 올릴 곳이 없다.)
+    """
+    d = dates_n(5)
+    prepare_upload_dir(env, d)
+    store = env.store()
+    created = []
+    monkeypatch.setattr(hist, "create_store", lambda: created.append(1) or store)
+    assert hist.main(UPLOAD_ARGV + ["--execute", "--work-dir", env.work_dir]) == 0
+    assert created == [1]
+    assert [u["ymd"] for u in store.uploads] == [d[0], d[4]]
+    assert store.cookie_calls == 0
+
+
+def test_upload_only_main_and_run_start_logs(env, caplog):
+    """--upload-only 의 시작 안내·실행 계획 로그·받지 못한 건 로그가 문서(README, 계획서 3.2.3)대로 남는다."""
+    d = dates_n(5)
+    prepare_upload_dir(env, d)
+    with caplog.at_level("INFO"):
+        assert hist.main(UPLOAD_ARGV + ["--work-dir", env.work_dir]) == 0
+    text = caplog.text
+    assert f"작업 폴더(--work-dir): {os.path.abspath(env.work_dir)}" in text
+    assert ("업로드만(--upload-only): 쿠키를 내려받지 않고 브라우저를 띄우지 않습니다. "
+            "수집이 필요한 건은 검색하지 않고 받지 못함으로 셉니다.") in text
+    assert "--execute 가 없어 업로드 미리보기입니다. GCS 를 읽거나 쓰지 않고 파일·상태도 바꾸지 않습니다." in text
+    assert ("run (업로드만 미리보기): 대상 5건 (유저 1명 x 일자 5일) - 올릴 건 2건, "
+            "받지 못함(수집이 필요해 검색하지 않음) 1건, 건너뜀 2건") in text
+    assert f"[{USER} {d[3]}] 받지 못한 건이라 건너뜁니다. (사유 no_state, --upload-only 는 검색하지 않음)" in text
+
+    caplog.clear()
+    prepare_upload_dir(env, d)
+    with caplog.at_level("INFO"):
+        assert hist.main(UPLOAD_ARGV + ["--execute", "--work-dir", env.work_dir], store=env.store()) == 0
+    assert "run (업로드만 실행): 대상 5건 (유저 1명 x 일자 5일) - 올릴 건 2건, 받지 못함" in caplog.text
+    assert "업로드 미리보기입니다" not in caplog.text
+
+
+def test_existing_mode_start_logs_are_unchanged_and_have_no_new_lines(env, caplog):
+    """기존 모드(--upload-only·--work-dir 없음)의 시작 로그는 c9e6f98 과 같고, 새 안내 로그는 나오지 않는다."""
+    with caplog.at_level("INFO"):
+        env.run(env.collector(), env.store(), dates=dates_n(3))
+        env.run(env.collector(), env.store(), dates=dates_n(3, "20261201"), execute=True)
+        run_main(env, ["--usernames", USER])
+    text = caplog.text
+    assert "run (미리보기): 대상 3건 (유저 1명 x 일자 3일) - 수집 3건, 반영만 0건, 건너뜀 0건" in text
+    assert ("run (실행): 대상 3건 (유저 1명 x 일자 3일) - 수집 3건 (검색 전에 GCS 기존 파일 확인), "
+            "반영만 0건, 건너뜀 0건") in text
+    for new_line in ("작업 폴더(--work-dir)", "업로드만", "받지 못함", "올릴 건"):
+        assert new_line not in text
+
+
+def test_existing_mode_summary_is_warning_for_incomplete_only_and_for_gcs_failure_only(env, caplog):
+    """기존 모드 요약 로그의 WARNING 조건(incomplete·error 또는 GCS 반영 실패)과 꼬리 문장이 그대로다."""
+    tail = " - error·incomplete 는 같은 명령으로 다시 실행하면 다시 수집합니다."
+    d = dates_n(2)
+    with caplog.at_level("INFO"):
+        env.run(env.collector(results={d[0]: hist.CollectResult(hist.STATUS_INCOMPLETE, detail="limit")}),
+                env.store(), dates=d)
+    [record] = summary_records(caplog)
+    assert record.levelno == logging.WARNING and record.getMessage().endswith(tail)
+
+    caplog.clear()
+    store = env.store()
+    store.upload_exc = RuntimeError("network")
+    with caplog.at_level("INFO"):
+        env.run(env.collector(), store, dates=dates_n(2, "20261201"), execute=True)
+    [record] = summary_records(caplog)
+    assert record.levelno == logging.WARNING and record.getMessage().endswith("GCS 반영 실패 2건]" + tail)
