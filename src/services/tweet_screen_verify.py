@@ -25,6 +25,8 @@ FxTwitter(제3자 서비스)로 받은 본문이 X 의 실제 화면과 같은�
   - 시작할 때와 표본마다 화면을 열기 직전에 일일 배치 시간대(KST 각 배치 시각 5분 전 ~ 20분 뒤)인지 확인하고,
     시간대이면 브라우저를 띄우지 않고 멈춘다(batch_window). 끄는 옵션은 없다.
   - 표본은 SCREEN_MAX_URLS(10)건까지, 화면 사이 대기는 SCREEN_MIN_DELAY_SECONDS(20초) 이상이다(첫 화면 전에는 기다리지 않음).
+    대기 범위는 유한한 수여야 하고 최댓값은 SCREEN_MAX_DELAY_SECONDS(3600초) 이하이며, 어기면 화면을 열기 전에 ValueError 다.
+    범위를 지켜도 실행부는 무작위 대기 값이 20초보다 작거나 유한하지 않으면 20초로 올려 잔다(간격이 20초 아래로 내려가지 않게 한 겹 더).
   - 로그인 화면·캡차·본문 없음·다른 글 화면·번역 표시 화면·브라우저 오류가 나오면 그 표본에서 멈추고 남은 표본은 열지 않는다.
     자동으로 다시 시도하지 않는다.
   - 보고서와 로그에는 글 본문을 넣지 않는다(글자 수, 첫 다른 위치, 그 위치의 글자 한 개만 보고서에 남김).
@@ -33,6 +35,7 @@ import os
 import re
 import sys
 import json
+import math
 import time
 import random
 import shutil
@@ -54,6 +57,7 @@ logger.addHandler(stream_log)
 # --- 표본·간격 (옵션으로 이 값을 넘거나 줄일 수 없다) ---
 SCREEN_MAX_URLS = 10                       # 한 번 실행의 최대 표본 수
 SCREEN_MIN_DELAY_SECONDS = 20.0            # 화면 사이 대기의 하한(초)
+SCREEN_MAX_DELAY_SECONDS = 3600.0          # 화면 사이 대기 최댓값의 상한(초). 인자 실수로 며칠을 자는 실행을 막는다
 DEFAULT_SCREEN_DELAY_RANGE = (20.0, 30.0)  # 화면 사이 무작위 대기(초)
 DEFAULT_BROWSER_LANG = "en-US"             # 브라우저 언어 (2026-12-19 실측은 en-US 6건·ko-KR 1건)
 BROWSER_LANG_PATTERN = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
@@ -582,14 +586,27 @@ def _base_item(index: int, sample: ScreenSample, result: str) -> dict:
 
 
 def _save_html(save_html_dir: str, post_id: str, page_source: str):
-    """화면을 {save_html_dir}/{글 id}.html 로 저장합니다(사람이 보는 용도). 실패하면 경고만 남기고 None."""
+    """
+    화면을 {save_html_dir}/{글 id}.html 로 저장합니다(사람이 보는 용도). 저장은 부가 기능이라 어떤 이유로 실패해도
+    경고만 남기고 None 을 돌려주며(대조는 계속됨, 글 본문은 로그에 넣지 않음), 빈 파일·반쯤 쓴 파일을 남기지 않습니다.
+    짝 없는 서로게이트처럼 UTF-8 로 쓸 수 없는 글자는 \\ud800 같은 표기로 바꿔 씁니다.
+    임시 파일에 쓴 뒤 바꿔 넣으므로, 실패해도 같은 이름의 예전 파일은 그대로 남습니다.
+    """
     path = os.path.join(save_html_dir, f"{post_id}.html")
+    tmp_path = f"{path}.{os.getpid()}.tmp"
     try:
         os.makedirs(save_html_dir, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8", errors="backslashreplace") as f:
             f.write(page_source or "")
-    except OSError as e:
-        logger.warning(f"  화면을 저장하지 못했습니다: {path} ({e})")
+        os.replace(tmp_path, path)
+    except Exception as e:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        # 예외 메시지에 화면 글자가 섞일 수 있어 OSError 는 사유 문구만, 그 밖은 예외 이름만 남긴다
+        reason = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
+        logger.warning(f"  화면을 저장하지 못했습니다: {path} ({reason})")
         return None
     return path
 
@@ -654,8 +671,50 @@ def _totals(items: list, opened: int) -> dict:
     return totals
 
 
+def _is_finite_number(value) -> bool:
+    """불리언·문자열이 아닌 유한한 수(int·float)인지. nan·inf 와 float 로 바꿀 수 없을 만큼 큰 int 는 아님"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_delay_range(delay_range):
+    """
+    화면 사이 대기 범위(초 단위 (최소, 최대))가 쓸 수 있는 값인지 확인합니다. 화면을 열기 전에 불러야 합니다.
+    (tweet_source_fetch 의 --delay-min·--delay-max 검사도 이 함수를 씁니다.)
+    :raise ValueError: 두 값이 아니거나, 수가 아니거나(불리언·문자열 포함), 유한하지 않거나(nan·inf),
+                       최소가 SCREEN_MIN_DELAY_SECONDS 보다 작거나, 최소가 최대보다 크거나, 최대가 SCREEN_MAX_DELAY_SECONDS 보다 큼
+    """
+    try:
+        low, high = delay_range
+    except (TypeError, ValueError):
+        raise ValueError(f"화면 사이 대기는 (최소, 최대) 두 값이어야 합니다: {delay_range!r}") from None
+    if not (_is_finite_number(low) and _is_finite_number(high)):
+        raise ValueError(f"화면 사이 대기는 유한한 수(초)여야 합니다: {delay_range!r}")
+    if low < SCREEN_MIN_DELAY_SECONDS:
+        raise ValueError(f"화면 사이 대기는 {SCREEN_MIN_DELAY_SECONDS:g}초 이상이어야 합니다: {delay_range!r}")
+    if low > high:
+        raise ValueError(f"화면 사이 대기의 최소가 최대보다 클 수 없습니다: {delay_range!r}")
+    if high > SCREEN_MAX_DELAY_SECONDS:
+        raise ValueError(f"화면 사이 대기의 최대는 {SCREEN_MAX_DELAY_SECONDS:g}초 이하여야 합니다: {delay_range!r}")
+
+
+def _wait_seconds(value) -> float:
+    """무작위 대기 값을 잘 때 쓸 초로 바꿉니다. 하한보다 작거나 유한한 수가 아니면 하한으로 올려 화면 사이가 하한 아래로 내려가지 않게 합니다."""
+    if _is_finite_number(value) and value >= SCREEN_MIN_DELAY_SECONDS:
+        return float(value)
+    return SCREEN_MIN_DELAY_SECONDS
+
+
 def preview_verify_screen(samples: list, now=None, delay_range=DEFAULT_SCREEN_DELAY_RANGE) -> VerifySummary:
-    """미리보기: 브라우저를 띄우지 않고 파일도 쓰지 않습니다. 표본별로 열지·건너뛸지와 지금이 배치 시간대인지 알려 줍니다."""
+    """
+    미리보기: 브라우저를 띄우지 않고 파일도 쓰지 않습니다. 표본별로 열지·건너뛸지와 지금이 배치 시간대인지 알려 줍니다.
+    :raise ValueError: delay_range 가 validate_delay_range 를 통과하지 못할 때 (실행했을 때와 같은 값 검사)
+    """
+    validate_delay_range(delay_range)
     now = now or _utc_now
     window = batch_window_at(now())
     plans = []
@@ -698,7 +757,8 @@ def run_verify_screen(samples: list, report_dir: str, browser_factory, execute: 
                       args: dict = None) -> VerifySummary:
     """
     표본을 차례로 화면에서 열어 저장 본문과 대조합니다. (execute=False 이면 preview_verify_screen)
-    - 표본 수가 SCREEN_MAX_URLS 를 넘거나 대기 하한이 SCREEN_MIN_DELAY_SECONDS 보다 작으면 ValueError (화면을 열지 않음)
+    - 표본 수가 SCREEN_MAX_URLS 를 넘거나 대기 범위가 validate_delay_range 를 통과하지 못하면(nan·inf, 수가 아닌 값,
+      하한 SCREEN_MIN_DELAY_SECONDS 미만, 최소가 최대보다 큼, 최대가 SCREEN_MAX_DELAY_SECONDS 초과) ValueError (화면을 열지 않음)
     - 시작할 때와 표본마다 화면을 열기 직전에 배치 시간대이면 batch_window 로 멈춘다 (브라우저를 띄우지 않음)
     - 저장 본문 없음 -> not_in_source, 답글 -> skipped_reply (둘 다 열지 않음). 그 밖은 두 번째 화면부터 무작위 대기 뒤
       browser_factory() -> open(url) -> close()(예외가 나도 닫음) -> judge_screen -> compare_with_stored
@@ -709,8 +769,7 @@ def run_verify_screen(samples: list, report_dir: str, browser_factory, execute: 
     """
     if len(samples) > SCREEN_MAX_URLS:
         raise ValueError(f"표본은 한 번에 {SCREEN_MAX_URLS}건까지입니다: {len(samples)}건")
-    if delay_range[0] < SCREEN_MIN_DELAY_SECONDS or delay_range[0] > delay_range[1]:
-        raise ValueError(f"화면 사이 대기는 {SCREEN_MIN_DELAY_SECONDS:g}초 이상이고 최소가 최대보다 클 수 없습니다: {delay_range}")
+    validate_delay_range(delay_range)
     now = now or _utc_now
     if not execute:
         return preview_verify_screen(samples, now=now, delay_range=delay_range)
@@ -744,7 +803,7 @@ def run_verify_screen(samples: list, report_dir: str, browser_factory, execute: 
                     item = _base_item(index, sample, RESULT_SKIPPED_REPLY)
                 else:
                     if opened:
-                        sleep(uniform(*delay_range))
+                        sleep(_wait_seconds(uniform(*delay_range)))
                         if stop_requested():
                             summary.stop_reason = STOP_SIGNAL
                             break

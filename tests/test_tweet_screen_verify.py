@@ -1186,7 +1186,7 @@ def test_quit_exception_in_close_still_removes_profile_folder(fake_selenium):
     browser.close()                                   # 다시 불러도 오류 없음
 
 
-def test_open_exception_in_real_browser_object_is_closed_and_profile_removed_by_runner(fake_selenium, tmp_path):
+def test_runner_closes_real_browser_object_and_removes_profile_after_normal_run(fake_selenium, tmp_path):
     # run_verify_screen -> _open_and_compare 가 NoLoginBrowser 를 close 해 임시 프로필까지 지운다 (가짜 selenium)
     fake_selenium["page_source"] = same_page(PID).page_source
     summary = tsv.run_verify_screen([sample(PID)], str(tmp_path / "r"), lambda: tsv.NoLoginBrowser(sleep=lambda s: None),
@@ -1256,8 +1256,6 @@ def test_main_without_save_html_creates_no_screens_folder_and_leaves_stored_file
     assert [k for k in after if k.startswith("reports")] and all(k.endswith("_verify-screen.json") for k in after if k.startswith("reports"))
 
 
-@pytest.mark.xfail(strict=True, reason="발견한 틈: nan·inf 지연 값이 인자 검사(< 20, min > max)를 통과해 첫 화면을 연 뒤 sleep 에서 예외가 난다. "
-                                      "고쳐지면(인자 오류 / ValueError, 브라우저 0회) 이 표시를 지운다")
 @pytest.mark.parametrize("extra", [["--delay-min", "nan"], ["--delay-max", "nan"], ["--delay-min", "inf", "--delay-max", "inf"],
                                    ["--delay-max", "inf"]])
 def test_main_nan_or_inf_delay_is_argument_error_before_any_screen_is_opened(tmp_path, monkeypatch, extra):
@@ -1271,7 +1269,6 @@ def test_main_nan_or_inf_delay_is_argument_error_before_any_screen_is_opened(tmp
     assert lab.browsers == []
 
 
-@pytest.mark.xfail(strict=True, reason="발견한 틈: run_verify_screen 직접 호출도 nan·inf 대기 범위를 처음에 거르지 않는다(첫 화면을 연 뒤 sleep 예외)")
 @pytest.mark.parametrize("delay_range", [(float("nan"), float("nan")), (20.0, float("nan")), (float("inf"), float("inf")),
                                           (20.0, float("inf"))])
 def test_run_rejects_nan_or_inf_delay_before_opening_any_screen(tmp_path, delay_range):
@@ -1289,3 +1286,169 @@ def test_start_inside_batch_window_stops_before_any_sample_even_if_none_would_be
     assert summary.stop_reason == tsv.STOP_BATCH_WINDOW and summary.batch_window == "19:40"
     assert summary.exit_code == 1
     assert results_of(summary) == ["pending"] and lab.browsers == []
+
+
+# ------------------------------------------------------------------ 독립 검증 지적 수정 (대기 값 검사, 방어 한 겹, 화면 저장 실패)
+# 모두 가짜 브라우저·가짜 시계만 쓴다. 네트워크·실제 브라우저에 닿지 않는다.
+
+@pytest.fixture
+def no_real_sleep(monkeypatch):
+    """sf.main 경로의 run_verify_screen 이 진짜 time.sleep 으로 자지 않게 한다 (검사가 깨져도 테스트가 몇 시간씩 멈추지 않도록)"""
+    real_run = tsv.run_verify_screen
+
+    def run_without_real_sleep(*args, **kwargs):
+        kwargs.setdefault("sleep", lambda seconds: None)
+        return real_run(*args, **kwargs)
+    monkeypatch.setattr(tsv, "run_verify_screen", run_without_real_sleep)
+
+
+BAD_DELAY_ARGS = [["--delay-min", "nan"], ["--delay-max", "nan"], ["--delay-min", "inf", "--delay-max", "inf"],
+                  ["--delay-max", "inf"], ["--delay-max", "-inf"], ["--delay-min", "-inf"],
+                  ["--delay-max", "1e400"],                                    # float() 가 inf 로 읽는 값
+                  ["--delay-max", "3600.5"], ["--delay-min", "3601", "--delay-max", "3601"]]
+
+
+@pytest.mark.parametrize("extra", BAD_DELAY_ARGS)
+@pytest.mark.parametrize("execute", [False, True])
+def test_main_bad_delay_values_are_argument_error_in_preview_and_execute_without_any_browser(tmp_path, monkeypatch,
+                                                                                            no_real_sleep, extra, execute):
+    monkeypatch.setattr(tsv, "_utc_now", lambda: QUIET)
+    source = write_source(tmp_path, [stored_post("本文です。", pid=PID), stored_post("本文です。", pid=PID2)])
+    lab = Lab({status_url(PID): same_page(PID), status_url(PID2): same_page(PID2)})
+    argv = ["verify-screen", "--urls-file", str(write_urls(tmp_path, [PID, PID2])), "--source-dir", str(source), *extra]
+    with pytest.raises(SystemExit) as exc:
+        sf.main(argv + (["--execute"] if execute else []), browser_factory=lab.factory)
+    assert exc.value.code == 2
+    assert lab.browsers == []
+    assert not (source / "reports").exists() and not (source / "screens").exists()
+
+
+@pytest.mark.parametrize("extra", [[], ["--delay-max", "3600"], ["--delay-min", "3600", "--delay-max", "3600"],
+                                   ["--delay-min", "20", "--delay-max", "20"]])
+def test_main_preview_accepts_delay_values_at_the_limits(tmp_path, extra):
+    source = write_source(tmp_path, [stored_post("本文です。")])
+    code = sf.main(["verify-screen", "--urls-file", str(write_urls(tmp_path, [PID])), "--source-dir", str(source), *extra],
+                   browser_factory=Lab().factory)
+    assert code == 0
+
+
+BAD_DELAY_RANGES = [(float("nan"), float("nan")), (20.0, float("nan")), (float("nan"), 30.0), (float("inf"), float("inf")),
+                    (20.0, float("inf")), (float("-inf"), 30.0), (20.0, float("-inf")),
+                    (20.0, 3600.5), (3601.0, 3601.0), (20.0, 10 ** 400), (10 ** 400, 10 ** 400),
+                    (True, 30.0), (20.0, True), ("20", "30"), (20.0, "30"), (None, 30.0), (20.0, None), (b"20", b"30"),
+                    (20.0,), (20.0, 25.0, 30.0), (), None, 25.0, "ab"]
+
+
+def _bad_range_id(value):
+    return repr(value)[:40]
+
+
+@pytest.mark.parametrize("delay_range", BAD_DELAY_RANGES, ids=_bad_range_id)
+def test_preview_and_run_reject_bad_delay_range_before_anything_happens(tmp_path, delay_range):
+    lab = Lab({status_url(PID): same_page(PID)})
+    samples = [sample(PID)]
+    with pytest.raises(ValueError):
+        tsv.preview_verify_screen(samples, now=lambda: QUIET, delay_range=delay_range)
+    for execute in (False, True):
+        with pytest.raises(ValueError):
+            tsv.run_verify_screen(samples, str(tmp_path / "r"), lab.factory, execute=execute, delay_range=delay_range,
+                                  now=lambda: QUIET, sleep=lambda s: None)
+    assert lab.browsers == []
+    assert not (tmp_path / "r").exists()
+
+
+@pytest.mark.parametrize("delay_range", [(20.0, 20.0), (20, 30), (20.0, 3600.0), (3600.0, 3600.0), [25.0, 40.0]])
+def test_preview_and_run_accept_delay_range_inside_the_limits(tmp_path, delay_range):
+    assert tsv.preview_verify_screen([sample(PID)], now=lambda: QUIET, delay_range=delay_range).exit_code == 0
+    assert tsv.run_verify_screen([sample(PID)], str(tmp_path / "r"), None, execute=False, delay_range=delay_range,
+                                 now=lambda: QUIET).exit_code == 0
+    tsv.validate_delay_range(delay_range)
+
+
+def test_delay_max_limit_copy_in_tweet_source_fetch_matches_screen_module():
+    assert tsv.SCREEN_MAX_DELAY_SECONDS == 3600.0
+    assert sf.VERIFY_SCREEN_MAX_DELAY_SECONDS == tsv.SCREEN_MAX_DELAY_SECONDS
+
+
+@pytest.mark.parametrize("bad", [5.0, 19.99, 0, -3.0, float("nan"), float("inf"), float("-inf"), 10 ** 400, "x", None, True, [30.0]],
+                         ids=_bad_range_id)
+def test_sleep_between_screens_is_raised_to_the_floor_when_uniform_returns_a_bad_value(tmp_path, bad):
+    pids = [PID, PID2, PID3]
+    lab = Lab({status_url(p): same_page(p) for p in pids})
+    clock = Clock()
+    summary = run([sample(p) for p in pids], lab, tmp_path, clock=clock, uniform=lambda low, high: bad)
+    assert summary.exit_code == 0
+    assert clock.sleeps == [20.0, 20.0]
+    assert all(type(seconds) is float for seconds in clock.sleeps)
+
+
+def test_sleep_between_screens_keeps_a_good_value_from_uniform(tmp_path):
+    pids = [PID, PID2, PID3]
+    lab = Lab({status_url(p): same_page(p) for p in pids})
+    clock = Clock()
+    values = iter([25.5, 20.0])
+    run([sample(p) for p in pids], lab, tmp_path, clock=clock, uniform=lambda low, high: next(values))
+    assert clock.sleeps == [25.5, 20.0]
+
+
+LONE_SURROGATE_TEXT = "本文です。\ud800"
+
+
+def _only_html_files(folder):
+    return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+
+def test_save_html_with_lone_surrogate_in_page_source_is_saved_escaped_and_comparison_continues(tmp_path):
+    broken = capture(status_url(PID), page(span(LONE_SURROGATE_TEXT)))
+    lab = Lab({status_url(PID): broken, status_url(PID2): same_page(PID2)})
+    summary = run([sample(PID), sample(PID2)], lab, tmp_path, save_html_dir=str(tmp_path / "screens"))
+    assert results_of(summary) == ["text_different", "same"]          # 대조됨 (pending 으로 남지 않음)
+    assert summary.stop_reason is None and summary.exit_code == 1
+    saved = tmp_path / "screens" / f"{PID}.html"
+    assert summary.report["samples"][0]["saved_html"] == str(saved)
+    content = saved.read_text(encoding="utf-8")
+    assert content and "\\ud800" in content and "本文です。" in content   # 짝 없는 글자는 \ud800 표기로 남음
+    assert _only_html_files(tmp_path / "screens") == sorted([f"{PID}.html", f"{PID2}.html"])
+    assert all(os.path.getsize(tmp_path / "screens" / name) > 0 for name in os.listdir(tmp_path / "screens"))
+    json.loads(open(summary.report_path, encoding="utf-8").read())    # 보고서도 정상으로 써짐
+
+
+@pytest.mark.parametrize("scenario", ["html_path_is_a_folder", "save_dir_is_a_file"])
+def test_save_html_failure_only_warns_and_comparison_continues_without_empty_files(tmp_path, caplog, scenario):
+    screens = tmp_path / "screens"
+    if scenario == "html_path_is_a_folder":
+        (screens / f"{PID}.html").mkdir(parents=True)                # 이 자리에 파일을 놓을 수 없다
+    else:
+        screens.write_text("폴더가 아니라 파일", encoding="utf-8")
+    secret = "ここは本文の中身なので保存してはいけない文章です"
+    lab = Lab({status_url(PID): capture(status_url(PID), page(span(secret))), status_url(PID2): same_page(PID2)})
+    summary = run([sample(PID, secret), sample(PID2)], lab, tmp_path, save_html_dir=str(screens))
+    assert results_of(summary) == ["same", "same"] and summary.exit_code == 0
+    assert summary.report["samples"][0]["saved_html"] is None
+    assert "화면을 저장하지 못했습니다" in caplog.text
+    assert secret[:8] not in caplog.text
+    if scenario == "html_path_is_a_folder":
+        assert sorted(os.listdir(screens)) == [f"{PID}.html", f"{PID2}.html"]    # 임시 파일이 남지 않음
+        assert os.path.isdir(screens / f"{PID}.html")
+        assert summary.report["samples"][1]["saved_html"] == str(screens / f"{PID2}.html")
+    else:
+        assert screens.read_text(encoding="utf-8") == "폴더가 아니라 파일"
+        assert summary.report["samples"][1]["saved_html"] is None
+
+
+def test_save_html_failure_keeps_the_previous_file_untouched(tmp_path, monkeypatch):
+    screens = tmp_path / "screens"
+    screens.mkdir()
+    (screens / f"{PID}.html").write_text("이전에 저장한 화면", encoding="utf-8")
+    real_replace = os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if str(dst).endswith(f"{PID}.html"):
+            raise OSError("disk full")
+        return real_replace(src, dst, *args, **kwargs)
+    monkeypatch.setattr(tsv.os, "replace", failing_replace)
+    lab = Lab({status_url(PID): same_page(PID)})
+    summary = run([sample(PID)], lab, tmp_path, save_html_dir=str(screens))
+    assert results_of(summary) == ["same"] and summary.report["samples"][0]["saved_html"] is None
+    assert (screens / f"{PID}.html").read_text(encoding="utf-8") == "이전에 저장한 화면"
+    assert os.listdir(screens) == [f"{PID}.html"]

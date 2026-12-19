@@ -81,7 +81,8 @@ verify-screen (개발 계획서 3.3절. --source-dir 는 by-url·by-profile 출�
              raw/{글 id}.json 또는 profile/*/pages/*.json 의 replying_to 로 답글 여부를 안다(원본이 없으면 모름)
   저장 글이 없으면 not_in_source, 답글이면 skipped_reply 로 화면을 열지 않는다
   쓰는 파일: reports/{UTC 시각}_verify-screen.json (본문은 넣지 않음), --save-html 이면 screens/{글 id}.html
-  제한(옵션으로 풀 수 없음): 표본 10건 이하, 화면 사이 20초 이상, 일일 배치 시간대(KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 의
+  제한(옵션으로 풀 수 없음): 표본 10건 이하, 화면 사이 20초 이상(--delay-min·--delay-max 는 유한한 수이고 최대 3600초 이하,
+             어기면 미리보기에서도 인자 오류), 일일 배치 시간대(KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 의
              5분 전 ~ 20분 뒤)에는 화면을 열지 않고 멈춤(batch_window)
   중단(자동으로 다시 시도하지 않음): 로그인 화면(login_wall)·캡차(captcha)·본문 없음(no_body)·다른 글 화면(wrong_page)·
              번역 표시 화면(translated)·브라우저 오류(browser_error)·배치 시간대·종료 신호. 남은 표본은 열지 않는다
@@ -555,20 +556,24 @@ def raw_path(out_dir: str, post_id: str) -> str:
     return os.path.join(out_dir, RAW_DIR_NAME, f"{post_id}.json")
 
 
-def load_raw_status(path: str):
-    """저장해 둔 응답 원본에서 status 를 꺼냅니다. 파일이 없거나 형식이 다르면 None (형식 오류는 경고)."""
+def load_raw_status(path: str, fallback_note: str = "다시 받습니다"):
+    """
+    저장해 둔 응답 원본에서 status 를 꺼냅니다. 파일이 없거나 형식이 다르면 None (형식 오류는 경고).
+    :param fallback_note: 형식 오류 경고에 붙일 "그래서 어떻게 하는지" 문구. 기본은 by-url 의 동작("다시 받습니다")이고,
+                          요청하지 않는 쪽(verify-screen 의 답글 판정)은 자기 동작에 맞는 문구를 넘긴다
+    """
     if not os.path.exists(path):
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
     except (OSError, UnicodeDecodeError, ValueError) as e:
-        logger.warning(f"응답 원본을 읽지 못해 다시 받습니다: {path} ({e})")
+        logger.warning(f"응답 원본을 읽지 못해 {fallback_note}: {path} ({e})")
         return None
     body = raw.get("body") if isinstance(raw, dict) else None
     status = body.get("status") if isinstance(body, dict) else None
     if not isinstance(status, dict):
-        logger.warning(f"응답 원본에 status 가 없어 다시 받습니다: {path}")
+        logger.warning(f"응답 원본에 status 가 없어 {fallback_note}: {path}")
         return None
     return status
 
@@ -2019,11 +2024,12 @@ def run_by_profile(user: str, dates: list, out_dir: str, client, execute: bool =
 # verify-screen: 표본 읽기 (화면 읽기·브라우저·대조는 tweet_screen_verify.py)
 # ============================================================
 
-# verify-screen 옵션의 상한·기본값. tweet_screen_verify 의 SCREEN_MAX_URLS, DEFAULT_SCREEN_DELAY_RANGE, DEFAULT_BROWSER_LANG 과
-# 같아야 한다(테스트가 확인). 인자 해석(build_parser)이 by-url·by-profile 실행 때 tweet_screen_verify 를 import 하지 않게 복사해 둔다.
-# 상한·하한 검사는 tweet_screen_verify 의 값으로 한다(_main_verify_screen, run_verify_screen).
+# verify-screen 옵션의 상한·기본값. tweet_screen_verify 의 SCREEN_MAX_URLS, DEFAULT_SCREEN_DELAY_RANGE, SCREEN_MAX_DELAY_SECONDS,
+# DEFAULT_BROWSER_LANG 과 같아야 한다(테스트가 확인). 인자 해석(build_parser)이 by-url·by-profile 실행 때 tweet_screen_verify 를
+# import 하지 않게 복사해 둔다. 상한·하한 검사는 tweet_screen_verify 의 값·함수로 한다(_main_verify_screen, run_verify_screen).
 VERIFY_SCREEN_MAX_URLS = 10
 VERIFY_SCREEN_DELAY_RANGE = (20.0, 30.0)
+VERIFY_SCREEN_MAX_DELAY_SECONDS = 3600.0
 VERIFY_SCREEN_LANG = "en-US"
 SCREENS_DIR_NAME = "screens"                       # --save-html: {source-dir}/screens/{글 id}.html
 POSTS_FILE_PATTERN = re.compile(r"^(.+)_posts\.json$")
@@ -2137,7 +2143,8 @@ def find_is_reply(source_dir: str, post_id: str, profile_index: dict = None):
     :param profile_index: _profile_reply_index 결과 (여러 글을 볼 때 쪽 파일을 한 번만 읽으려고 넘김). None 이면 여기서 만든다
     :return: True(답글)/False(답글 아님)/None(원본이 없어 모름)
     """
-    status = load_raw_status(raw_path(source_dir, post_id))
+    # 이 함수는 요청하지 않으므로 깨진 원본 경고에 by-url 의 "다시 받습니다" 대신 verify-screen 의 동작을 적는다
+    status = load_raw_status(raw_path(source_dir, post_id), fallback_note="답글 여부 확인에서 뺍니다")
     if status is not None and str(status.get("id")) == post_id:
         return _has_marker(status, "replying_to")
     if profile_index is None:
@@ -2243,7 +2250,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help=f"화면 사이 최소 대기(초, {VERIFY_SCREEN_DELAY_RANGE[0]:g} 이상, "
                             f"기본 {VERIFY_SCREEN_DELAY_RANGE[0]:g})")
     p_scr.add_argument("--delay-max", type=float, default=VERIFY_SCREEN_DELAY_RANGE[1],
-                       help=f"화면 사이 최대 대기(초, 기본 {VERIFY_SCREEN_DELAY_RANGE[1]:g})")
+                       help=f"화면 사이 최대 대기(초, {VERIFY_SCREEN_MAX_DELAY_SECONDS:g} 이하, "
+                            f"기본 {VERIFY_SCREEN_DELAY_RANGE[1]:g})")
     p_scr.add_argument("--save-html", action="store_true",
                        help="화면 HTML 을 {source-dir}/screens/{글 id}.html 로 저장 (사람이 볼 때)")
     return parser
@@ -2396,8 +2404,12 @@ def _main_verify_screen(parser, args, browser_factory) -> int:
     # 화면 읽기·브라우저 모듈은 이 명령에서만 import 한다 (by-url·by-profile 실행 경로에 들어가지 않음)
     from src.services import tweet_screen_verify as tsv
 
-    if args.delay_min < tsv.SCREEN_MIN_DELAY_SECONDS or args.delay_min > args.delay_max:
-        parser.error(f"--delay-min 은 {tsv.SCREEN_MIN_DELAY_SECONDS:g} 이상이고 --delay-max 보다 클 수 없습니다.")
+    # 대기 값 검사는 tsv.validate_delay_range 로 한다 (nan·inf 는 비교식이 모두 거짓이라 크기 비교만으로는 못 거름).
+    # 미리보기 때도 같이 거른다. 화면을 열기 전에 인자 오류(종료 코드 2)로 끝낸다.
+    try:
+        tsv.validate_delay_range((args.delay_min, args.delay_max))
+    except ValueError as e:
+        parser.error(f"--delay-min·--delay-max 값이 올바르지 않습니다: {e}")
     if not tsv.BROWSER_LANG_PATTERN.match(args.lang):
         parser.error(f"--lang 은 언어 코드 형식(예: en-US, ko-KR)이어야 합니다: {args.lang}")
     if not os.path.isdir(args.source_dir):

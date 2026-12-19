@@ -3257,3 +3257,29 @@ def test_find_is_reply_same_id_on_two_pages_reply_on_first_page_stays_reply(tmp_
     write_profile_page(tmp_path, 1, [make_status(ID1, replying_to=REPLYING_TO)])
     write_profile_page(tmp_path, 2, [make_status(ID1)])
     assert sf.find_is_reply(str(tmp_path), ID1) is True
+
+
+def _write_broken_raw(root, post_id, content):
+    path = sf.raw_path(str(root), post_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
+
+
+@pytest.mark.parametrize("content", ["{", json.dumps({"body": {"no_status": True}})])
+def test_find_is_reply_broken_raw_warns_without_by_url_refetch_wording(tmp_path, caplog, content):
+    # verify-screen 은 요청하지 않으므로 "다시 받습니다" 라고 경고하면 안 된다. 깨진 원본은 건너뛰고 쪽 파일로 판정한다
+    _write_broken_raw(tmp_path, ID1, content)
+    write_profile_page(tmp_path, 1, [make_status(ID1, replying_to=REPLYING_TO)])
+    assert sf.find_is_reply(str(tmp_path), ID1) is True
+    assert "답글 여부 확인에서 뺍니다" in caplog.text
+    assert "다시 받습니다" not in caplog.text
+
+
+@pytest.mark.parametrize("content, expected", [("{", "응답 원본을 읽지 못해 다시 받습니다"),
+                                               (json.dumps({"body": {"no_status": True}}), "응답 원본에 status 가 없어 다시 받습니다")])
+def test_load_raw_status_default_warning_for_by_url_is_unchanged(tmp_path, caplog, content, expected):
+    path = _write_broken_raw(tmp_path, ID1, content)
+    assert sf.load_raw_status(path) is None
+    assert expected in caplog.text
