@@ -26,7 +26,7 @@
   - 전일 누적 파일에 있는 게시글에는 `summarized_posts.json`에서 `[중복]` 태그를 붙입니다.
 
 ## 과거 트윗 image_urls 보완 (1회성 배치)
-GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
 
 ```bash
 ./scripts/run_tweet_image_url_backfill.sh inventory                                   # 대상 파악 (조회 없음, 완료 후 검증에도 사용)
@@ -57,7 +57,7 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
 ## 과거 트윗 요약 보완 (1회성 배치)
-GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(`config.json` 의 Gemini API 키 필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(`config.json` 의 Gemini API 키 필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
 
 ```bash
 ./scripts/run_tweet_summary_backfill.sh fix-korean                                       # 미리보기 (GCS 에 쓰지 않음)
@@ -129,7 +129,7 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_summary_backfill.py -q` (Gemini 와 GCS 를 실제로 호출하지 않습니다. `config.json` 이 없으면 건너뜁니다).
 
 ## 트위터 유저별 과거 일자 범위 수집 (수동 배치)
-지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
+지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
 
 ```bash
 ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203   # 미리보기 (GCS 에 쓰지 않음)
@@ -186,7 +186,7 @@ mkdir -p data/tweet_history_import_20261212 && tar xzf ~/tweet_history_mac_20261
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_history_import.py -q`
 
 ## X 글 원문을 로그인 없이 받기 (수동 실행)
-X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API(`https://api.fxtwitter.com/2/status/<글 id>`)로 글을 받아 `restore-source` 의 입력 폴더 형식(`{yyyymmdd}/{user}_posts.json`)으로 저장합니다. **X(x.com)에 접속하지 않고, 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다**(`config.json` 도 읽지 않음). 과거 일자 재적재에 쿠키 로그인을 쓰지 않기로 해(2026-12-19) 만든 경로입니다. 검토 문서: `doc/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md`
+X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API(`https://api.fxtwitter.com/2/status/<글 id>`)로 글을 받아 `restore-source` 의 입력 폴더 형식(`{yyyymmdd}/{user}_posts.json`)으로 저장합니다. **X(x.com)에 접속하지 않고, 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다**(`config.json` 도 읽지 않음). 과거 일자 재적재에 쿠키 로그인을 쓰지 않기로 해(2026-12-19) 만든 경로입니다. 검토 문서: `doc/analysis/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md`
 
 ```bash
 ./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls.txt --out-dir data/tweet_source_fetch/out             # 미리보기 (요청·쓰기 없음)

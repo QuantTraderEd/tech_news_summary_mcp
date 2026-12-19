@@ -1,7 +1,7 @@
 """
 src/services/tweet_scrapper_history.py 단위 테스트
 
-기대값은 doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md (5장, 8장)와 구현 지시서의 확정 동작에서 가져온다.
+기대값은 doc/plans/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md (5장, 8장)와 구현 지시서의 확정 동작에서 가져온다.
 X(Selenium)와 GCS 에는 접속하지 않는다. 수집기·저장소는 가짜 객체를 주입하고, 파일은 tmp_path 에만 쓴다.
 """
 import os

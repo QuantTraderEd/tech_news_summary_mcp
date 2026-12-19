@@ -4,7 +4,7 @@ X 글 원문을 로그인 없이 받아 로컬 파일로 저장하는 명령 (�
 X 의 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API
 (https://api.fxtwitter.com/2/status/<글 id>)로 글을 받아 restore-source(tweet_summary_backfill.py)의
 입력 폴더 형식({yyyymmdd}/{user}_posts.json, 내용은 {"data": [{url, id, created_at, text, image_urls}]})으로 씁니다.
-검토 문서: doc/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md (D.2, D.4, 5절)
+검토 문서: doc/analysis/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md (D.2, D.4, 5절)
 
 명령
   by-url : URL 파일(한 줄에 글 URL 하나)의 글을 한 건씩 받는다 (--execute 를 줘야 요청하고 파일을 쓴다)

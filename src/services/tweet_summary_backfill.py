@@ -2,7 +2,7 @@
 과거 트윗 요약 보완 배치 (1회성)
 
 GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)을 일일 배치의 요약 규칙에 맞게 고칩니다.
-개발 계획서: doc/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md
+개발 계획서: doc/plans/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md
 
 명령 (모두 --execute 가 없으면 대상만 세고 GCS 에 쓰지 않는다)
   fix-korean   : 한국어 게시글의 translated_text 를 빈 문자열("")로 바꿉니다. (Gemini 호출 없음)
