@@ -209,6 +209,7 @@ KIND_OWN, KIND_REPLY, KIND_REPOST, KIND_OTHER_AUTHOR = "own", "reply", "repost",
 # own = unknown_time + out_of_range + no_text + check_failed + written (duplicate_conflict 는 duplicate 의 일부)
 # processing_error 는 글 하나를 처리하다 예상하지 못한 예외가 난 글(안전망)이다. statuses 에는 들어가지만 위 단계별 건수에는 넣지 않는다
 # (예외가 나기 전까지 센 건수는 되돌림). 그래서 statuses = (위 합) + processing_error
+# select_posts(include_self_replies=True)(일일 배치 폴백만 씀)로 넣은 자기 답글은 reply 가 아니라 own(쓰면 written)에 들어간다
 SELECTION_COUNT_KEYS = ("statuses", "own", "written", "duplicate", "duplicate_conflict", "repost", "other_author",
                         "reply", "out_of_range", "no_text", "check_failed", "unknown_time", "processing_error")
 
@@ -1249,6 +1250,26 @@ def classify_status(status: dict, user: str) -> str:
     return KIND_OWN
 
 
+def _replying_to_self(status: dict, user: str) -> bool:
+    """
+    replying_to.screen_name 이 user 와 같은지(대소문자 무시). replying_to 가 "있음"(_has_marker)인 글에만 부른다.
+    계정 이름이 없거나 문자열이 아니거나 계정 이름 형식(USERNAME_PATTERN)이 아니면 자기 답글로 보지 않는다
+    (안전한 쪽: 지금처럼 답글로 뺀다). 앞뒤 공백도 다듬지 않는다. 형식을 보는 것은 lower() 만 비교하면 켈빈 기호(U+212A)
+    같은 글자가 통과하기 때문이다(evaluate_status 의 작성자 검사와 같은 이유).
+    """
+    name = status["replying_to"].get("screen_name")
+    return isinstance(name, str) and USERNAME_PATTERN.match(name) is not None and name.lower() == user.lower()
+
+
+def is_self_reply(status: dict, user: str) -> bool:
+    """
+    자기 글에 단 답글(스레드 이어 쓰기)인지: classify_status 가 KIND_REPLY(리포스트 아님, 작성자가 user, replying_to 있음)이고
+    replying_to.screen_name 이 user 와 같다(대소문자 무시). 계정 이름을 알 수 없거나 형이 이상하면 False 입니다.
+    일일 배치 폴백(tweet_collector)이 select_posts(include_self_replies=True) 로 쓰고, 쪽 요약 로그의 건수에도 씁니다.
+    """
+    return classify_status(status, user) == KIND_REPLY and _replying_to_self(status, user)
+
+
 @dataclass
 class PostSelection:
     posts: list          # 저장 형식 글 (작성 시각 늦은 순, 같으면 id 큰 순 — merge_user_posts 의 정렬과 같음)
@@ -1261,6 +1282,9 @@ class PostSelection:
     # 글 하나를 처리하다 예상하지 못한 예외가 난 경우(안전망). 예외 이름·메시지 앞부분이 같은 것끼리 묶는다:
     # {"error": 예외 이름, "message": 메시지 앞부분, "count": 건수, "post_ids": 글 id 표본(숫자 형식인 것만)}. 글 본문은 넣지 않는다
     processing_errors: list = field(default_factory=list)
+    # include_self_replies 로 본인 글과 같이 넣어 posts 에 쓴 자기 답글의 글 id. 그 인자를 켤 때만 채운다(by-profile 은 늘 빈 집합).
+    # counts 에 키를 더하지 않는 것은 by-profile 보고서(totals)의 모양을 바꾸지 않기 위해서다
+    self_reply_ids: set = field(default_factory=set)
 
 
 def _ymd_of_ts(timestamp):
@@ -1326,7 +1350,7 @@ def _record_processing_error(selection: PostSelection, error: Exception, status)
 
 
 def select_posts(statuses: list, user: str, start_ts: int, end_ts: int,
-                 include_replies: bool = False) -> PostSelection:
+                 include_replies: bool = False, *, include_self_replies: bool = False) -> PostSelection:
     """
     쪽 순서대로 이어 붙인 목록에서 기간 [start_ts, end_ts) 의 본인 글을 고르고 저장 형식으로 바꿉니다.
       1. 리포스트(reposted_by 있음)는 뺀다 (repost). 리포스트는 같은 id 의 원글 자리를 차지하지 않는다
@@ -1335,7 +1359,12 @@ def select_posts(statuses: list, user: str, start_ts: int, end_ts: int,
          id 형식이 잘못된 글(_normalize_post_id 가 None)은 id 가 없는 것과 같아 중복 판정에 넣지 않는다
          (id 가 None 인 글 둘이 "None" 으로 묶여 본인 글이 사라지는 것을 막음)
       3. 작성자가 user 가 아니면 뺀다 (other_author, 대소문자 무시)
-      4. 답글(replying_to 있음, 자기 답글 포함)은 include_replies 가 아니면 뺀다 (reply)
+      4. 답글(replying_to 있음, 자기 답글 포함)은 include_replies 가 아니면 뺀다 (reply).
+         include_self_replies(키워드 전용, 기본 꺼짐)를 켜면 자기 글에 단 답글(is_self_reply: replying_to.screen_name 이
+         user 와 같음, 대소문자 무시)은 빼지 않고 본인 글과 같이 5단계부터 처리하며(own 에 셈), posts 에 쓰면 글 id 를
+         selection.self_reply_ids 에 남긴다. 계정 이름을 알 수 없거나 형이 이상한 답글은 그대로 뺀다.
+         일일 배치 폴백만 켠다(쿠키 경로의 프로필 타임라인과 같은 글 집합). by-profile 은 넘기지 않으므로 동작이 그대로다.
+         include_replies 가 켜져 있으면 답글을 모두 넣으므로 이 인자는 결과를 바꾸지 않는다(self_reply_ids 도 비어 있음)
       5. 작성 시각(status_time)을 알 수 없으면 unknown_time (이번 실행은 다 받은 날을 하나도 인정하지 않음)
       6. 작성 시각은 created_timestamp 와 글 id 로 계산한 시각(_status_times)을 서로 대조한다. 둘 다 있고 차이가
          MAX_TIME_DIFF_SECONDS 보다 크면 시각 불일치 글이다: 두 시각 가운데 기간 안에 드는 것이 없으면 out_of_range,
@@ -1396,9 +1425,13 @@ def select_posts(statuses: list, user: str, start_ts: int, end_ts: int,
         if kind == KIND_OTHER_AUTHOR:
             counts["other_author"] += 1
             return
+        self_reply = False
         if kind == KIND_REPLY and not include_replies:
-            counts["reply"] += 1
-            return
+            # kind 가 KIND_REPLY 이므로 replying_to 는 비어 있지 않은 dict 다 (_replying_to_self 의 전제)
+            if not (include_self_replies and _replying_to_self(status, user)):
+                counts["reply"] += 1
+                return
+            self_reply = True
         counts["own"] += 1
         if timestamp is None:
             counts["unknown_time"] += 1
@@ -1454,6 +1487,8 @@ def select_posts(statuses: list, user: str, start_ts: int, end_ts: int,
         counts["written"] += 1
         posts.append(post)
         selection.lang_by_url[post["url"]] = status.get("lang")
+        if self_reply:
+            selection.self_reply_ids.add(post_id)
 
     for status in statuses:
         counts["statuses"] += 1

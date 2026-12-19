@@ -329,13 +329,16 @@ def test_daily_window_matches_scrapper_post_main():
 
 
 def test_fallback_window_and_selection_excludes_out_of_range_replies_reposts_and_others(tmp_path, caplog):
-    """수집 구간(양 끝 포함) 안의 본인 글만 쓴다. 구간 밖 글, 답글(자기 답글 포함), 리포스트, 다른 계정 글은 빠진다."""
+    """
+    수집 구간(양 끝 포함) 안의 본인 글과 자기 답글을 쓴다. 구간 밖 글, 다른 계정에 단 답글, 리포스트, 다른 계정 글은 빠진다.
+    (자기 답글은 2026-12-19 에 쿠키 경로와 맞추려고 넣기로 바뀜. 예전에는 빠졌다)
+    """
     statuses = [
         own(T(12, 19, 0, 0, 1)),                  # 구간 끝 + 1초: 뺌
         own(T(12, 19, 0, 0, 0)),                  # 구간 끝 (포함)
         own(T(12, 18, 9, 30)),
-        reply(T(12, 18, 9)),                      # 다른 계정에 단 답글
-        reply(T(12, 18, 8), to_user=USER),        # 자기 답글
+        reply(T(12, 18, 9)),                      # 다른 계정에 단 답글: 뺌
+        reply(T(12, 18, 8), to_user=USER),        # 자기 답글: 넣음
         other(T(12, 18, 7)),                      # 대화 묶음의 다른 계정 글
         repost(T(12, 18, 6)),                     # 리포스트
         own(T(12, 17, 18, 0, 0)),                 # 구간 시작 (포함)
@@ -347,7 +350,113 @@ def test_fallback_window_and_selection_excludes_out_of_range_replies_reposts_and
     collector.collect(BASE_YMD, False, USER)
 
     assert client.calls == [(USER, None)]
-    assert read_ids(tmp_path) == [id_for(T(12, 19)), id_for(T(12, 18, 9, 30)), id_for(T(12, 17, 18))]
+    assert read_ids(tmp_path) == [id_for(T(12, 19)), id_for(T(12, 18, 9, 30)), id_for(T(12, 18, 8)),
+                                  id_for(T(12, 17, 18))]
+
+
+# ------------------------------------------------------------------ 자기 답글 (쿠키 경로의 프로필 타임라인과 같은 글 집합)
+# 2026-12-19 같은 날 같은 7개 계정 비교에서 쿠키 경로에만 있던 글 2건이 1초 앞 본인 글의 스레드 이어 쓰기로 추정되어
+# 폴백도 자기 글에 단 답글(replying_to.screen_name 이 수집 계정과 같음, 대소문자 무시)을 넣는다.
+
+def reply_to(when, replying_to, user=USER, **kw):
+    """replying_to 를 그대로 넣은 답글 (계정 이름이 없거나 형이 이상한 경우를 만들 때 씀)"""
+    return make_status(when, user=user, text=f"返信の投稿です。{when:%m%d%H%M%S}", replying_to=replying_to, **kw)
+
+
+def page_log(caplog, user=USER, number=1):
+    return next(r.getMessage() for r in collector_records(caplog, logging.INFO)
+                if r.getMessage().startswith(f"[{user}] p{number} 받음"))
+
+
+def selection_log(caplog, user=USER):
+    return next(r.getMessage() for r in collector_records(caplog, logging.INFO)
+                if r.getMessage().startswith(f"[{user}] 고른 글"))
+
+
+def test_fallback_includes_self_replies_and_excludes_replies_to_other_accounts(tmp_path, caplog):
+    statuses = [
+        own(T(12, 18, 10)),
+        reply(T(12, 18, 9), to_user="other_user"),                           # 다른 계정에 단 답글: 뺌
+        reply(T(12, 18, 8), to_user=USER),                                   # 자기 답글: 넣음
+        reply(T(12, 18, 7), to_user="SAMPLE_User"),                          # 대소문자만 다른 자기 답글: 넣음
+        reply_to(T(12, 18, 6), {"status": "1", "url": "https://x.com/i/status/1"}),   # 계정 이름 없음: 뺌
+        reply_to(T(12, 18, 5), {"screen_name": 123, "status": "1"}),          # 형이 이상함: 뺌
+        reply_to(T(12, 18, 4), {"screen_name": None, "status": "1"}),         # 이름이 null: 뺌
+        reply_to(T(12, 18, 3, 30), {"screen_name": [USER], "status": "1"}),   # 형이 이상함: 뺌
+        reply(T(12, 18, 3), user="other_user", to_user=USER),                # 다른 계정이 이 계정 글에 단 답글: 뺌
+        repost(T(12, 18, 2), author=USER),                                   # 자기 글 리포스트: 뺌
+        own(T(12, 17, 10)),                                                  # 구간 시작 전 (쪽의 마지막 글)
+    ]
+    client = FakeProfileClient({(USER, None): page(statuses, bottom="C1")})
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None)]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 10)), id_for(T(12, 18, 8)), id_for(T(12, 18, 7))]
+    assert "본인 글 2, 답글 7 (그중 자기 답글 2), 다른 계정 1, 리포스트 1" in page_log(caplog)
+    summary = selection_log(caplog)
+    assert summary.startswith(f"[{USER}] 고른 글 3건 (자기 답글 2건 포함. 목록 11건: ")
+    assert "답글 5," in summary and "다른 계정 1," in summary and "리포스트 1," in summary
+    assert "返信の投稿" not in caplog.text                                   # 로그에 글 본문은 넣지 않는다
+
+
+def test_fallback_saves_thread_head_and_self_reply_one_second_later_once_in_time_order(tmp_path, caplog):
+    """스레드(본인 글 + 1초 뒤 자기 답글)는 둘 다 쓴다. 다음 쪽에 같은 글이 또 나와도 한 번만, 작성 시각 늦은 글부터."""
+    head = own(T(12, 18, 22, 32, 26))
+    follow = reply(T(12, 18, 22, 32, 27), to_user=USER)
+    client = FakeProfileClient({
+        (USER, None): page([follow, head, own(T(12, 18, 3))], bottom="C1"),
+        (USER, "C1"): page([dict(follow), own(T(12, 17, 1))], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    with open(data_path(tmp_path), "r", encoding="utf-8") as f:
+        saved = json.load(f)["data"]
+    assert [post["id"] for post in saved] == [follow["id"], head["id"], id_for(T(12, 18, 3))]
+    assert saved[0] == {"url": f"https://x.com/{USER}/status/{follow['id']}", "id": follow["id"],
+                        "created_at": "2026-12-18T22:32:27.000Z", "text": follow["text"], "image_urls": []}
+    assert saved[1]["created_at"] == "2026-12-18T22:32:26.000Z"
+    summary = selection_log(caplog)
+    assert "고른 글 3건 (자기 답글 1건 포함." in summary and "같은 글 1," in summary
+
+
+def test_fallback_self_replies_can_be_turned_off_by_constructor_argument(tmp_path, caplog):
+    head = own(T(12, 18, 22, 32, 26))
+    follow = reply(T(12, 18, 22, 32, 27), to_user=USER)
+    client = FakeProfileClient({(USER, None): page([follow, head, reply(T(12, 18, 5)), own(T(12, 17, 1))],
+                                                   bottom="C1")})
+    collector, _ = make_collector(tmp_path, client, include_self_replies=False)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert collector.include_self_replies is False
+    assert read_ids(tmp_path) == [head["id"]]
+    assert "답글 2 (그중 자기 답글 1)" in page_log(caplog)
+    summary = selection_log(caplog)
+    assert summary.startswith(f"[{USER}] 고른 글 1건 (자기 답글 제외. 목록 4건: ") and "답글 2," in summary
+
+
+def test_fallback_includes_self_replies_by_default_and_rejects_non_bool_switch(tmp_path):
+    assert tc.FxProfileTweetCollector(client_factory=lambda: None, data_dir=str(tmp_path)).include_self_replies is True
+    assert tc.select_collector({"TWEET_COLLECTOR": "fxtwitter"}).include_self_replies is True
+    for value in ("false", 0, 1, None):
+        with pytest.raises(ValueError):
+            tc.FxProfileTweetCollector(include_self_replies=value)
+
+
+def test_select_collector_fallback_warning_states_reply_scope(caplog):
+    tc.select_collector({"TWEET_COLLECTOR": "fxtwitter"})
+
+    message = collector_records(caplog, logging.WARNING)[0].getMessage()
+    assert "자기 글에 단 답글 포함" in message
+    assert "다른 계정에 단 답글·리포스트 제외" in message
 
 
 def test_fallback_window_start_keeps_microseconds_like_scrapper_post(tmp_path):

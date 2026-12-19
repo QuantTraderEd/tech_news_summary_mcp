@@ -3283,3 +3283,139 @@ def test_load_raw_status_default_warning_for_by_url_is_unchanged(tmp_path, caplo
     path = _write_broken_raw(tmp_path, ID1, content)
     assert sf.load_raw_status(path) is None
     assert expected in caplog.text
+
+
+# ================================================================== 자기 답글 (폴백 수집기만 켜는 include_self_replies)
+# 일일 배치 폴백(tweet_collector)은 쿠키 경로의 프로필 타임라인처럼 스레드 이어 쓰기(자기 글에 단 답글)를 넣는다.
+# by-profile 은 이 인자를 넘기지 않으므로 "답글 제외 = 자기 답글도 제외" 기본값과 --include-replies 의 뜻이 그대로다.
+# replying_to 의 실제 모양(2026-12-19 저장 응답): {"profile_url", "screen_name", "status", "url"} (screen_name·status 는 문자열)
+
+def replying_to_status(post_id, replying_to, user=USER, **kw):
+    """replying_to 를 그대로 넣은 답글 (계정 이름이 없거나 형이 이상한 경우를 만들 때 씀)"""
+    return make_status(post_id=post_id, user=user, text=f"返信です。番号{post_id[-6:]}", replying_to=replying_to, **kw)
+
+
+SELF_REPLY_UNKNOWN_NAMES = [
+    {"status": "1", "url": "https://x.com/i/status/1", "profile_url": "https://x.com/i"},   # screen_name 없음
+    {"screen_name": None, "status": "1"},
+    {"screen_name": 123, "status": "1"},
+    {"screen_name": [USER], "status": "1"},
+    {"screen_name": {"name": USER}, "status": "1"},
+    {"screen_name": "", "status": "1"},
+    {"screen_name": f" {USER} ", "status": "1"},                                          # 앞뒤 공백은 같은 이름으로 보지 않음
+]
+
+
+def self_reply_mix():
+    """
+    기간 안의 글: 본인 글 1, 다른 계정에 단 답글 1, 자기 답글 2(같은 표기·대소문자 다름),
+    계정 이름을 알 수 없는 답글 7, 다른 계정이 이 계정 글에 단 답글 1
+    """
+    return [
+        own_post(P(12, 5, 10)),
+        reply_post(P(12, 5, 11), to_user="other_user"),
+        reply_post(P(12, 5, 12), to_user=USER),
+        reply_post(P(12, 5, 13), to_user="SAMPLE_User"),
+        *[replying_to_status(P(12, 4, 1, seq=seq), dict(value)) for seq, value in enumerate(SELF_REPLY_UNKNOWN_NAMES)],
+        reply_post(P(12, 5, 20), to_user=USER, user="other_user"),
+    ]
+
+
+def test_is_self_reply_requires_own_author_reply_marker_and_same_screen_name():
+    assert sf.is_self_reply(reply_post(ID1, to_user=USER), USER) is True
+    assert sf.is_self_reply(reply_post(ID1, to_user="Sample_USER"), USER) is True              # 대소문자 무시
+    assert sf.is_self_reply(reply_post(ID1, to_user="SAMPLE_user", user="Sample_User"), USER) is True
+    assert sf.is_self_reply(reply_post(ID1, to_user="other_user"), USER) is False
+    assert sf.is_self_reply(own_post(ID1), USER) is False
+    assert sf.is_self_reply(reply_post(ID1, to_user=USER, user="other_user"), USER) is False   # 작성자가 다른 계정
+    self_repost = repost_entry(ID1, author=USER)
+    self_repost["replying_to"] = {"screen_name": USER, "status": "1"}
+    assert sf.is_self_reply(self_repost, USER) is False                                       # 리포스트는 답글이 아님
+    for value in SELF_REPLY_UNKNOWN_NAMES:
+        assert sf.is_self_reply(replying_to_status(ID1, dict(value)), USER) is False, value
+    # lower() 로는 같아지지만 계정 이름 형식이 아닌 글자(켈빈 기호 U+212A)는 자기 답글로 보지 않는다
+    assert "\u212aanji_user".lower() == "kanji_user"
+    assert sf.is_self_reply(reply_post(ID1, to_user="kanji_user", user="kanji_user"), "kanji_user") is True
+    assert sf.is_self_reply(reply_post(ID1, to_user="\u212aanji_user", user="kanji_user"), "kanji_user") is False
+    # replying_to 자체가 비어 있지 않은 dict 가 아니면 답글이 아니다 (classify_status 와 같은 _has_marker 기준, 지금 동작)
+    for value in (None, {}, USER, [USER], 1, True):
+        assert sf.is_self_reply(make_status(ID1, replying_to=value), USER) is False, value
+
+
+def test_select_include_self_replies_keeps_only_replies_to_self():
+    selection = sf.select_posts(self_reply_mix(), USER, DAY_START, DAY_END, include_self_replies=True)
+    assert [p["id"] for p in selection.posts] == [P(12, 5, 13), P(12, 5, 12), P(12, 5, 10)]
+    assert selection.self_reply_ids == {P(12, 5, 12), P(12, 5, 13)}
+    counts = selection.counts
+    assert (counts["statuses"], counts["own"], counts["written"], counts["reply"], counts["other_author"]) == (
+        12, 3, 3, 8, 1)
+    assert set(counts) == set(sf.SELECTION_COUNT_KEYS)        # 세는 키는 늘지 않는다 (자기 답글은 own·written 의 일부)
+    assert selection.check_failed == [] and selection.blocked_ymds == set() and selection.unknown_time is False
+
+
+def test_select_self_replies_are_excluded_by_default_like_before():
+    default = sf.select_posts(self_reply_mix(), USER, DAY_START, DAY_END)
+    assert [p["id"] for p in default.posts] == [P(12, 5, 10)]
+    assert (default.counts["reply"], default.counts["own"], default.counts["written"]) == (10, 1, 1)
+    assert default.self_reply_ids == set()
+    assert set(default.counts) == set(sf.SELECTION_COUNT_KEYS)
+    explicit = sf.select_posts(self_reply_mix(), USER, DAY_START, DAY_END, include_self_replies=False)
+    assert explicit.posts == default.posts and explicit.counts == default.counts
+
+
+def test_select_include_replies_keeps_all_replies_regardless_of_include_self_replies():
+    expected = sorted([P(12, 5, 10), P(12, 5, 11), P(12, 5, 12), P(12, 5, 13)]
+                      + [P(12, 4, 1, seq=seq) for seq in range(len(SELF_REPLY_UNKNOWN_NAMES))], key=int, reverse=True)
+    for include_self_replies in (False, True):
+        selection = sf.select_posts(self_reply_mix(), USER, DAY_START, DAY_END, include_replies=True,
+                                    include_self_replies=include_self_replies)
+        assert [p["id"] for p in selection.posts] == expected
+        assert (selection.counts["reply"], selection.counts["own"], selection.counts["other_author"]) == (0, 11, 1)
+        assert selection.self_reply_ids == set()
+
+
+def test_select_include_self_replies_is_keyword_only():
+    with pytest.raises(TypeError):
+        sf.select_posts(self_reply_mix(), USER, DAY_START, DAY_END, False, True)
+
+
+def test_select_self_reply_keeps_duplicate_rule_range_and_sort_order():
+    """자기 답글도 같은 글 id 는 한 번만 쓰고, 기간 밖이면 빼며, 작성 시각 늦은 순(같으면 id 큰 순)으로 정렬한다."""
+    thread_head = own_post(P(12, 5, 10))
+    thread_next = reply_post(P(12, 5, 10, 0, 1), to_user=USER)          # 1초 뒤 스레드 이어 쓰기
+    same_second = reply_post(P(12, 5, 10, 0, 1, seq=1), to_user=USER)    # 같은 초, id 가 더 큼
+    outside = reply_post(P(12, 9, 0, 0, 0), to_user=USER)                # 기간 끝(12-09 00:00Z)은 기간 밖
+    statuses = [outside, thread_head, thread_next, same_second, copy_status(thread_next)]
+    selection = sf.select_posts(statuses, USER, DAY_START, DAY_END, include_self_replies=True)
+    assert [p["id"] for p in selection.posts] == [P(12, 5, 10, 0, 1, seq=1), P(12, 5, 10, 0, 1), P(12, 5, 10)]
+    assert selection.counts["duplicate"] == 1 and selection.counts["duplicate_conflict"] == 0
+    assert selection.counts["out_of_range"] == 1
+    assert selection.self_reply_ids == {P(12, 5, 10, 0, 1), P(12, 5, 10, 0, 1, seq=1)}   # 기간 밖 자기 답글은 넣지 않음
+
+
+def self_reply_profile_statuses():
+    """표준 목록 p1 에 자기 답글(12-08 09:00 글의 1초 뒤 스레드 이어 쓰기)을 더한다"""
+    s = standard_statuses()
+    s["p1"].insert(2, reply_post(P(12, 8, 9, 0, 1), to_user=USER))
+    return s
+
+
+def test_profile_excludes_self_replies_by_default_like_before(tmp_path):
+    out = tmp_path / "out"
+    summary = run_profile(out, FakeProfileClient(standard_pages(self_reply_profile_statuses())))
+    assert summary.exit_code == 0
+    assert [p["id"] for p in read_posts(out, "20261208")] == [P(12, 8, 9)]
+    totals = summary.report["totals"]
+    assert (totals["statuses"], totals["written"], totals["reply"]) == (16, 7, 3)
+    assert set(totals) == set(sf.SELECTION_COUNT_KEYS) | {"lang_counts", "lang_unexpected"}
+
+
+def test_profile_include_replies_keeps_self_reply_and_reply_to_other_account(tmp_path, fixed_today):
+    out = tmp_path / "out"
+    client = FakeProfileClient(standard_pages(self_reply_profile_statuses()))
+    assert sf.main(profile_args(out, "--execute", "--include-replies"), client=client) == 0
+    assert [p["id"] for p in read_posts(out, "20261208")] == [P(12, 8, 9, 0, 1), P(12, 8, 9), P(12, 8, 8)]
+    assert [p["id"] for p in read_posts(out, "20261206")] == [P(12, 6, 9)]     # 다른 계정 글에 단 답글
+    report = json.loads(next((out / "reports").glob("*_by-profile.json")).read_text(encoding="utf-8"))
+    assert report["include_replies"] is True
+    assert (report["totals"]["written"], report["totals"]["reply"]) == (10, 0)

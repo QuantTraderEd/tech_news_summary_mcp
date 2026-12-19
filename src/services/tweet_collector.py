@@ -17,7 +17,12 @@
     수집 구간 시작보다 이르면 더 요청하지 않습니다(목록은 대화 묶음의 가장 늦은 글 기준 최신순이고 cursor 는 그 정렬 위치를 가리킴).
     1쪽 요청이 실패하면 그 계정은 실패입니다. 2쪽부터의 요청 실패·빈 쪽·cursor 되풀이와 최대 쪽 수 도달은 받은 데까지 쓰고
     [폴백 수집 일부] WARNING 을 남깁니다. 목록 끝(cursor 없음)은 더 받을 글이 없는 것으로 봅니다.
-  - 글 고르기는 by-profile 과 같은 select_posts 입니다: 본인 글, 답글 아님(자기 답글 포함), 리포스트 아님.
+  - 글 고르기는 by-profile 과 같은 select_posts 에 include_self_replies=True 를 더해 부릅니다: 본인 글과 자기 글에 단 답글
+    (스레드 이어 쓰기. replying_to.screen_name 이 수집 계정과 같음, 대소문자 무시)을 넣고, 다른 계정에 단 답글·계정 이름을
+    알 수 없는 답글·리포스트·다른 계정 글은 뺍니다. 쿠키 경로(프로필 Posts 탭)는 스레드 이어 쓰기도 받으므로 같은 글 집합에
+    맞춘 것입니다(2026-12-19 같은 날 7개 계정 비교에서 쿠키 경로에만 있던 2건이 1초 앞 본인 글의 이어 쓰기로 추정됨).
+    by-profile(과거 일자 수집)은 이 인자를 넘기지 않아 자기 답글도 빼는 기본값 그대로입니다.
+    FxProfileTweetCollector(include_self_replies=False) 로 만들면 예전처럼 자기 답글도 뺍니다(환경 변수로는 바꾸지 않음).
     검사에 걸린 글(check_failed: id·작성자·시각 불일치, 변환 오류, invalid_id 등), 작성 시각을 알 수 없는 글(unknown_time),
     글 처리 중 예외가 난 글(processing_errors), 같은 글 id 가 내용이 다르게 두 번 나온 글(duplicate_conflicts)은
     그 글만 건너뛰고 WARNING 에 건수와 사유를 남깁니다(일일 수집의 POST_STATUS_ERROR 와 같은 취급. 로그에 글 본문은 넣지 않음).
@@ -169,18 +174,23 @@ class FxProfileTweetCollector(TweetCollector):
     :param data_dir: {user}_posts.json 을 쓸 폴더. None 이면 {프로젝트}/data (쿠키 경로와 같음)
     :param now: () -> 현재 시각(UTC datetime). None 이면 dt.datetime.now(UTC)
     :param max_pages: 계정 하나에 받는 최대 쪽 수 (1 이상)
+    :param include_self_replies: 자기 글에 단 답글(스레드 이어 쓰기)을 본인 글과 같이 넣을지 (bool, 기본 True: 쿠키 경로와 같은
+                                 글 집합). False 면 예전처럼 자기 답글도 뺀다
     """
     name = COLLECTOR_FXTWITTER
     needs_cookies = False
 
     def __init__(self, client_factory=None, data_dir: str = None, now=None,
-                 max_pages: int = FALLBACK_MAX_PAGES_PER_USER):
+                 max_pages: int = FALLBACK_MAX_PAGES_PER_USER, include_self_replies: bool = True):
         if not isinstance(max_pages, int) or isinstance(max_pages, bool) or max_pages < 1:
             raise ValueError(f"max_pages 는 1 이상의 정수여야 합니다: {max_pages}")
+        if not isinstance(include_self_replies, bool):
+            raise ValueError(f"include_self_replies 는 True 또는 False 여야 합니다: {include_self_replies!r}")
         self.client_factory = client_factory or _default_client_factory
         self.data_dir = data_dir or os.path.join(pjt_home_path, "data")
         self.now = now or (lambda: dt.datetime.now(dt.timezone.utc))
         self.max_pages = max_pages
+        self.include_self_replies = include_self_replies
 
     def collect(self, base_ymd: str, posts_json_upload: bool = False, tweet_username: str = None,
                 tweet_usernames: list = None):
@@ -210,7 +220,8 @@ class FxProfileTweetCollector(TweetCollector):
         else:
             users = list(tweet_scrapper_post.TARGET_USERNAMES)
         logger.info(f"{FALLBACK_TAG} 수집 구간 (UTC, 양 끝 포함) {_fmt_dt(start)} ~ {_fmt_dt(end)}, "
-                    f"대상 {len(users)}명, 계정당 최대 {self.max_pages}쪽, 저장 폴더 {self.data_dir}")
+                    f"대상 {len(users)}명, 계정당 최대 {self.max_pages}쪽, "
+                    f"자기 답글 {'포함' if self.include_self_replies else '제외'}, 저장 폴더 {self.data_dir}")
 
         try:
             client = self.client_factory()
@@ -227,7 +238,8 @@ class FxProfileTweetCollector(TweetCollector):
             logger.info("-" * 40)
             logger.info(f"{FALLBACK_TAG} [{user}] 님의 계정 글 목록을 받습니다...")
             try:
-                result = collect_user_recent(client, user, start, end, self.max_pages)
+                result = collect_user_recent(client, user, start, end, self.max_pages,
+                                             include_self_replies=self.include_self_replies)
                 if result.ok:
                     path = save_user_posts(self.data_dir, user, result.posts)
                     if path:
@@ -309,7 +321,7 @@ def select_collector(environ=None) -> TweetCollector:
         return CookieTweetCollector()
     if name == COLLECTOR_FXTWITTER:
         logger.warning(f"{FALLBACK_TAG} {TWEET_COLLECTOR_ENV}=fxtwitter: 쿠키 로그인 없이 FxTwitter 계정 글 목록으로 "
-                       f"수집합니다. (쿠키 다운로드 생략, 답글·리포스트 제외)")
+                       f"수집합니다. (쿠키 다운로드 생략, 자기 글에 단 답글 포함, 다른 계정에 단 답글·리포스트 제외)")
         return FxProfileTweetCollector()
     return CookieTweetCollector()
 
@@ -364,17 +376,22 @@ def _fmt_ts(timestamp, fmt: str = "%m-%d %H:%M"):
 
 
 def _log_page(user: str, number: int, results: list, tail):
+    """
+    쪽 요약 한 줄. 답글 건수 뒤의 "그중 자기 답글"은 자기 글에 단 답글(is_self_reply) 수다(수집 구간·중복과 관계없는 분류 건수.
+    실제로 넣은 건수는 고르기 요약에 남김)
+    """
     fx = _load_fx()
     statuses = [status for status in results if isinstance(status, dict)]
     odd = len(results) - len(statuses)
     kinds = Counter(fx.classify_status(status, user) for status in statuses)
+    self_replies = sum(1 for status in statuses if fx.is_self_reply(status, user))
     times = [fx.status_bound_time(status) for status in statuses]
     times = [timestamp for timestamp in times if timestamp is not None]
     span = f" {_fmt_ts(min(times))} ~ {_fmt_ts(max(times))}" if times else ""
     odd_text = f", 형식이 다른 항목 {odd}" if odd else ""
-    logger.info(f"[{user}] p{number} 받음 {len(results)}건 (본인 글 {kinds[fx.KIND_OWN]}, 답글 {kinds[fx.KIND_REPLY]}, "
-                f"다른 계정 {kinds[fx.KIND_OTHER_AUTHOR]}, 리포스트 {kinds[fx.KIND_REPOST]}{odd_text}){span}, "
-                f"쪽의 마지막 글 {_fmt_ts(tail, '%m-%d %H:%M:%SZ')}")
+    logger.info(f"[{user}] p{number} 받음 {len(results)}건 (본인 글 {kinds[fx.KIND_OWN]}, 답글 {kinds[fx.KIND_REPLY]} "
+                f"(그중 자기 답글 {self_replies}), 다른 계정 {kinds[fx.KIND_OTHER_AUTHOR]}, "
+                f"리포스트 {kinds[fx.KIND_REPOST]}{odd_text}){span}, 쪽의 마지막 글 {_fmt_ts(tail, '%m-%d %H:%M:%SZ')}")
 
 
 def _bottom_cursor(body: dict):
@@ -384,14 +401,17 @@ def _bottom_cursor(body: dict):
 
 
 def collect_user_recent(client, user: str, start: dt.datetime, end: dt.datetime,
-                        max_pages: int = FALLBACK_MAX_PAGES_PER_USER) -> UserFallbackResult:
+                        max_pages: int = FALLBACK_MAX_PAGES_PER_USER,
+                        include_self_replies: bool = True) -> UserFallbackResult:
     """
-    계정 하나의 최근 글을 받아 수집 구간 [start, end] (양 끝 포함)의 본인 글을 고릅니다. 파일은 쓰지 않습니다.
+    계정 하나의 최근 글을 받아 수집 구간 [start, end] (양 끝 포함)의 본인 글(과 자기 답글)을 고릅니다. 파일은 쓰지 않습니다.
     - 1쪽부터 max_pages 까지 받는다. 1쪽이 FETCH_ERROR·FETCH_NOT_FOUND 면 실패(ok=False).
     - 쪽마다 page_tail_bound 가 start 보다 이르면 멈춘다(covered). 목록 끝(cursor 없음)도 더 받을 글이 없어 covered 로 본다.
     - 2쪽부터의 요청 실패·계정 없음, 빈 쪽, cursor 되풀이, max_pages 도달은 받은 데까지 쓰고 [폴백 수집 일부] WARNING.
-    - 글 고르기는 select_posts(statuses, user, ceil(start), end + 1초, include_replies=False). select_posts 는 [시작, 끝) 이므로
+    - 글 고르기는 select_posts(statuses, user, ceil(start), end + 1초, include_replies=False,
+      include_self_replies=include_self_replies). select_posts 는 [시작, 끝) 이므로
       tweet_scrapper_post 의 양 끝 포함(start ≤ 작성 시각 ≤ end)에 맞게 시작은 올림, 끝은 1초 늘린다.
+      include_self_replies 가 True(기본)면 자기 글에 단 답글도 본인 글과 같이 넣는다(같은 글 id 중복 제거·정렬은 그대로).
     - check_failed·unknown_time·processing_errors·duplicate_conflicts 는 그 글만 건너뛰고 WARNING (본문은 넣지 않음).
     예외는 처리하지 않는다 (호출하는 쪽이 그 계정의 실패로 센다).
     """
@@ -453,12 +473,21 @@ def collect_user_recent(client, user: str, start: dt.datetime, end: dt.datetime,
         logger.warning(f"{FALLBACK_PARTIAL_TAG} [{user}] {detail}. 받은 데까지 씁니다. (쪽 {pages}, 요청 {requests}회, "
                        f"사유 {stop_reason})")
 
-    selection = fx.select_posts(statuses, user, start_ts, end_ts, include_replies=False)
+    selection = fx.select_posts(statuses, user, start_ts, end_ts, include_replies=False,
+                                include_self_replies=include_self_replies)
     posts, skipped = _usable_posts(user, selection)
     counts = selection.counts
-    logger.info(f"[{user}] 고른 글 {len(posts)}건 (목록 {counts['statuses']}건: 구간 밖 {counts['out_of_range']}, "
-                f"답글 {counts['reply']}, 리포스트 {counts['repost']}, 다른 계정 {counts['other_author']}, "
-                f"같은 글 {counts['duplicate']}, 본문 없음 {counts['no_text']}, 건너뜀 {sum(skipped.values())})")
+    if include_self_replies:
+        # 저장할 글 가운데 자기 답글 (_usable_posts 가 duplicate_conflict 로 뺀 글은 세지 않는다)
+        self_replies = sum(1 for post in posts if post["id"] in selection.self_reply_ids)
+        self_reply_text = f"자기 답글 {self_replies}건 포함"
+    else:
+        self_reply_text = "자기 답글 제외"
+    # 목록 뒤의 건수는 뺀 글이다. "답글"은 뺀 답글(다른 계정에 단 답글, 계정 이름을 알 수 없는 답글. 자기 답글 제외면 자기 답글도)
+    logger.info(f"[{user}] 고른 글 {len(posts)}건 ({self_reply_text}. 목록 {counts['statuses']}건: "
+                f"구간 밖 {counts['out_of_range']}, 답글 {counts['reply']}, 리포스트 {counts['repost']}, "
+                f"다른 계정 {counts['other_author']}, 같은 글 {counts['duplicate']}, 본문 없음 {counts['no_text']}, "
+                f"건너뜀 {sum(skipped.values())})")
     return UserFallbackResult(user=user, ok=True, posts=posts, pages=pages, covered=covered, stop_reason=stop_reason,
                               detail=detail, requests=requests, skipped=skipped)
 
