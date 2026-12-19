@@ -430,3 +430,182 @@ def test_unknown_collector_value_still_stops_when_cookie_download_fails(monkeypa
     mock_scrape_main.assert_not_called()
     mock_summary_main.assert_not_called()
     assert any(r.levelno == logging.ERROR and "[쿠키 파일 오류]" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증에서 더한 테스트 (단계 D): 폴백 실패 때 배치 흐름, 폴백 파일 -> 요약기, 하루 중간 수집기 전환
+# 조회기는 가짜, 파일은 tmp_path 에만 쓰고, Gemini·GCS 는 가짜로 바꾼다. 글 본문은 지어낸 글이다.
+# ---------------------------------------------------------------------------
+import json  # noqa: E402
+
+from src.services import tweet_source_fetch as fx_module  # noqa: E402
+
+_TWITTER_EPOCH_MS = 1288834974657
+
+
+@pytest.mark.parametrize("batch_name, args", [
+    ("run_tweet_batch", ()),
+    ("run_tweet_2nd_batch", ()),
+    ("run_tweet_single_user_batch", ("20261115", "fake_user")),
+])
+def test_fxtwitter_failure_stops_every_tweet_batch_before_summary(monkeypatch, batch_name, args):
+    """세 트윗 배치 모두 폴백 수집이 SystemExit(1) 이면 그대로 밖으로 나가고 요약·건수 집계·쿠키 다운로드를 하지 않는다."""
+    monkeypatch.setenv("TWEET_COLLECTOR", "fxtwitter")
+    with patch.object(tweet_collector.FxProfileTweetCollector, "collect", side_effect=SystemExit(1)) as mock_collect, \
+         patch("src.main.download_tweet_cookies") as mock_download, \
+         patch("src.main.tweet_summarizer.main") as mock_summary_main, \
+         patch("src.main.count_tweet_posts") as mock_count:
+        with pytest.raises(SystemExit) as exc:
+            getattr(app_main, batch_name)(*args)
+
+    assert exc.value.code == 1
+    mock_collect.assert_called_once()
+    mock_download.assert_not_called()
+    mock_summary_main.assert_not_called()
+    mock_count.assert_not_called()
+
+
+def _fx_status(user, when, text, replying_to=None):
+    ms = int(when.timestamp() * 1000)
+    post_id = str((ms - _TWITTER_EPOCH_MS) << 22)
+    return {"type": "status", "id": post_id, "url": f"https://x.com/{user}/status/{post_id}", "text": text,
+            "raw_text": {"text": text, "display_text_range": [0, len(text)], "facets": []},
+            "author": {"screen_name": user, "id": "999"}, "created_timestamp": int(when.timestamp()),
+            "lang": "en", "replying_to": replying_to, "media": None, "quote": None, "reposted_by": None}
+
+
+class _FakeFxClient:
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls = []
+        self.request_count = 0
+
+    def fetch_page(self, handle, cursor=None):
+        self.calls.append((handle, cursor))
+        self.request_count += 1
+        result = self.pages[(handle, cursor)]
+        if isinstance(result, fx_module.FetchResult):
+            return result
+        return fx_module.FetchResult(kind=fx_module.FETCH_OK, http_status=200,
+                                     body={"code": 200, "results": result, "cursor": {"top": "T", "bottom": "B1"}})
+
+
+@pytest.fixture
+def fallback_env(monkeypatch, tmp_path):
+    """
+    TWEET_COLLECTOR=fxtwitter 로 run_tweet_batch 를 실제 select_collector·FxProfileTweetCollector·tweet_summarizer.main 으로 돌린다.
+    - 수집기·요약기·건수 집계의 프로젝트 폴더를 tmp_path 로 바꿈 (data/ 에 쓰지 않음)
+    - 기본 조회기 팩토리는 가짜 조회기, GCS 업로드·누적 파일 다운로드·Gemini 는 가짜
+    """
+    users = ["fake_user_a", "fake_user_b"]
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("TWEET_COLLECTOR", "fxtwitter")
+    monkeypatch.setattr(app_main.tweet_scrapper_post, "TARGET_USERNAMES", users)
+    monkeypatch.setattr(tweet_collector, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(app_main.tweet_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(app_main, "pjt_home_path", str(tmp_path))
+    upload = MagicMock(return_value=0)
+    monkeypatch.setattr(app_main.gcs_upload_json, "upload_local_file_to_gcs", upload)
+    prompts = []
+
+    def fake_gemini(prompt):
+        prompts.append(prompt)
+        return f"가짜 번역 {len(prompts)}"
+
+    monkeypatch.setattr(app_main.tweet_summarizer, "call_gemini_api", fake_gemini)
+    state = {"users": users, "tmp": tmp_path, "upload": upload, "prompts": prompts, "today_agg": []}
+
+    def fake_load_agg(date_str):
+        today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+        return (0, [dict(p) for p in state["today_agg"]]) if date_str == today else (1, [])
+
+    monkeypatch.setattr(app_main.tweet_summarizer, "load_summarized_posts_agg", fake_load_agg)
+
+    def install_client(pages):
+        client = _FakeFxClient(pages)
+        monkeypatch.setattr(tweet_collector, "_default_client_factory", lambda: client)
+        state["client"] = client
+        return client
+
+    state["install_client"] = install_client
+    return state
+
+
+def test_fxtwitter_end_to_end_fallback_files_are_summarized_without_missing_posts(fallback_env):
+    """폴백이 쓴 data/{user}_posts.json 의 글(자기 답글 포함)이 빠짐없이 요약 단계의 처리 대상이 된다."""
+    now = dt.datetime.now(dt.timezone.utc)
+    user_a, user_b = fallback_env["users"]
+    a1 = _fx_status(user_a, now - dt.timedelta(hours=1), "An invented post about memory chip prices rising.")
+    a2 = _fx_status(user_a, now - dt.timedelta(hours=1) + dt.timedelta(seconds=1),
+                    "Continuation of the invented thread with more detail.",
+                    replying_to={"screen_name": user_a, "status": a1["id"]})
+    b1 = _fx_status(user_b, now - dt.timedelta(hours=2), "Another invented post about foundry capacity.")
+    old_a = _fx_status(user_a, now - dt.timedelta(hours=30), "Too old invented post outside the window.")
+    old_b = _fx_status(user_b, now - dt.timedelta(hours=30), "Too old invented post for second account.")
+    fallback_env["install_client"]({(user_a, None): [a2, a1, old_a], (user_b, None): [b1, old_b]})
+
+    app_main.run_tweet_batch()
+
+    tmp = fallback_env["tmp"]
+    with open(tmp / "data" / f"{user_a}_posts.json", encoding="utf-8") as f:
+        saved_a = json.load(f)["data"]
+    assert [p["id"] for p in saved_a] == [a2["id"], a1["id"]]
+    with open(tmp / "data" / "summarized_posts.json", encoding="utf-8") as f:
+        summarized = json.load(f)
+    assert [p["url"] for p in summarized] == [p["url"] for p in saved_a] + [f"https://x.com/{user_b}/status/{b1['id']}"]
+    assert all(p["translated_text"].startswith("가짜 번역") for p in summarized)
+    assert len(fallback_env["prompts"]) == 3
+    uploaded = [c.args[0] if c.args else c.kwargs["local_file_path"] for c in fallback_env["upload"].call_args_list]
+    assert str(tmp / "data" / f"{user_a}_posts.json") in uploaded
+    assert str(tmp / "data" / f"{user_b}_posts.json") in uploaded
+
+
+def test_fxtwitter_end_to_end_all_users_failed_stops_before_summary(fallback_env):
+    user_a, user_b = fallback_env["users"]
+    failed = fx_module.FetchResult(kind=fx_module.FETCH_ERROR, http_status=503, detail="HTTP 503")
+    fallback_env["install_client"]({(user_a, None): failed, (user_b, None): failed})
+
+    with patch("src.main.tweet_summarizer.main") as mock_summary_main, \
+         patch("src.main.count_tweet_posts") as mock_count:
+        with pytest.raises(SystemExit) as exc:
+            app_main.run_tweet_batch()
+
+    assert exc.value.code == 1
+    mock_summary_main.assert_not_called()
+    mock_count.assert_not_called()
+    fallback_env["upload"].assert_not_called()
+
+
+def test_switching_collector_mid_day_resummarizes_only_changed_text_without_duplicates(fallback_env):
+    """
+    하루 중간에 쿠키 경로에서 폴백으로 바꾸면: 당일 누적에 같은 url·같은 본문이 있으면 재사용, 본문이 다르면(이모지 차이 등)
+    다시 요약하고, 누적 파일에는 url 하나에 한 건만 남는다(이번 실행 결과가 남음).
+    """
+    now = dt.datetime.now(dt.timezone.utc)
+    user_a, user_b = fallback_env["users"]
+    same = _fx_status(user_a, now - dt.timedelta(hours=1), "Invented post whose text is identical on both paths.")
+    changed = _fx_status(user_a, now - dt.timedelta(hours=2), "Invented post with an emoji only on fallback 🚀")
+    b1 = _fx_status(user_b, now - dt.timedelta(hours=3), "Invented post that only the fallback collected.")
+    old = _fx_status(user_a, now - dt.timedelta(hours=30), "Old invented post.")
+    fallback_env["today_agg"] = [
+        {"url": same["url"], "id": same["id"], "created_at": "x", "text": same["text"], "image_urls": [],
+         "translated_text": "쿠키 경로 때 번역 (같은 본문)"},
+        {"url": changed["url"], "id": changed["id"], "created_at": "x",
+         "text": "Invented post with an emoji only on fallback", "image_urls": [],
+         "translated_text": "쿠키 경로 때 번역 (이모지 없는 본문)"},
+    ]
+    fallback_env["install_client"]({(user_a, None): [same, changed, old],
+                                    (user_b, None): [b1, _fx_status(user_b, now - dt.timedelta(hours=30), "Old.")]})
+
+    app_main.run_tweet_batch()
+
+    assert len(fallback_env["prompts"]) == 2                       # changed + b1 (same 는 재사용)
+    assert any(changed["text"] in prompt for prompt in fallback_env["prompts"])
+    with open(fallback_env["tmp"] / "data" / "summarized_posts_agg.json", encoding="utf-8") as f:
+        agg = json.load(f)
+    urls = [p["url"] for p in agg]
+    assert len(urls) == len(set(urls)) == 3
+    by_url = {p["url"]: p for p in agg}
+    assert by_url[same["url"]]["translated_text"] == "쿠키 경로 때 번역 (같은 본문)"
+    assert by_url[changed["url"]]["text"] == changed["text"]
+    assert by_url[changed["url"]]["translated_text"].startswith("가짜 번역")

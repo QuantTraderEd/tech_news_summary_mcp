@@ -3419,3 +3419,139 @@ def test_profile_include_replies_keeps_self_reply_and_reply_to_other_account(tmp
     report = json.loads(next((out / "reports").glob("*_by-profile.json")).read_text(encoding="utf-8"))
     assert report["include_replies"] is True
     assert (report["totals"]["written"], report["totals"]["reply"]) == (10, 0)
+
+
+# ================================================================== 독립 검증에서 더한 테스트 (단계 D, 자기 답글)
+# 무작위로 섞은 목록(시드 고정)에서 include_self_replies 를 켠 결과와 끈 결과의 관계를 확인한다. 글 본문은 지어낸 글이다.
+
+import random as _random  # noqa: E402
+
+_SELF_REPLY_NAMES = [USER, "SAMPLE_USER", "Sample_User", "other_user", "", " sample_user", "sample_user ",
+                     "\u212aample_user", None, 123]
+
+
+def _random_status(rng, index):
+    """기간 안팎·종류·형식 오류를 섞은 글 하나 (id 는 시각에 맞추되 일부는 어긋나게)"""
+    day = rng.choice([1, 2, 5, 8, 9])
+    post_id = P(12, day, rng.randrange(24), rng.randrange(60), rng.randrange(60), seq=rng.randrange(4))
+    kind = rng.choice(["own", "own", "self", "self", "reply_other", "reply_unknown", "repost", "other",
+                       "self_mismatch", "self_no_text", "self_bad_id"])
+    to_user = rng.choice(_SELF_REPLY_NAMES)
+    if kind == "own":
+        status = own_post(post_id)
+    elif kind == "self":
+        status = reply_post(post_id, to_user=rng.choice([USER, "SAMPLE_USER", "Sample_User"]))
+    elif kind == "reply_other":
+        status = reply_post(post_id, to_user="other_user")
+    elif kind == "reply_unknown":
+        status = reply_post(post_id)
+        status["replying_to"] = {"screen_name": to_user, "status": "1"}
+    elif kind == "repost":
+        status = repost_entry(post_id, author=rng.choice([USER, "other_user"]))
+        if rng.random() < 0.5:
+            status["replying_to"] = {"screen_name": USER, "status": "1"}
+    elif kind == "other":
+        status = reply_post(post_id, to_user=USER, user="other_user") if rng.random() < 0.5 else other_post(post_id)
+    elif kind == "self_mismatch":
+        status = reply_post(post_id, to_user=USER)
+        status["created_timestamp"] += rng.choice([30, -30, 3600])
+    elif kind == "self_no_text":
+        status = reply_post(post_id, to_user=USER)
+        status["raw_text"] = {"text": "", "display_text_range": [0, 0], "facets": []}
+        status["text"] = ""
+    else:
+        status = reply_post(post_id, to_user=USER)
+        status["id"] = rng.choice(["abc", None, "", -1])
+    if rng.random() < 0.1 and index > 0:
+        return "duplicate"
+    return status
+
+
+def _random_statuses(seed, n=40):
+    rng = _random.Random(seed)
+    statuses = []
+    for index in range(n):
+        status = _random_status(rng, index)
+        if status == "duplicate":
+            source = copy_status(rng.choice([s for s in statuses if isinstance(s, dict)]))
+            if rng.random() < 0.3:
+                source["raw_text"] = {"text": "別の版の本文です。", "display_text_range": [0, 9], "facets": []}
+            status = source
+        statuses.append(status)
+    return statuses
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_select_include_self_replies_only_adds_self_replies(seed):
+    """
+    켠 결과 = 끈 결과 + 자기 답글: 끈 결과의 글은 모두 켠 결과에 같은 내용으로 있고, 더해진 글은 모두 self_reply_ids 에 있으며
+    자기 답글로 분류되는 글이다. 리포스트·다른 계정·중복 건수는 같고, 답글 건수가 준 만큼 own 이 는다.
+    """
+    statuses = _random_statuses(seed)
+    off = sf.select_posts(statuses, USER, DAY_START, DAY_END)
+    off_explicit = sf.select_posts(statuses, USER, DAY_START, DAY_END, include_self_replies=False)
+    on = sf.select_posts(statuses, USER, DAY_START, DAY_END, include_self_replies=True)
+
+    assert off_explicit.posts == off.posts and off_explicit.counts == off.counts
+    assert off.self_reply_ids == set() and off_explicit.self_reply_ids == set()
+    on_by_id = {p["id"]: p for p in on.posts}
+    assert all(on_by_id.get(p["id"]) == p for p in off.posts)
+    added = set(on_by_id) - {p["id"] for p in off.posts}
+    assert added == on.self_reply_ids
+    status_by_id = {}
+    for status in statuses:
+        if isinstance(status, dict) and sf._normalize_post_id(status.get("id")) is not None:
+            status_by_id.setdefault(sf._normalize_post_id(status.get("id")), status)
+    assert all(sf.is_self_reply(status_by_id[post_id], USER) for post_id in added)
+    for key in ("statuses", "repost", "other_author", "duplicate", "duplicate_conflict"):
+        assert on.counts[key] == off.counts[key], key
+    assert on.counts["own"] - off.counts["own"] == off.counts["reply"] - on.counts["reply"]
+    assert [p["id"] for p in on.posts] == [p["id"] for p in sorted(on.posts, key=sf._sort_key, reverse=True)]
+    # 켠 결과의 검사 실패·차단 일자는 끈 결과를 포함한다 (자기 답글은 검사를 거친다)
+    assert {item["post_id"] for item in off.check_failed} <= {item["post_id"] for item in on.check_failed}
+    assert off.blocked_ymds <= on.blocked_ymds
+
+
+def test_select_self_reply_check_failures_are_reported_not_written():
+    """자기 답글도 시각 불일치·id 형식 오류·본문 없음 검사를 거친다 (쓰지 않고 self_reply_ids 에도 넣지 않음)."""
+    mismatch = reply_post(P(12, 5, 10), to_user=USER)
+    mismatch["created_timestamp"] += 30
+    bad_id = reply_post(P(12, 5, 11), to_user=USER)
+    bad_id["id"] = "not-a-number"
+    no_text = reply_post(P(12, 5, 12), to_user=USER)
+    no_text["raw_text"] = {"text": "", "display_text_range": [0, 0], "facets": []}
+    good = reply_post(P(12, 5, 13), to_user=USER)
+
+    on = sf.select_posts([mismatch, bad_id, no_text, good], USER, DAY_START, DAY_END, include_self_replies=True)
+    off = sf.select_posts([mismatch, bad_id, no_text, good], USER, DAY_START, DAY_END)
+
+    assert [p["id"] for p in on.posts] == [P(12, 5, 13)]
+    assert on.self_reply_ids == {P(12, 5, 13)}
+    assert sorted(r for item in on.check_failed for r in item["reasons"]) == ["invalid_id", "time_mismatch"]
+    assert on.counts["no_text"] == 1 and on.blocked_ymds == {"20261205"}
+    assert off.posts == [] and off.check_failed == [] and off.blocked_ymds == set() and off.counts["reply"] == 4
+
+
+def test_by_profile_call_sites_do_not_pass_include_self_replies():
+    """by-profile(run_profile 등)의 select_posts 호출은 include_self_replies 를 넘기지 않는다 (기본값 False 그대로)."""
+    import inspect
+    source = inspect.getsource(sf)
+    calls = [line.strip() for line in source.splitlines() if "select_posts(" in line and "def select_posts" not in line
+             and not line.strip().startswith("#")]
+    code_calls = [line for line in calls if line.startswith("selection = select_posts(")]
+    assert len(code_calls) == 2
+    assert all("include_self_replies" not in line for line in code_calls)
+
+
+@pytest.mark.parametrize("user, value", [("12345", 12345), ("None", None), ("True", True), ("1", 1.0)])
+def test_self_reply_non_string_screen_name_is_not_self_even_if_its_text_form_equals_user(user, value):
+    """replying_to.screen_name 이 문자열이 아니면 str() 로 바꾼 글자가 계정 이름과 같아도 자기 답글이 아니다 (형이 이상한 값은 뺀다)."""
+    status = make_status(post_id=P(12, 5, 10), user=user, text="返信です。",
+                         replying_to={"screen_name": value, "status": "1"})
+    assert sf.classify_status(status, user) == sf.KIND_REPLY
+    assert sf.is_self_reply(status, user) is False
+    selection = sf.select_posts([status], user, DAY_START, DAY_END, include_self_replies=True)
+    assert selection.posts == [] and selection.self_reply_ids == set() and selection.counts["reply"] == 1
+    # 같은 이름을 문자열로 주면 자기 답글이다 (위 결과가 계정 이름 형식 때문이 아님을 확인)
+    status["replying_to"]["screen_name"] = str(value) if not isinstance(value, float) else "1"
+    assert sf.is_self_reply(status, user) is True

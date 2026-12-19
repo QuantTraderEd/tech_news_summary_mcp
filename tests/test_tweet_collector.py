@@ -1001,3 +1001,486 @@ def test_cli_user_list_and_failure_exit_code(tmp_path, isolate, monkeypatch):
     assert code == 1
     assert client.users() == [USER, USER2]
     isolate.assert_not_called()
+
+
+# ================================================================== 독립 검증에서 더한 테스트 (단계 D)
+# 모두 가짜 조회기·가짜 세션만 쓴다. 고정 입력의 글 본문은 지어낸 글이다.
+
+import requests  # noqa: E402
+
+
+def reply_with_text(when, text, to_user=USER, user=USER, **kw):
+    """본문을 정한 답글 (reply() 는 본문을 정할 수 없어 따로 둠)"""
+    return make_status(when, user=user, text=text,
+                       replying_to={"screen_name": to_user, "status": "1", "url": f"https://x.com/{to_user}/status/1",
+                                    "profile_url": f"https://x.com/{to_user}"}, **kw)
+
+
+def test_fallback_requests_next_page_when_page_tail_equals_window_start(tmp_path):
+    """
+    쪽의 마지막 글 시각이 수집 구간 시작과 정확히 같으면(구간 시작은 포함) 다음 쪽에 같은 초의 글이 더 있을 수 있으므로
+    더 요청한다. 멈춤 조건은 "구간 시작보다 이름(<)"이지 "같거나 이름(<=)"이 아니다.
+    """
+    start = T(12, 17, 18)                                   # NOW - 18h
+    tail_same_second = own(start, post_id=id_for(start, seq=5))
+    next_page_same_second = own(start, post_id=id_for(start, seq=1))
+    client = FakeProfileClient({
+        (USER, None): page([own(T(12, 18, 3)), tail_same_second], bottom="C1"),
+        (USER, "C1"): page([next_page_same_second, own(T(12, 17, 10))], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 3)), id_for(start, seq=5), id_for(start, seq=1)]
+
+
+def test_fallback_stops_when_page_tail_is_one_second_before_window_start(tmp_path):
+    """마지막 글이 구간 시작 1초 전이면 더 요청하지 않는다 (위 테스트와 짝)."""
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 17, 17, 59, 59))], bottom="C1")})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None)]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 3))]
+
+
+# ------------------------------------------------------------------ 파일 형식: 쿠키 경로의 저장 코드와 바이트 비교
+
+def _save_with_cookie_path(monkeypatch, home, user, posts):
+    """tweet_scrapper_post.TweetScraper.scrape_user_post 의 저장 코드로 posts 를 쓴다 (브라우저는 가짜, 글 읽기는 posts 를 차례로 돌려줌)"""
+    (home / "data").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tsp, "pjt_home_path", str(home))
+    monkeypatch.setattr(tsp, "time", MagicMock())          # 스크롤 사이 대기 없음
+    scraper = tsp.TweetScraper()
+    scraper.driver = MagicMock()
+    scraper.wait = MagicMock()
+    articles = [object() for _ in posts]
+    scraper.driver.find_elements.side_effect = lambda by, xpath: list(articles) if "article" in xpath else []
+
+    def extract(article, processed_urls):
+        post = posts[articles.index(article)]
+        if post["url"] in processed_urls:
+            return tsp.POST_STATUS_DUPLICATE, None
+        return tsp.POST_STATUS_OK, dict(post)
+
+    monkeypatch.setattr(scraper, "extract_post_data", extract)
+    assert scraper.scrape_user_post(user) == len(posts)
+    return home / "data" / f"{user}_posts.json"
+
+
+def test_fallback_file_bytes_equal_cookie_path_save_for_same_posts(tmp_path, monkeypatch):
+    """
+    폴백이 실제로 만든 글 목록을 쿠키 경로의 저장 코드에 그대로 넣으면 두 파일의 바이트가 같다
+    (최상위 키, 글의 키와 순서, indent=4, ensure_ascii=False, 끝 줄바꿈 없음).
+    """
+    statuses = [
+        own(T(12, 18, 9), text="絵文字つき🚀の投稿です。\n二行目 \"引用\" と \\ バックスラッシュ\tタブ", photos=["KeyA1", "KeyB2"]),
+        reply_with_text(T(12, 18, 8, 0, 1), "続きの投稿です。$TICK @someone"),
+        own(T(12, 18, 7), text="Plain ASCII post with a link https://example.com"),
+        own(T(12, 16)),
+    ]
+    client = FakeProfileClient({(USER, None): page(statuses)})
+    collector, _ = make_collector(tmp_path, client)
+    collector.collect(BASE_YMD, False, USER)
+    fallback_file = data_path(tmp_path)
+    with open(fallback_file, "r", encoding="utf-8") as f:
+        posts = json.load(f)["data"]
+    assert len(posts) == 3
+
+    cookie_file = _save_with_cookie_path(monkeypatch, tmp_path / "cookie_home", USER, posts)
+
+    fallback_bytes = fallback_file.read_bytes()
+    assert cookie_file.read_bytes() == fallback_bytes
+    assert not fallback_bytes.endswith(b"\n")
+    assert "🚀".encode("utf-8") in fallback_bytes and b"\\u" not in fallback_bytes.replace(b"\\\\", b"")
+
+
+def test_save_user_posts_and_cookie_path_write_same_bytes_for_hand_made_posts(tmp_path, monkeypatch):
+    """save_user_posts 와 쿠키 경로 저장 코드에 같은 글 목록(빈 image_urls·여러 장 포함)을 넣으면 바이트가 같다."""
+    posts = [
+        {"url": f"https://x.com/{USER}/status/3", "id": "3", "created_at": "2026-12-18T09:00:00.000Z",
+         "text": "日本語と한국어とEnglish ✨", "image_urls": []},
+        {"url": f"https://x.com/{USER}/status/2", "id": "2", "created_at": "2026-12-18T08:00:00.000Z",
+         "text": "line1\nline2", "image_urls": ["https://pbs.twimg.com/media/K1?format=jpg&name=large",
+                                                "https://pbs.twimg.com/media/K2?format=png&name=large"]},
+    ]
+    path = tc.save_user_posts(str(tmp_path / "fb"), USER, [dict(p) for p in posts])
+    cookie_file = _save_with_cookie_path(monkeypatch, tmp_path / "cookie_home", USER, posts)
+
+    with open(path, "rb") as f:
+        assert f.read() == cookie_file.read_bytes()
+
+
+# ------------------------------------------------------------------ 실패 판정: 잘못된 응답 (실제 조회기 + 가짜 세션)
+
+class _HttpResp:
+    def __init__(self, status_code=200, body=None, json_error=False):
+        self.status_code = status_code
+        self._body = body
+        self._json_error = json_error
+
+    def json(self):
+        if self._json_error:
+            raise ValueError("not json")
+        return self._body
+
+
+def _real_client(responses):
+    """(계정, cursor) -> _HttpResp 또는 예외. 실제 FxProfileClient 에 가짜 세션을 넣어 응답 분류까지 실제 코드로 돈다."""
+    session = MagicMock()
+    session.headers = {}
+
+    def get(url, **kwargs):
+        key = (url.split("/")[-2], kwargs.get("params", {}).get("cursor"))
+        result = responses[key]
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    session.get.side_effect = get
+    return RealFxProfileClient(session=session, sleep=lambda s: None, monotonic=lambda: 0.0), session
+
+
+def _ok_body(statuses, bottom="C1"):
+    return {"code": 200, "results": list(statuses), "cursor": {"top": "TOP", "bottom": bottom}}
+
+
+BAD_RESPONSES = {
+    "not_json": _HttpResp(json_error=True),
+    "json_array": _HttpResp(body=[1, 2]),
+    "no_results": _HttpResp(body={"code": 200, "cursor": {"bottom": "C9"}}),
+    "results_not_list": _HttpResp(body={"code": 200, "results": {"a": 1}, "cursor": {"bottom": "C9"}}),
+    "results_item_not_dict": _HttpResp(body={"code": 200, "results": [own(T(12, 18, 5)), "odd"],
+                                             "cursor": {"bottom": "C9"}}),
+    "cursor_missing": _HttpResp(body={"code": 200, "results": [own(T(12, 18, 5))]}),
+    "cursor_not_dict": _HttpResp(body={"code": 200, "results": [own(T(12, 18, 5))], "cursor": "C9"}),
+    "body_code_500": _HttpResp(body={"code": 500, "results": [], "cursor": {"bottom": "C9"}}),
+    "body_code_404": _HttpResp(body={"code": 404, "message": "User not found"}),
+    "http_404": _HttpResp(status_code=404),
+    "http_429": _HttpResp(status_code=429),
+    "http_500": _HttpResp(status_code=500),
+    "http_302": _HttpResp(status_code=302),
+    "timeout": requests.Timeout("timed out"),
+    "connection_error": requests.ConnectionError("refused"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_RESPONSES))
+def test_fallback_bad_first_page_fails_only_that_user_and_batch_continues(tmp_path, isolate, caplog, name):
+    """1쪽이 잘못된 응답이면 예외가 새지 않고 그 계정만 실패로 센다. 다음 계정은 받고 업로드하며 배치는 멈추지 않는다."""
+    client, session = _real_client({
+        (USER, None): BAD_RESPONSES[name],
+        (USER2, None): _HttpResp(body=_ok_body([own(T(12, 18, 4), user=USER2), own(T(12, 10), user=USER2)])),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])   # SystemExit 없음
+
+    assert session.get.call_count == 2
+    assert not data_path(tmp_path).exists()
+    assert read_ids(tmp_path, USER2) == [id_for(T(12, 18, 4))]
+    isolate.assert_called_once_with(str(data_path(tmp_path, USER2)), date_str=BASE_YMD)
+    assert has_log(caplog, logging.WARNING, f"실패한 사용자: {USER})")
+
+
+@pytest.mark.parametrize("name", sorted(BAD_RESPONSES))
+def test_fallback_bad_second_page_keeps_first_page_as_partial(tmp_path, isolate, caplog, name):
+    """2쪽이 잘못된 응답이면 1쪽에서 받은 글은 쓰고 올리며 [폴백 수집 일부] WARNING 을 남긴다 (계정 실패 아님)."""
+    client, _ = _real_client({
+        (USER, None): _HttpResp(body=_ok_body([own(T(12, 18, 6)), own(T(12, 18, 5))], bottom="C1")),
+        (USER, "C1"): BAD_RESPONSES[name],
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, True, USER)
+
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 6)), id_for(T(12, 18, 5))]
+    isolate.assert_called_once_with(str(data_path(tmp_path)), date_str=BASE_YMD)
+    assert has_log(caplog, logging.WARNING, "[폴백 수집 일부]")
+    assert has_log(caplog, logging.INFO, "구간 일부만 받은 계정 1명")
+
+
+@pytest.mark.parametrize("bottom", [123, ["C2"], {"v": "C2"}, True])
+def test_fallback_non_string_bottom_cursor_does_not_raise_and_keeps_first_page(tmp_path, bottom):
+    """cursor.bottom 이 문자열이 아니면 예외 없이 목록 끝으로 보고(더 요청하지 않음) 1쪽 글은 쓴다."""
+    client, session = _real_client({(USER, None): _HttpResp(body=_ok_body([own(T(12, 18, 6))], bottom=bottom))})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert session.get.call_count == 1
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 6))]
+
+
+def test_fallback_client_factory_exception_exits_without_request_or_upload(tmp_path, isolate, caplog):
+    factory = MagicMock(side_effect=RuntimeError("cannot build client"))
+    collector = tc.FxProfileTweetCollector(client_factory=factory, data_dir=str(tmp_path / "data"), now=lambda: NOW)
+
+    with pytest.raises(SystemExit) as exc:
+        collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])
+
+    assert exc.value.code == 1
+    factory.assert_called_once_with()
+    isolate.assert_not_called()
+    assert not (tmp_path / "data").exists()
+    assert has_log(caplog, logging.ERROR, "FxTwitter 조회기를 만들지 못했습니다")
+
+
+def test_fallback_posts_missing_timestamp_id_or_author_do_not_break_user(tmp_path, caplog):
+    """
+    created_timestamp·id 가 없는 본인 글은 검사에 걸려(no_timestamp·invalid_id) 그 글만 건너뛰고 WARNING,
+    author 가 없거나 형이 다른 글은 다른 계정 글로 센다. 같은 계정의 다른 글은 쓰고 예외는 새지 않는다.
+    """
+    good = own(T(12, 18, 6))
+    no_ts = own(T(12, 18, 5), text="時刻欄のない投稿の本文")
+    del no_ts["created_timestamp"]
+    no_id = own(T(12, 18, 4), text="ID欄のない投稿の本文")
+    del no_id["id"]
+    no_author = own(T(12, 18, 3), text="作者欄のない投稿の本文")
+    del no_author["author"]
+    bad_author = own(T(12, 18, 2), text="作者欄が文字列の投稿の本文") | {"author": USER}
+    client = FakeProfileClient({(USER, None): page([good, no_ts, no_id, no_author, bad_author, own(T(12, 10))])})
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert read_ids(tmp_path) == [good["id"]]
+    warnings = " ".join(r.getMessage() for r in collector_records(caplog, logging.WARNING))
+    assert "검사에 걸린 글 2건" in warnings and "no_timestamp" in warnings and "invalid_id" in warnings
+    assert "다른 계정 2," in selection_log(caplog)
+    for text in ("時刻欄のない", "ID欄のない", "作者欄"):
+        assert text not in caplog.text
+
+
+def test_fallback_first_page_empty_with_cursor_is_partial_success_with_zero_posts(tmp_path, isolate, caplog):
+    """1쪽이 빈 쪽인데 cursor 가 있으면 실패가 아니라 0건 성공 + [폴백 수집 일부] WARNING 이다 (단일 계정 배치는 멈추지 않음)."""
+    client = FakeProfileClient({(USER, None): page([], bottom="C1")})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, True, USER)
+
+    assert client.calls == [(USER, None)]
+    assert not data_path(tmp_path).exists()
+    assert has_log(caplog, logging.WARNING, "[폴백 수집 일부]")
+
+
+def test_fallback_first_page_empty_without_cursor_is_covered_zero_posts(tmp_path, caplog):
+    client = FakeProfileClient({(USER, None): page([], bottom=None)})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert not has_log(caplog, logging.WARNING, "[폴백 수집 일부]")
+
+
+def test_fallback_mixed_failure_kinds_count_as_consecutive_and_abort(tmp_path, isolate, caplog):
+    """요청 실패·예상 밖 예외·파일 쓰기 실패가 이어지면 모두 연속 실패로 세어 세 번째에서 멈추고 네 번째 계정은 요청하지 않는다."""
+    users = ["user_a", "user_b", "user_c", "user_d"]
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "user_c_posts.json").mkdir()                    # 파일로 바꿀 수 없음
+    client = FakeProfileClient({
+        ("user_a", None): failed(),
+        ("user_b", None): RuntimeError("unexpected"),
+        ("user_c", None): page([own(T(12, 18, 3), user="user_c"), own(T(12, 10), user="user_c")]),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    with pytest.raises(SystemExit) as exc:
+        collector.collect(BASE_YMD, True, tweet_usernames=users)
+
+    assert exc.value.code == 1
+    assert client.users() == users[:3]
+    isolate.assert_not_called()
+    assert has_log(caplog, logging.ERROR, "[폴백 수집 연속 실패]")
+
+
+def test_fallback_consecutive_failure_threshold_follows_cookie_path_constant(tmp_path, monkeypatch, caplog):
+    """연속 실패 기준은 쿠키 경로의 MAX_CONSECUTIVE_SCRAPE_FAILURES 를 그대로 쓴다 (값이 바뀌면 같이 바뀜)."""
+    assert tsp.MAX_CONSECUTIVE_SCRAPE_FAILURES == 3
+    monkeypatch.setattr(tsp, "MAX_CONSECUTIVE_SCRAPE_FAILURES", 2)
+    users = ["user_a", "user_b", "user_c"]
+    client = FakeProfileClient({(user, None): failed() for user in users})
+    collector, _ = make_collector(tmp_path, client)
+
+    with pytest.raises(SystemExit):
+        collector.collect(BASE_YMD, False, tweet_usernames=users)
+
+    assert client.users() == users[:2]
+
+
+def test_fallback_one_user_list_follows_cookie_path_rules(tmp_path, caplog):
+    """목록 모드에 계정이 1명이면 쿠키 경로처럼 0건은 정상, 실패는 전원 실패로 멈춘다."""
+    client = FakeProfileClient({(USER, None): page([own(T(12, 10))])})
+    make_collector(tmp_path, client)[0].collect(BASE_YMD, False, tweet_usernames=[USER])   # 0건: 멈추지 않음
+
+    client = FakeProfileClient({(USER, None): failed()})
+    with pytest.raises(SystemExit):
+        make_collector(tmp_path, client)[0].collect(BASE_YMD, False, tweet_usernames=[USER])
+    assert has_log(caplog, logging.ERROR, "[폴백 수집 전원 실패]")
+
+
+def test_fallback_empty_user_list_does_not_request_or_abort(tmp_path, isolate):
+    """빈 목록이면 요청·업로드 없이 끝난다 (쿠키 경로 scrape_target_users([]) 와 같이 멈추지 않음)."""
+    client = FakeProfileClient()
+    make_collector(tmp_path, client)[0].collect(BASE_YMD, True, tweet_usernames=[])
+
+    assert client.calls == []
+    isolate.assert_not_called()
+
+
+def test_fallback_single_user_second_page_failure_is_not_batch_failure(tmp_path, isolate):
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3))], bottom="C1"), (USER, "C1"): failed()})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, True, USER)
+
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 3))]
+    isolate.assert_called_once_with(str(data_path(tmp_path)), date_str=BASE_YMD)
+
+
+# ------------------------------------------------------------------ 자기 답글: 경계·중복·검사와 함께 있을 때, 로그 수치
+
+def test_fallback_self_replies_at_window_edges(tmp_path):
+    """자기 답글도 수집 구간 양 끝(시작·끝과 정확히 같은 시각)은 넣고, 1초 밖은 뺀다."""
+    statuses = [
+        reply(T(12, 19, 0, 0, 1), to_user=USER),       # 끝 + 1초: 뺌
+        reply(T(12, 19), to_user=USER),                # 끝: 넣음
+        own(T(12, 18, 3)),
+        reply(T(12, 17, 18), to_user=USER),            # 시작: 넣음
+        reply(T(12, 17, 17, 59, 59), to_user=USER),    # 시작 - 1초: 뺌 (쪽의 마지막 글이라 더 요청하지 않음)
+    ]
+    client = FakeProfileClient({(USER, None): page(statuses, bottom="C1")})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None)]
+    assert read_ids(tmp_path) == [id_for(T(12, 19)), id_for(T(12, 18, 3)), id_for(T(12, 17, 18))]
+
+
+def test_fallback_self_reply_tail_bound_uses_reply_time_for_paging(tmp_path):
+    """쪽의 마지막 글이 자기 답글이어도 그 시각으로 멈춤을 판정한다 (구간 안이면 다음 쪽을 받는다)."""
+    client = FakeProfileClient({
+        (USER, None): page([own(T(12, 18, 3)), reply(T(12, 17, 20), to_user=USER)], bottom="C1"),
+        (USER, "C1"): page([reply(T(12, 17, 19), to_user=USER), own(T(12, 17, 1))], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 3)), id_for(T(12, 17, 20)), id_for(T(12, 17, 19))]
+
+
+def test_fallback_self_reply_conflict_and_time_mismatch_are_skipped_and_not_counted(tmp_path, caplog):
+    """
+    내용이 다르게 두 번 나온 자기 답글과 시각이 어긋난 자기 답글은 쓰지 않고, 고르기 요약의 "자기 답글 M건 포함" 에도
+    넣지 않는다. 쪽 요약의 "그중 자기 답글" 은 분류 건수(구간 밖·중복 포함)다.
+    """
+    kept = reply(T(12, 18, 9), to_user=USER)
+    conflict_first = reply_with_text(T(12, 18, 8), "一つ目の版の続き投稿")
+    conflict_second = dict(conflict_first, raw_text={"text": "二つ目の版の続き投稿", "display_text_range": [0, 10],
+                                                     "facets": []})
+    mismatch = reply_with_text(T(12, 18, 7), "時刻ずれの続き投稿", ts=int(T(12, 18, 7).timestamp()) + 30)
+    outside = reply(T(12, 17, 1), to_user=USER)
+    client = FakeProfileClient({
+        (USER, None): page([kept, conflict_first, mismatch, own(T(12, 18, 6))], bottom="C1"),
+        (USER, "C1"): page([conflict_second, outside], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert read_ids(tmp_path) == [kept["id"], id_for(T(12, 18, 6))]
+    assert "답글 3 (그중 자기 답글 3)" in page_log(caplog, number=1)
+    assert "답글 2 (그중 자기 답글 2)" in page_log(caplog, number=2)
+    assert selection_log(caplog).startswith(f"[{USER}] 고른 글 2건 (자기 답글 1건 포함. 목록 6건: ")
+    for text in ("一つ目", "二つ目", "時刻ずれ"):
+        assert text not in caplog.text
+
+
+@pytest.mark.parametrize("name", [
+    "sample_user\t", "\nsample_user", "sample_user\u200b", "\uff53ample_user",   # 탭·줄바꿈·폭 없는 공백·전각 s
+    "sample_usеr",                                                              # 키릴 е (U+0435)
+    "sample_user ", " sample_user", "", "sample-user", "sample_user2", "sample_use",
+])
+def test_fallback_self_reply_name_lookalikes_are_excluded(tmp_path, name):
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 5)), reply(T(12, 18, 4), to_user=name),
+                                                    own(T(12, 10))])})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 5))]
+
+
+def test_fallback_self_reply_kelvin_sign_lookalike_is_excluded(tmp_path):
+    """lower() 로는 같아지는 켈빈 기호(U+212A)는 자기 답글이 아니다."""
+    user = "kanji_user"
+    assert "\u212aanji_user".lower() == user
+    client = FakeProfileClient({(user, None): page([own(T(12, 18, 5), user=user),
+                                                    reply(T(12, 18, 4), user=user, to_user="\u212aanji_user"),
+                                                    reply(T(12, 18, 3), user=user, to_user="KANJI_USER"),
+                                                    own(T(12, 10), user=user)])})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, user)
+
+    assert read_ids(tmp_path, user) == [id_for(T(12, 18, 5)), id_for(T(12, 18, 3))]
+
+
+def test_fallback_self_reply_repost_and_other_author_reply_to_user_are_excluded(tmp_path):
+    """자기 답글 모양이어도 리포스트이거나 작성자가 다른 계정이면 넣지 않는다."""
+    self_reply_repost = reply(T(12, 18, 4), to_user=USER) | {"reposted_by": {"screen_name": USER, "id": "999"}}
+    other_author = reply(T(12, 18, 3), user="other_user", to_user=USER)
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 5)), self_reply_repost, other_author,
+                                                    own(T(12, 10))])})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 5))]
+
+
+def test_fallback_constructor_rejects_non_bool_self_reply_switch_before_any_request():
+    for value in ("true", "", 0, 1, 0.0, None, [], [True], object()):
+        with pytest.raises(ValueError):
+            tc.FxProfileTweetCollector(client_factory=lambda: FakeProfileClient(), include_self_replies=value)
+    for value in (True, False):
+        assert tc.FxProfileTweetCollector(client_factory=lambda: None).include_self_replies is True
+        assert tc.FxProfileTweetCollector(client_factory=lambda: None,
+                                          include_self_replies=value).include_self_replies is value
+
+
+def test_collect_user_recent_passes_self_reply_switch_to_select_posts(monkeypatch):
+    """collect_user_recent 는 include_self_replies 를 select_posts 에 그대로 넘기고 include_replies 는 늘 False 다."""
+    seen = []
+    original = sf.select_posts
+
+    def spy(*args, **kwargs):
+        seen.append((args[4] if len(args) > 4 else kwargs.get("include_replies"), kwargs.get("include_self_replies")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sf, "select_posts", spy)
+    start, end = tc.daily_window(BASE_YMD, NOW)
+    for flag in (True, False):
+        client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3))], bottom=None)})
+        tc.collect_user_recent(client, USER, start, end, include_self_replies=flag)
+    assert seen == [(False, True), (False, False)]
+
+
+def test_fallback_empty_string_username_means_user_list_like_cookie_path(tmp_path, monkeypatch):
+    """tweet_username 이 빈 문자열이면 tweet_scrapper_post.main(`if tweet_username:`) 처럼 단일 계정이 아니라 목록 모드다."""
+    monkeypatch.setattr(tsp, "TARGET_USERNAMES", [USER, USER2])
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3))], bottom=None),
+                                (USER2, None): page([own(T(12, 18, 4), user=USER2)], bottom=None)})
+
+    make_collector(tmp_path, client)[0].collect(BASE_YMD, False, "")
+
+    assert client.users() == [USER, USER2]
