@@ -185,6 +185,39 @@ mkdir -p data/tweet_history_import_20261212 && tar xzf ~/tweet_history_mac_20261
 - **종료 코드**: 충돌·오류가 하나라도 있으면 1 입니다. 이때도 충돌·건너뜀이 아닌 일자는 반영되므로 로그의 충돌·건너뜀 줄만 확인합니다. 다시 실행하면 이미 합친 일자는 변화 없음으로 나옵니다.
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_history_import.py -q`
 
+## X 글 원문을 로그인 없이 받기 (수동 실행)
+X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API(`https://api.fxtwitter.com/2/status/<글 id>`)로 글을 받아 `restore-source` 의 입력 폴더 형식(`{yyyymmdd}/{user}_posts.json`)으로 저장합니다. **X(x.com)에 접속하지 않고, 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다**(`config.json` 도 읽지 않음). 과거 일자 재적재에 쿠키 로그인을 쓰지 않기로 해(2026-12-19) 만든 경로입니다. 검토 문서: `doc/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md`
+
+```bash
+./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls.txt --out-dir data/tweet_source_fetch/out             # 미리보기 (요청·쓰기 없음)
+./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls.txt --out-dir data/tweet_source_fetch/out --execute   # 받기
+./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_source_fetch/out   # 받은 원문을 GCS 에 반영 (미리보기)
+```
+
+| 옵션 | 기본값 | 내용 |
+|---|---|---|
+| `--urls-file` | 필수 | 한 줄에 글 URL 하나(`https://x.com/<계정>/status/<id>`, `twitter.com` 도 허용, 끝의 `/` 와 `?s=20` 같은 쿼리 허용). 빈 줄과 `#` 로 시작하는 줄은 무시하고 같은 글은 한 번만 받습니다. 형식이 잘못된 줄(같은 글 id 가 다른 계정으로 나온 줄 포함)이 하나라도 있으면 요청하기 전에 인자 오류(종료 코드 2)로 멈춥니다. |
+| `--out-dir` | 필수 | 출력 폴더 (아래 구조) |
+| `--execute` | 없음 | 요청하고 파일을 씁니다. 없으면 미리보기(대상 수, 원본이 있어 요청하지 않을 글, 받을 글, 요청 한도를 넘는 글을 로그로만 보여 주고 아무것도 쓰지 않음)입니다. |
+| `--refetch` | 없음 | 원본(`raw/`)이 있는 글도 다시 요청합니다. |
+| `--max-requests` | 100 | 한 번 실행의 최대 요청 수. 넘는 글은 미처리로 남기고 종료 코드 0 으로 끝납니다. |
+| `--max-consecutive-not-found` | 3 | 글 없음(삭제·비공개로 보이는 응답)이 이만큼 이어지면 멈춥니다. |
+| `--delay-min`, `--delay-max` | 3초, 5초 | 요청 사이 무작위 대기. `--delay-min` 은 3초보다 작게 줄 수 없습니다. |
+| `--timeout` | 15초 | 요청 한 번의 응답 대기 시간 |
+
+- **출력 폴더**
+  - `{yyyymmdd}/{user}_posts.json`: 과거 일자 수집기와 같은 형식(`{"data": [{url, id, created_at, text, image_urls}]}`, `id` 는 문자열, `created_at` 은 `YYYY-MM-DDTHH:MM:SS.000Z`). 일자는 작성 시각의 UTC 날짜, 계정과 `url` 의 계정 표기는 응답의 작성자 계정 이름입니다. 파일이 이미 있으면 url 기준으로 합칩니다(같은 url 은 새 값으로 바꾸고 나머지 글은 그대로, 작성 시각이 늦은 글부터 정렬).
+  - `raw/{글 id}.json`: 받은 응답 원본. 다시 실행하면 원본이 있는 글은 요청하지 않고 원본에서 다시 만듭니다. 글 없음·요청 실패는 원본을 남기지 않으므로 다시 실행하면 다시 요청합니다.
+  - `reports/{UTC 시각}_by-url.json`: 실행 보고서. 같은 이름이 이미 있으면(같은 초에 끝난 실행) 덮어쓰지 않고 `{UTC 시각}_2_by-url.json`, `_3_` … 으로 씁니다. `posts` 에 글마다 `result`(`fetched` 받음 / `not_found` 없음 / `error` 오류 / `check_failed` 검사에 걸림 / `pending` 미처리), `source`(`request`·`cache`), `http_status`, `lang`, `lang_not_ja`, `is_note_tweet`, `is_reply`, `has_video`, `text_length`(본문 글자 수, 본문은 넣지 않음), `created_at`, `image_count`, `reasons`(걸린 사유), `detail`, `file` 이 남고, `totals` 에 결과별 건수·요청 수·원본에서 만든 수·`lang_not_ja` 수, `stop_reason`, `exit_code` 가 남습니다.
+  - `restore-source` 는 8자리 일자 이름이 아닌 폴더를 무시하므로 `raw/`, `reports/` 는 읽지 않습니다.
+- **본문 변환**: 응답의 `text` 는 링크를 원래 주소로 펼쳐 저장 형식과 다르므로 `raw_text` 에서 만듭니다(검토 문서 D.4, 2026-12 정답 80건과 본문·`created_at`·`image_urls` 가 글자까지 같음). 사진·동영상이 없는 글의 끝 링크는 지우고(로그인 화면에서 카드로 보이는 링크), 나머지 링크는 화면 표시(`example.com/abc…` 는 `…` 앞에서 줄을 바꿈)로, 미디어 링크와 끝에 남은 `t.co` 는 지우고, HTML 표기를 풀고, 폭 없는 공백 `U+200B` 와 끝 공백을 지웁니다. 사진은 `media.photos` 를 `https://pbs.twimg.com/media/<키>?format=<확장자>&name=large` 로 바꾸며 동영상과 인용한 글의 사진은 넣지 않습니다.
+- **검사**: 응답의 글 id 가 요청한 id 와 다르거나, 작성자가 URL 의 계정과 다르거나(대소문자 무시), 변환한 본문이 비었거나, `created_timestamp` 와 글 id 로 계산한 작성 시각이 1초 넘게 어긋나거나, 변환에 실패하면 그 글은 쓰지 않고 `check_failed` 로 남깁니다(원본은 남김). `lang` 이 `ja` 가 아닌 글은 쓰되 로그(WARNING)와 보고서(`lang_not_ja`)에 표시하므로, 원문인지 사람이 확인합니다.
+- **중단**: 요청 실패(HTTP 5xx·429·3xx 리디렉트·그 밖의 예상하지 않은 응답, 시간 초과, 연결 오류, JSON 이 아닌 응답)가 2번 이어지거나 글 없음이 `--max-consecutive-not-found` 번 이어지면 그 자리에서 멈추고 종료 코드 1 로 끝냅니다. **기다렸다 다시 요청하지 않습니다.** 멈춰도 그때까지 받은 글은 남으므로, 서비스 상태를 확인한 뒤 같은 명령으로 이어서 받습니다.
+- **요청 내용**: 주소의 글 id 와 일반 헤더(`User-Agent`, `Accept`, HTTP 라이브러리 기본 헤더 `Accept-Encoding`·`Connection`)만 보내고, 쿠키·인증 정보·쿼리는 보내지 않습니다. 리디렉트(3xx)는 따라가지 않고 요청 실패로 셉니다(보고서 `detail` 에 `HTTP 302 리디렉트 (따라가지 않음)` 처럼 남음). 환경 변수 프록시(`HTTPS_PROXY` 등)와 `~/.netrc` 는 쓰지 않습니다. 실행 스크립트는 같은 장비에서 겹쳐 실행되지 않게 막습니다.
+- **종료 코드**: 모두 받았으면 0. 연속 실패·연속 글 없음·종료 신호로 멈췄거나 `error`·`check_failed` 글이 있으면 1. 글 없음, `lang` 이 `ja` 가 아닌 글, 요청 한도에 닿은 것은 종료 코드에 반영하지 않습니다.
+- **산출물**: 로그는 `data/tweet_source_fetch/logs/` 에 남습니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_source_fetch.py -q` (실제로 요청하지 않습니다. `restore-source` 입력 읽기 확인 테스트는 `config.json` 이 없으면 건너뜁니다)
+
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
 
@@ -235,6 +268,7 @@ tech_news_summary_mcp/
 │   ├── run_tweet_image_url_backfill.sh  # (1회성, GCP VM) 과거 트윗 image_urls 보완 배치 실행 스크립트
 │   ├── run_tweet_summary_backfill.sh    # (1회성, GCP VM) 과거 트윗 요약 보완 배치 실행 스크립트
 │   ├── run_tweet_scrapper_history.sh    # (수동 실행용) 트위터 유저별 과거 일자 범위 수집 배치 실행 스크립트
+│   ├── run_tweet_source_fetch.sh        # (수동 실행용) X 글 원문을 로그인 없이 받기 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
 ├── src
@@ -254,6 +288,7 @@ tech_news_summary_mcp/
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
+│       ├── tweet_source_fetch.py      # (수동 실행용) X 글 원문을 로그인 없이 받아 restore-source 입력 형식으로 저장 (FxTwitter 공개 API)
 │       ├── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
 │       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정, 재수집 원문으로 본문 교체)
 ├── tests                          # 단위테스트 
