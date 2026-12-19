@@ -48,20 +48,15 @@ def load_api_key_from_config(config_path: str = None) -> str:
 def get_gemini_client():
     """
     Gemini API 클라이언트를 반환합니다. 최초 호출 시 config.json 을 읽어 생성하고 프로세스 내에서 재사용합니다.
-      - 외부(테스트 등)에서 module.client 를 직접 주입한 경우(cached is not _managed_client)에는 PID 와 무관하게 그대로 반환합니다.
-      - gunicorn --preload 등 fork 이후 자식 프로세스(PID 변경)에서는 부모에서 만든 _managed_client 를 재사용하지 않고 새로 만듭니다.
-      - 다중 스레드(FastAPI BackgroundTasks 등) 동시 첫 호출에서도 Lock 으로 한 번만 생성합니다.
+      - 외부(테스트 등)에서 module.client 를 직접 주입한 경우(client is not _managed_client)에는 PID 와 무관하게 그대로 반환합니다.
+      - gunicorn --preload 등 fork 이후 자식 프로세스에서는 at-fork 훅과 PID 변경 감지로 부모 클라이언트를 재사용하지 않고 새로 만듭니다.
+      - 다중 스레드(FastAPI BackgroundTasks 등) 동시 접근에서도 전체 조회·초기화를 Lock 안에서 수행해 torn-read 없이 한 번만 생성합니다.
     """
     global client, _managed_client, _managed_client_pid
-    current_pid = os.getpid()
-    cached = client
-    if cached is not None and (cached is not _managed_client or _managed_client_pid == current_pid):
-        return cached
-
     with _client_lock:
-        cached = client
-        if cached is not None and (cached is not _managed_client or _managed_client_pid == current_pid):
-            return cached
+        current_pid = os.getpid()
+        if client is not None and (client is not _managed_client or _managed_client_pid == current_pid):
+            return client
         api_key = load_api_key_from_config()
         new_client = genai.Client(api_key=api_key)
         client = new_client
@@ -77,6 +72,31 @@ def reset_gemini_client() -> None:
         client = None
         _managed_client = None
         _managed_client_pid = None
+
+
+def _acquire_client_lock_before_fork() -> None:
+    _client_lock.acquire()
+
+
+def _release_client_lock_after_fork_parent() -> None:
+    _client_lock.release()
+
+
+def _reset_client_state_after_fork_child() -> None:
+    global client, _client_lock, _managed_client, _managed_client_pid
+    if client is _managed_client:
+        client = None
+    _managed_client = None
+    _managed_client_pid = None
+    _client_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_acquire_client_lock_before_fork,
+        after_in_parent=_release_client_lock_after_fork_parent,
+        after_in_child=_reset_client_state_after_fork_child,
+    )
 
 # 사용할 모델: Gemini 3.5 Flash Lite
 GEMINI_MODEL = 'gemini-3.5-flash-lite'
@@ -168,6 +188,11 @@ def _describe_error(exc) -> str:
 def summarize_news(news_item, num_sentences=3, client=None):
     """
     단일 뉴스 아이템(딕셔너리)을 입력받아 지정된 문장 수로 요약합니다.
+
+    :param dict news_item: 뉴스 아이템 딕셔너리
+    :param int num_sentences: 요약 문장 수 (기본 3)
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
+    :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때 전파됩니다.
     """
     title = news_item.get('title', '제목 없음')
     content = news_item.get('content', '내용 없음')
@@ -204,6 +229,13 @@ def summarize_news(news_item, num_sentences=3, client=None):
         return f"요약 실패: {error_text}"
 
 def main(base_ymd: str, client=None):
+    """
+    수집된 뉴스 기사 JSON 파일들을 요약해 로컬 저장 및 GCS 업로드를 수행합니다.
+
+    :param str base_ymd: 뉴스 기준 일자 (yyyymmdd)
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 기사 요약 시점에 지연 초기화합니다.
+                   config.json 설정 오류(GeminiConfigError) 등 예외 발생 시 저장·업로드 없이 sys.exit(1) 로 종료합니다.
+    """
     
     news_source_list = ['zdnet_semiconductor',
                         'zdnet_computing',

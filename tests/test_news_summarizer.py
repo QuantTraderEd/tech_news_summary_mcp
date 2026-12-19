@@ -61,6 +61,7 @@ def _forbid_real_gemini_calls(monkeypatch):
     monkeypatch.setattr(news_summarizer, "client", forbidden)
     monkeypatch.setattr(news_summarizer, "_managed_client", None)
     monkeypatch.setattr(news_summarizer, "_managed_client_pid", None)
+    monkeypatch.setattr(news_summarizer, "_client_lock", threading.Lock())
 
     def _no_network(self, request):
         raise RuntimeError(f"테스트에서 실제 네트워크 요청을 보냈습니다: {request.method} {request.url.host}")
@@ -74,6 +75,7 @@ def _forbid_real_gemini_calls(monkeypatch):
 
     yield
     assert forbidden.models.calls == [], "대역 없이 news_summarizer.client 를 호출한 테스트가 있습니다."
+    assert not news_summarizer._client_lock.locked(), "테스트 종료 후 news_summarizer._client_lock 이 잠긴 상태입니다."
 
 
 # --- 클라이언트 대역 테스트: 요청 설정 확인 ---
@@ -777,23 +779,41 @@ def test_import_has_no_config_or_client_side_effects():
     """새 프로세스에서 config.json 열기와 genai.Client 생성을 막아도 news_summarizer import 가 성공한다."""
     script = """
 import builtins
+import io
 import os
+import pathlib
 from google import genai
 
 _real_open = builtins.open
-def _guard_open(file, *args, **kwargs):
+_real_io_open = io.open
+_real_path_open = pathlib.Path.open
+
+def _check_not_config_json(file):
     try:
-        path = os.fspath(file)
+        path = os.fsdecode(file)
     except TypeError:
         path = str(file)
-    if isinstance(path, str) and "config.json" in path:
+    if "config.json" in path:
         raise AssertionError(f"import 시점에 config.json 을 열었습니다: {path}")
+
+def _guard_open(file, *args, **kwargs):
+    _check_not_config_json(file)
     return _real_open(file, *args, **kwargs)
+
+def _guard_io_open(file, *args, **kwargs):
+    _check_not_config_json(file)
+    return _real_io_open(file, *args, **kwargs)
+
+def _guard_path_open(self, *args, **kwargs):
+    _check_not_config_json(self)
+    return _real_path_open(self, *args, **kwargs)
 
 def _guard_client(*args, **kwargs):
     raise AssertionError("import 시점에 genai.Client 를 생성했습니다.")
 
 builtins.open = _guard_open
+io.open = _guard_io_open
+pathlib.Path.open = _guard_path_open
 genai.Client = _guard_client
 
 from src.services import news_summarizer
@@ -913,6 +933,52 @@ def test_get_gemini_client_fork_safety_and_preserves_injected_fake(tmp_path, mon
     pid["value"] = 2002
     assert news_summarizer.get_gemini_client() is injected
     assert len(created) == 2
+
+
+def test_reset_client_state_after_fork_child(tmp_path, monkeypatch):
+    """fork 자식 훅 호출 시 관리 클라이언트는 초기화되고 새 unlocked Lock 으로 교체되며, 외부 주입 대역은 유지된다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "at-fork-key"}), encoding="utf-8")
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+
+    created = []
+    monkeypatch.setattr(news_summarizer.genai, "Client", lambda api_key: created.append(object()) or created[-1])
+
+    managed = news_summarizer.get_gemini_client()
+    assert news_summarizer.client is managed
+    assert news_summarizer._managed_client is managed
+    assert news_summarizer._managed_client_pid is not None
+
+    # before-fork 훅으로 락이 잡힌 상태에서 자식 훅이 실행되는 상황을 모의한다
+    old_lock = news_summarizer._client_lock
+    old_lock.acquire()
+    try:
+        news_summarizer._reset_client_state_after_fork_child()
+    finally:
+        old_lock.release()
+
+    assert news_summarizer.client is None
+    assert news_summarizer._managed_client is None
+    assert news_summarizer._managed_client_pid is None
+    assert news_summarizer._client_lock is not old_lock
+    assert not news_summarizer._client_lock.locked()
+
+    recreated = news_summarizer.get_gemini_client()
+    assert recreated is not managed
+    assert len(created) == 2
+
+    # 외부에서 직접 주입한 client 대역은 자식 훅 호출 후에도 유지된다
+    injected = object()
+    monkeypatch.setattr(news_summarizer, "client", injected)
+    prev_lock = news_summarizer._client_lock
+    news_summarizer._reset_client_state_after_fork_child()
+
+    assert news_summarizer.client is injected
+    assert news_summarizer._managed_client is None
+    assert news_summarizer._managed_client_pid is None
+    assert news_summarizer._client_lock is not prev_lock
+    assert not news_summarizer._client_lock.locked()
+    assert news_summarizer.get_gemini_client() is injected
 
 
 def test_client_dependency_injection_without_config_json(main_env, monkeypatch):

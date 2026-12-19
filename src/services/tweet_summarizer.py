@@ -61,20 +61,15 @@ def load_api_key_from_config(config_path: str = None) -> str:
 def get_gemini_client():
     """
     Gemini API 클라이언트를 반환합니다. 최초 호출 시 config.json 을 읽어 생성하고 프로세스 내에서 재사용합니다.
-      - 외부(테스트 등)에서 module.client 를 직접 주입한 경우(cached is not _managed_client)에는 PID 와 무관하게 그대로 반환합니다.
-      - gunicorn --preload 등 fork 이후 자식 프로세스(PID 변경)에서는 부모에서 만든 _managed_client 를 재사용하지 않고 새로 만듭니다.
-      - 다중 스레드(FastAPI BackgroundTasks 등) 동시 첫 호출에서도 Lock 으로 한 번만 생성합니다.
+      - 외부(테스트 등)에서 module.client 를 직접 주입한 경우(client is not _managed_client)에는 PID 와 무관하게 그대로 반환합니다.
+      - gunicorn --preload 등 fork 이후 자식 프로세스에서는 at-fork 훅과 PID 변경 감지로 부모 클라이언트를 재사용하지 않고 새로 만듭니다.
+      - 다중 스레드(FastAPI BackgroundTasks 등) 동시 접근에서도 전체 조회·초기화를 Lock 안에서 수행해 torn-read 없이 한 번만 생성합니다.
     """
     global client, _managed_client, _managed_client_pid
-    current_pid = os.getpid()
-    cached = client
-    if cached is not None and (cached is not _managed_client or _managed_client_pid == current_pid):
-        return cached
-
     with _client_lock:
-        cached = client
-        if cached is not None and (cached is not _managed_client or _managed_client_pid == current_pid):
-            return cached
+        current_pid = os.getpid()
+        if client is not None and (client is not _managed_client or _managed_client_pid == current_pid):
+            return client
         api_key = load_api_key_from_config()
         new_client = genai.Client(api_key=api_key)
         client = new_client
@@ -90,6 +85,31 @@ def reset_gemini_client() -> None:
         client = None
         _managed_client = None
         _managed_client_pid = None
+
+
+def _acquire_client_lock_before_fork() -> None:
+    _client_lock.acquire()
+
+
+def _release_client_lock_after_fork_parent() -> None:
+    _client_lock.release()
+
+
+def _reset_client_state_after_fork_child() -> None:
+    global client, _client_lock, _managed_client, _managed_client_pid
+    if client is _managed_client:
+        client = None
+    _managed_client = None
+    _managed_client_pid = None
+    _client_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_acquire_client_lock_before_fork,
+        after_in_parent=_release_client_lock_after_fork_parent,
+        after_in_child=_reset_client_state_after_fork_child,
+    )
 
 # 사용할 모델: Gemini 3.5 Flash Lite
 GEMINI_MODEL = 'gemini-3.5-flash-lite'
@@ -261,6 +281,11 @@ def call_gemini_api(prompt_text, client=None):
     google-genai SDK 는 응답 대기 시간(timeout)을 지정하지 않으면 시간 제한 없이 기다리고, 재시도 설정
     (HttpRetryOptions)이 있으면 SDK 안에서 재시도합니다. 그래서 요청마다 남은 시간을 응답 대기 시간(밀리초)으로
     넘기고 SDK 자체 재시도는 꺼서(_gemini_request_config), 대기와 재시도를 모두 이 함수 안에서만 관리합니다.
+
+    :param str prompt_text: Gemini API 에 전달할 프롬프트 텍스트
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
+    :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
+                                             API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
     """
     if time.monotonic() < _gemini_blocked_until:
         logger.warning("Gemini API 를 당분간 쓸 수 없는 상태라 호출을 건너뜁니다.")
@@ -419,6 +444,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                           (gemini_calls: Gemini API 호출 횟수, reused_posts: 필요한 필드를 모두 재사용한 게시물 수,
                            partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수,
                            korean_posts: 한국어 원문이라 번역을 생략한 게시물 수)
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 실제 Gemini 호출 시점에 get_gemini_client() 로 지연 초기화합니다.
+    :raises gemini_config.GeminiConfigError: Gemini 호출이 필요한 게시물 처리 중 client 가 None 이고 설정이 유효하지 않을 때 전파됩니다.
     """
     if reuse_posts is None:
         reuse_posts = {}
@@ -617,6 +644,8 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
     :param str base_ymd: post 수집 기준 일자 (yyyymmdd)
     :param bool gcs_mode: GCS 사용 여부
     :param list tweet_usernames: 변역&요약 할 tweet 유저이름 list (default: None)
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 실제 Gemini 호출 시점에 지연 초기화합니다.
+                   설정 오류(GeminiConfigError) 등 예외 발생 시 저장·업로드 없이 sys.exit(1) 로 종료합니다.
     """
     logger.info("="*50)
     logger.info("Tweet 번역&요약 스크립트를 시작합니다.")
