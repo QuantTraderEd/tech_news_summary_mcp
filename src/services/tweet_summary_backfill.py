@@ -34,7 +34,7 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
   4. UTC 기준 어제와 오늘 일자는 처리하지 않습니다.
   5. 세 필드 중 하나라도 실패한 게시글은 추가하거나 바꾸지 않습니다. 같은 명령을 다시 실행하면 남은 것만 처리합니다.
 
-GCS 접근은 실행 환경(GCP VM)의 서비스 계정을 씁니다. Gemini API 키는 tweet_summarizer 가 config.json 에서 읽습니다.
+GCS 접근은 실행 환경(GCP VM)의 서비스 계정을 씁니다. Gemini 호출이 필요한 실행(retry-errors·summarize·resummarize·restore-source --execute)에서만 실제 호출 시점에 tweet_summarizer 가 config.json 의 GEMINI_API_KEY 를 읽으며, fix-korean·patch 및 모든 미리보기에서는 config.json 이 필요하지 않습니다.
 """
 import os
 import re
