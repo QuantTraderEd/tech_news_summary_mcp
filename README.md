@@ -276,6 +276,7 @@ tech_news_summary_mcp/
 │   └── services
 │       ├── gcs_download_json.py       # GCS -> 로컬 다운로드
 │       ├── gcs_upload_json.py         # 로컬 -> GCS 업로드
+│       ├── gemini_config.py           # Gemini API 설정(config.json) 공통 로더
 │       ├── news_crawler_etnews.py     # ETNEWS 뉴스 크롤러
 │       ├── news_crawler_thelec.py     # 디일렉 뉴스 크롤러
 │       ├── news_crawler_zdnet.py      # ZDNet Korea 뉴스 크롤러
