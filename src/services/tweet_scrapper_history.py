@@ -3,7 +3,7 @@
 
 지정한 유저의 지정한 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해
 유저·일자별 {user}_posts.json 으로 저장합니다. 로그인·게시글 읽기는 tweet_scrapper_post.TweetScraper 를 다시 씁니다.
-개발 계획서: doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md
+개발 계획서: doc/plans/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md
 
 처리 순서: 유저 순서대로, 각 유저 안에서 오래된 일자부터 유저·일자 1건씩 처리합니다.
   1. 상태 확인: 유저별 상태 파일(data/tweet_history/state/{user}.json)에서 이미 끝난 건은 건너뜁니다.

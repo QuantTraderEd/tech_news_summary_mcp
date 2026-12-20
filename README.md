@@ -26,7 +26,7 @@
   - 전일 누적 파일에 있는 게시글에는 `summarized_posts.json`에서 `[중복]` 태그를 붙입니다.
 
 ## 과거 트윗 image_urls 보완 (1회성 배치)
-GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`
 
 ```bash
 ./scripts/run_tweet_image_url_backfill.sh inventory                                   # 대상 파악 (조회 없음, 완료 후 검증에도 사용)
@@ -57,7 +57,7 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
 ## 과거 트윗 요약 보완 (1회성 배치)
-GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(`config.json` 의 Gemini API 키 필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(VM 서비스 계정에 버킷 읽기·쓰기 권한 필요. Gemini 호출이 필요한 실행(`retry-errors`·`summarize`·`resummarize`·`restore-source --execute`)에서만 `config.json` 의 `GEMINI_API_KEY` 가 필요하며, `fix-korean`·`patch` 및 모든 미리보기에는 필요하지 않습니다). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
 
 ```bash
 ./scripts/run_tweet_summary_backfill.sh fix-korean                                       # 미리보기 (GCS 에 쓰지 않음)
@@ -66,6 +66,8 @@ GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을
 nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --execute > /dev/null 2>&1 &
 ./scripts/run_tweet_summary_backfill.sh resummarize --targets data/backfill_summary/fix18/targets18.txt   # 미리보기
 ./scripts/run_tweet_summary_backfill.sh patch --patches data/backfill_summary/fix18/patches37_final.json       # 미리보기
+./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_history_recollect_20261218 --start-ymd 20261201 --end-ymd 20261216   # 미리보기
+./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_history_recollect_20261218 --reviewed-file data/backfill_summary/restore/reviewed.json   # 검토 값 미리보기
 ```
 
 | 명령 | 옵션 | 내용 |
@@ -75,6 +77,7 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
 | `summarize` | `--start-ymd`, `--end-ymd`, `--execute`, `--usernames`(기본 `kakashiii111,mems6934,news2082680`) | `news_data/{yyyymmdd}/{user}_posts.json` 에 있고 같은 일자 누적 파일에 url 이 없는 게시글을 요약해 누적 파일 끝에 추가합니다. 일자 안에서는 계정 순서, 파일 안 순서대로 추가합니다. |
 | `resummarize` | `--targets <파일>`(필수), `--execute` | 대상 파일(한 줄에 `yyyymmdd url`, 빈 줄과 `#` 주석 무시, 같은 줄은 한 번만)로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해 그 자리의 `translated_text`·`title`·`summary` 를 바꿉니다. 일자는 파일에서 정해지므로 일자 범위·계정 옵션은 받지 않습니다. |
 | `patch` | `--patches <파일>`(필수), `--execute` | 사람이 검토한 수정 목록(UTF-8 JSON 배열, 항목은 `{"ymd", "url", "field", "old", "new"}`)대로 지정한 글의 `translated_text`·`title`·`summary` 중 지정한 필드에서 `old` 부분만 `new` 로 바꿉니다. 다시 요약하지 않으므로 나머지 문장은 그대로이고 Gemini 를 호출하지 않습니다. 일자 범위·계정 옵션은 받지 않습니다. |
+| `restore-source` | `--source-dir <폴더>`(필수), `--start-ymd`, `--end-ymd`, `--usernames`(기본: 입력 폴더의 계정 전부), `--reviewed-file <파일>`, `--execute` | 재수집 결과 폴더(`{yyyymmdd}/{user}_posts.json`, 과거 일자 수집기의 `--no-gcs` 결과)의 원문으로 GCS 에 저장된 글의 `text` 를 바꾸고 원문에서 다시 요약합니다. X 자동 번역문(영어)이 원문으로 저장된 일본어 계정 글을 복구하는 데 씁니다(2026-12-18). 일자 범위는 GCS 일자 폴더 기준입니다. `--reviewed-file` 을 주면 그 파일에 url 이 있는 대상 글은 Gemini 대신 사람이 검토한 값을 씁니다. |
 
 - **실행 순서**: `fix-korean` → `retry-errors` → `summarize`. `retry-errors` 는 한국어 정리가 필요한 항목을 건너뛰므로 `fix-korean` 을 먼저 합니다. 각 `--execute` 전에 미리보기로 대상 수를 확인합니다.
 - **미리보기**: `--execute` 가 없으면 대상만 세고 GCS 에 쓰지 않습니다. `summarize` 미리보기는 Gemini 를 부르지 않고 예상 호출 수를 셉니다.
@@ -94,6 +97,26 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
   - 실패 사유: `excluded_date`(UTC 오늘·어제), `no_agg_file`, `bad_agg_file`, `not_found`, `duplicate_url`, `no_field`(필드가 없거나 문자열이 아님), `old_not_found`, `old_multiple`, `overlap`, `ambiguous_applied`, `check_failed`. 글 단위 실패에는 수정마다의 판정(`patches[].result`)과 이전 값(`old`)이, `check_failed` 에는 적용했지만 쓰지 않은 값(`rejected`)과 걸린 곳(`detail`)이 남습니다.
   - 미리보기: 글마다 필드와 수정 전후를 앞뒤 20자 문맥과 함께 로그에 보여 주고(바꾸는 부분은 `⟦ ⟧`, 줄바꿈은 `\n`), 실패할 글과 사유도 보여 줍니다. 실행 보고서의 `planned` 에 바꿀 글의 이전 값·새 값이 남습니다. 실패할 글이 있으면 종료 코드 1 입니다.
   - 실행 보고서에는 바꾼 글의 이전 값과 새 값(`changed` 의 `old`·`new`, 바꾼 필드는 `fields`)이 남습니다.
+- **`restore-source` 주의점**:
+  - 대상 찾기: 입력 폴더의 8자리 일자 폴더만 읽고(`state/`, `logs/` 같은 폴더는 무시) url → 원문 표를 만듭니다. 같은 url 이 원문이 다르게 둘 이상 있으면 그 글은 바꾸지 않습니다(`source_conflict`). 형식이 잘못된 파일이 있으면(쓰는 중인 파일일 수 있음) GCS 에 접속하기 전에 인자 오류(종료 코드 2)로 멈춥니다. 일일 배치는 배치를 돌린 일자 폴더에 저장하므로 GCS 의 일자는 작성일과 어긋나거나 같은 글이 이틀 치 폴더에 있을 수 있어, 범위 안의 모든 일자 폴더에서 url 로 찾고 글이 든 모든 폴더에서 바꿉니다.
+  - 분류: 저장된 `text` 가 원문과 같으면 건너뛰고(`already_source`), 공백류(공백·줄바꿈·폭 없는 공백)만 다르면 바꾸지 않고 셉니다(`whitespace_only`). 원문이 비었거나 15자 미만(`nothing_to_summarize`), 가나가 한 글자도 없음(`no_kana`, 재수집이 번역문을 읽었을 가능성), 한국어 원문(`korean_post`), 파일 안에서 url 이 겹침(`duplicate_url`)이면 바꾸지 않고 실행 보고서의 `skipped` 에 사유를 남깁니다. `skipped` 는 종료 코드에 반영하지 않습니다.
+  - 다시 요약(누적 파일): 저장된 요약 필드를 뺀 원문으로 일일 배치와 같은 `process_posts()` 를 부릅니다. 결과에 `title`·`summary` 가 있으면(원문이 제목·요약 대상) `translated_text`·`title`·`summary` 를 모두 바꾸고, 없으면 `translated_text` 만 바꾸며 저장된 `title`·`summary` 는 값과 키를 그대로 둡니다(사용자 결정, 2026-12-18. 일일 배치 규칙과 다름). 저장된 글에 없던 요약 필드는 기존 키 뒤에 붙습니다. 새 값은 `resummarize` 와 같은 품질 검사를 거치고 걸리면 처음 포함 3회까지 다시 요약합니다. 이 명령에서는 다시 만든 필드에 일본어가 남은 결과(가나가 한 글자라도 있거나 한자가 2글자 이상 이어짐)도 걸러 같은 방식으로 다시 시도하고, 끝내 남으면 사유 `japanese_leftover` 와 걸린 조각(실행 보고서 `failed` 의 `japanese_leftover`)을 남깁니다. 링크·`@`·`#`·`$티커`와 괄호·따옴표 안(`키옥시아(キオクシア)`, `「半導体」`), 한 글자 한자(`美`, `中`)는 세지 않습니다. 원문이 모두 일본어라 원문에 있는 낱말을 통과시키는 기존 검사만으로는 번역되지 않은 일본어를 거르지 못하기 때문입니다(다른 명령에는 적용하지 않음). 유지하는 `title`·`summary` 는 검사하지 않습니다. 요약에 실패하거나 끝내 걸린 글은 `text` 도 바꾸지 않습니다(본문과 번역이 어긋나지 않도록). 같은 글이 뒤 일자 폴더에 또 있으면 앞 일자에서 만든 값을 그대로 씁니다(`changed` 의 `reused`).
+  - 사용자별 파일(`{user}_posts.json`): 같은 일자의 누적 파일을 반영한 뒤 `text` 만 바꿉니다. 그 일자 누적 파일에 그 글의 원문이 들어 있거나(이번 실행·이전 실행) 그 글이 아예 없을 때만 바꾸고, 누적 파일 쪽이 실패·보류된 글은 그대로 둡니다(`waiting_agg`). 다시 실행하면 함께 처리됩니다.
+  - 백업: `summary_backfill` 이 아니라 `gs://gcs-private-pjt-data/news_data_backup/source_restore/{yyyymmdd}/` 에 누적 파일과 사용자별 파일을 처음 덮어쓰기 전에 복사합니다(이미 있으면 덮어쓰지 않음). `summary_backfill` 백업은 대상 일자 대부분에 지난 작업 것이 이미 있어 이 작업 직전 상태가 남지 않기 때문입니다. 한 일자에 누적 파일과 그 일자에서 바꾼 사용자별 파일(계정마다 하나)이 백업되므로, 되돌릴 때는 이 경로의 누적 파일과 사용자별 파일을 각각 원래 위치로 복사합니다.
+  - 미리보기: Gemini 를 부르지 않고 일자별·합계로 대상 글 수(원문에서 번역·제목·요약 `target_long` / 번역만 `target_short`), 이미 원문, 공백류만 다름, 사유별로 건너뛴 글(`skipped_<사유>`), 바꿀 사용자별 파일 글(`user_targets`), 예상 Gemini 호출 수(`expected_calls`)를 셉니다. 실행 보고서의 `items` 에 글별로 일자·파일·url·저장된 길이·원문 길이·분류가 남고(본문은 넣지 않음), `url_totals`·`multi_date_urls`·`not_found` 에 범위 안에서 찾은 url 집계가 남습니다.
+  - 검토 값(`--reviewed-file`): 같은 곳에서 품질 검사에 계속 걸려 넣지 못한 글을 사람이 검토한 한국어 값으로 넣을 때 씁니다. 파일은 UTF-8 JSON 배열이고 항목은 `{"url", "translated_text", "title", "summary"}` 입니다(`url`·`translated_text` 필수, 그 밖의 키 `note` 등은 무시). 배열이 아님, 빈 배열, 항목이 객체가 아님, `url`·`translated_text` 가 없거나 빈 문자열, 값이 문자열이 아님, 같은 url 이 두 번 나옴, JSON 형식 오류는 GCS 에 접속하기 전에 인자 오류(종료 코드 2)로 거부합니다.
+    - 쓰는 곳: 이번 실행에서 본문을 바꿀 대상 글(`target_long`·`target_short`)에만 씁니다. 그 글은 Gemini 를 부르지 않고(미리보기의 `expected_calls` 에서도 뺌), 같은 글이 두 일자 폴더에 있으면 두 곳 모두 같은 검토 값을 씁니다. 파일에 없는 글은 지금처럼 Gemini 로 만듭니다. 사용자별 파일은 기존 규칙 그대로입니다.
+    - 쓰는 필드: 번역만 글은 `translated_text` 만 씁니다. 파일에 `title`·`summary` 가 있어도 적용하지 않고 저장된 값을 그대로 두며, 실행 보고서 `reviewed.unapplied_fields` 에 남깁니다. 모두 다시 글은 세 필드가 모두 있어야 하고, 하나라도 없으면 Gemini 로 대신 만들지 않고 실패(`reviewed_incomplete`, 빠진 필드는 `missing_fields`)로 남깁니다.
+    - 검사: 검토 값도 Gemini 결과와 같은 품질 검사(`non_korean`, `mixed_script`, `japanese_leftover`)와 반영 전 검사(`check_failed`: 저장된 값과 같음, 빈 값 등)를 그대로 거칩니다. 걸리면 다시 시도하지 않고 실패로 남기며 `text` 도 바꾸지 않습니다(실행 보고서 `failed` 에 `source: "reviewed"`, 쓰려던 값 `rejected`, 걸린 곳). 검사를 건너뛰는 방법은 없으니 걸린 값은 고쳐서 다시 실행합니다. 검토 값으로 인한 실패는 중단 규칙(연속 실패·쿨다운)에 넣지 않습니다.
+    - 쓰지 않는 경우: 이미 원문인 글, 공백류만 다른 글, 건너뛴 글(`no_kana` 등), 입력 폴더나 `--usernames` 밖의 url(`not_in_source`), 범위 안 누적 파일에 없는 url(`not_found_in_agg`)에는 쓰지 않고 `reviewed.unused` 에 url 과 사유를 남깁니다. `unused` 는 어느 일자 폴더에서도 쓰이지 않은 검토 값만 담으므로, 한 폴더에서라도 대상 글에 쓰인 url 은 다른 폴더의 사본(이미 원문, 공백류만 다름, 건너뜀)이 있어도 넣지 않습니다(그 사본의 분류는 `items`·`skipped` 에 그대로 남습니다). 이미 원문인 글의 번역은 검토 값으로 덮어쓰지 않습니다(그건 `patch` 의 일).
+    - 보고: 검토 값을 쓴 글은 `items`·`changed`·`failed` 에 `source: "reviewed"` 가 붙고, `items` 에는 검사 결과(`review_check`: `ok` 또는 사유)도 남습니다. `reviewed.checks` 에 대상마다의 검사 결과(실행이면 처리 결과 `result`), `reviewed.totals` 에 검토 값 수·대상 수·검사 통과/걸림·반영 수·적용하지 않은 필드·쓰지 않은 검토 값 수가 남습니다. 미리보기도 GCS 에 쓰지 않고 Gemini 도 부르지 않은 채 검사까지 해 보므로, 검토 값을 쓸 글·검사에 걸릴 글과 사유·쓰지 않을 검토 값을 미리 확인할 수 있습니다(미리보기에서 걸린 글은 종료 코드에 반영하지 않고, 그 글의 사용자별 파일은 `waiting_agg` 로 셉니다).
+
+    ```json
+    [
+      {"url": "https://x.com/semi_journal_jp/status/1", "translated_text": "보쉬의 …", "note": "번역만 글"},
+      {"url": "https://x.com/semi_journal_jp/status/2", "translated_text": "…", "title": "…", "summary": "…"}
+    ]
+    ```
 - **백업**: 처음 덮어쓰기 전에 원본을 `gs://gcs-private-pjt-data/news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json` 으로 복사합니다. 이미 있으면 덮어쓰지 않으므로 어느 명령을 먼저 하든 이 배치를 하기 전 상태가 남습니다.
 - **롤백**: 해당 일자의 백업을 원래 위치로 복사합니다. 다섯 명령의 변경이 모두 되돌아가므로, 일부만 되돌리려면 복사한 뒤 남길 명령을 그 일자에 위 실행 순서대로 다시 실행합니다(`fix-korean` 이 항상 먼저, `resummarize` 는 대상 파일에서 그 일자의 줄만 남겨 그 뒤에, `patch` 는 수정 목록에서 그 일자의 항목만 남겨 맨 나중에. `resummarize` 를 다시 하면 값이 바뀌므로 그 글의 `patch` 수정 목록은 새 값에 맞게 다시 만들어야 합니다).
 
@@ -103,10 +126,10 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
   ```
 - **종료 코드**: 모두 처리했으면 0, 중간에 멈췄거나 실패한 게시글·건너뛴 일자·형식이 잘못된 파일이 하나라도 있거나 예외가 나면 1 입니다.
 - **산출물**: 로그(`logs/`)와 실행 보고서(`reports/{YYYYmmdd_HHMMSS}_{명령}.json`: 일자별 건수, 바꾸거나 추가한 url, 실패한 url)는 VM 의 `data/backfill_summary/` 에만 남습니다. 실행 스크립트는 같은 VM 에서 겹쳐 실행되지 않게 막습니다.
-- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_summary_backfill.py -q` (Gemini 와 GCS 를 실제로 호출하지 않습니다. `config.json` 이 없으면 건너뜁니다).
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_summary_backfill.py -q` (Gemini 와 GCS 를 실제로 호출하지 않습니다).
 
 ## 트위터 유저별 과거 일자 범위 수집 (수동 배치)
-지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
+지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
 
 ```bash
 ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203   # 미리보기 (GCS 에 쓰지 않음)
@@ -162,6 +185,39 @@ mkdir -p data/tweet_history_import_20261212 && tar xzf ~/tweet_history_mac_20261
 - **종료 코드**: 충돌·오류가 하나라도 있으면 1 입니다. 이때도 충돌·건너뜀이 아닌 일자는 반영되므로 로그의 충돌·건너뜀 줄만 확인합니다. 다시 실행하면 이미 합친 일자는 변화 없음으로 나옵니다.
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_history_import.py -q`
 
+## X 글 원문을 로그인 없이 받기 (수동 실행)
+X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 원문으로 바꾸려고, FxTwitter 공개 API(`https://api.fxtwitter.com/2/status/<글 id>`)로 글을 받아 `restore-source` 의 입력 폴더 형식(`{yyyymmdd}/{user}_posts.json`)으로 저장합니다. **X(x.com)에 접속하지 않고, 로그인·쿠키 파일을 쓰지 않으며, GCS 에 쓰지 않습니다**(`config.json` 도 읽지 않음). 과거 일자 재적재에 쿠키 로그인을 쓰지 않기로 해(2026-12-19) 만든 경로입니다. 검토 문서: `doc/analysis/REVIEW_TWEET_RECOLLECT_WITHOUT_LOGIN_20261219.md`
+
+```bash
+./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls.txt --out-dir data/tweet_source_fetch/out             # 미리보기 (요청·쓰기 없음)
+./scripts/run_tweet_source_fetch.sh by-url --urls-file data/tweet_source_fetch/urls.txt --out-dir data/tweet_source_fetch/out --execute   # 받기
+./scripts/run_tweet_summary_backfill.sh restore-source --source-dir data/tweet_source_fetch/out   # 받은 원문을 GCS 에 반영 (미리보기)
+```
+
+| 옵션 | 기본값 | 내용 |
+|---|---|---|
+| `--urls-file` | 필수 | 한 줄에 글 URL 하나(`https://x.com/<계정>/status/<id>`, `twitter.com` 도 허용, 끝의 `/` 와 `?s=20` 같은 쿼리 허용). 빈 줄과 `#` 로 시작하는 줄은 무시하고 같은 글은 한 번만 받습니다. 형식이 잘못된 줄(같은 글 id 가 다른 계정으로 나온 줄 포함)이 하나라도 있으면 요청하기 전에 인자 오류(종료 코드 2)로 멈춥니다. |
+| `--out-dir` | 필수 | 출력 폴더 (아래 구조) |
+| `--execute` | 없음 | 요청하고 파일을 씁니다. 없으면 미리보기(대상 수, 원본이 있어 요청하지 않을 글, 받을 글, 요청 한도를 넘는 글을 로그로만 보여 주고 아무것도 쓰지 않음)입니다. |
+| `--refetch` | 없음 | 원본(`raw/`)이 있는 글도 다시 요청합니다. |
+| `--max-requests` | 100 | 한 번 실행의 최대 요청 수. 넘는 글은 미처리로 남기고 종료 코드 0 으로 끝납니다. |
+| `--max-consecutive-not-found` | 3 | 글 없음(삭제·비공개로 보이는 응답)이 이만큼 이어지면 멈춥니다. |
+| `--delay-min`, `--delay-max` | 3초, 5초 | 요청 사이 무작위 대기. `--delay-min` 은 3초보다 작게 줄 수 없습니다. |
+| `--timeout` | 15초 | 요청 한 번의 응답 대기 시간 |
+
+- **출력 폴더**
+  - `{yyyymmdd}/{user}_posts.json`: 과거 일자 수집기와 같은 형식(`{"data": [{url, id, created_at, text, image_urls}]}`, `id` 는 문자열, `created_at` 은 `YYYY-MM-DDTHH:MM:SS.000Z`). 일자는 작성 시각의 UTC 날짜, 계정과 `url` 의 계정 표기는 응답의 작성자 계정 이름입니다. 파일이 이미 있으면 url 기준으로 합칩니다(같은 url 은 새 값으로 바꾸고 나머지 글은 그대로, 작성 시각이 늦은 글부터 정렬).
+  - `raw/{글 id}.json`: 받은 응답 원본. 다시 실행하면 원본이 있는 글은 요청하지 않고 원본에서 다시 만듭니다. 글 없음·요청 실패는 원본을 남기지 않으므로 다시 실행하면 다시 요청합니다.
+  - `reports/{UTC 시각}_by-url.json`: 실행 보고서. 같은 이름이 이미 있으면(같은 초에 끝난 실행) 덮어쓰지 않고 `{UTC 시각}_2_by-url.json`, `_3_` … 으로 씁니다. `posts` 에 글마다 `result`(`fetched` 받음 / `not_found` 없음 / `error` 오류 / `check_failed` 검사에 걸림 / `pending` 미처리), `source`(`request`·`cache`), `http_status`, `lang`, `lang_not_ja`, `is_note_tweet`, `is_reply`, `has_video`, `text_length`(본문 글자 수, 본문은 넣지 않음), `created_at`, `image_count`, `reasons`(걸린 사유), `detail`, `file` 이 남고, `totals` 에 결과별 건수·요청 수·원본에서 만든 수·`lang_not_ja` 수, `stop_reason`, `exit_code` 가 남습니다.
+  - `restore-source` 는 8자리 일자 이름이 아닌 폴더를 무시하므로 `raw/`, `reports/` 는 읽지 않습니다.
+- **본문 변환**: 응답의 `text` 는 링크를 원래 주소로 펼쳐 저장 형식과 다르므로 `raw_text` 에서 만듭니다(검토 문서 D.4, 2026-12 정답 80건과 본문·`created_at`·`image_urls` 가 글자까지 같음). 사진·동영상이 없는 글의 끝 링크는 지우고(로그인 화면에서 카드로 보이는 링크), 나머지 링크는 화면 표시(`example.com/abc…` 는 `…` 앞에서 줄을 바꿈)로, 미디어 링크와 끝에 남은 `t.co` 는 지우고, HTML 표기를 풀고, 폭 없는 공백 `U+200B` 와 끝 공백을 지웁니다. 사진은 `media.photos` 를 `https://pbs.twimg.com/media/<키>?format=<확장자>&name=large` 로 바꾸며 동영상과 인용한 글의 사진은 넣지 않습니다.
+- **검사**: 응답의 글 id 가 요청한 id 와 다르거나, 작성자가 URL 의 계정과 다르거나(대소문자 무시), 변환한 본문이 비었거나, `created_timestamp` 와 글 id 로 계산한 작성 시각이 1초 넘게 어긋나거나, 변환에 실패하면 그 글은 쓰지 않고 `check_failed` 로 남깁니다(원본은 남김). `lang` 이 `ja` 가 아닌 글은 쓰되 로그(WARNING)와 보고서(`lang_not_ja`)에 표시하므로, 원문인지 사람이 확인합니다.
+- **중단**: 요청 실패(HTTP 5xx·429·3xx 리디렉트·그 밖의 예상하지 않은 응답, 시간 초과, 연결 오류, JSON 이 아닌 응답)가 2번 이어지거나 글 없음이 `--max-consecutive-not-found` 번 이어지면 그 자리에서 멈추고 종료 코드 1 로 끝냅니다. **기다렸다 다시 요청하지 않습니다.** 멈춰도 그때까지 받은 글은 남으므로, 서비스 상태를 확인한 뒤 같은 명령으로 이어서 받습니다.
+- **요청 내용**: 주소의 글 id 와 일반 헤더(`User-Agent`, `Accept`, HTTP 라이브러리 기본 헤더 `Accept-Encoding`·`Connection`)만 보내고, 쿠키·인증 정보·쿼리는 보내지 않습니다. 리디렉트(3xx)는 따라가지 않고 요청 실패로 셉니다(보고서 `detail` 에 `HTTP 302 리디렉트 (따라가지 않음)` 처럼 남음). 환경 변수 프록시(`HTTPS_PROXY` 등)와 `~/.netrc` 는 쓰지 않습니다. 실행 스크립트는 같은 장비에서 겹쳐 실행되지 않게 막습니다.
+- **종료 코드**: 모두 받았으면 0. 연속 실패·연속 글 없음·종료 신호로 멈췄거나 `error`·`check_failed` 글이 있으면 1. 글 없음, `lang` 이 `ja` 가 아닌 글, 요청 한도에 닿은 것은 종료 코드에 반영하지 않습니다.
+- **산출물**: 로그는 `data/tweet_source_fetch/logs/` 에 남습니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_source_fetch.py -q` (실제로 요청하지 않습니다)
+
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
 
@@ -212,6 +268,7 @@ tech_news_summary_mcp/
 │   ├── run_tweet_image_url_backfill.sh  # (1회성, GCP VM) 과거 트윗 image_urls 보완 배치 실행 스크립트
 │   ├── run_tweet_summary_backfill.sh    # (1회성, GCP VM) 과거 트윗 요약 보완 배치 실행 스크립트
 │   ├── run_tweet_scrapper_history.sh    # (수동 실행용) 트위터 유저별 과거 일자 범위 수집 배치 실행 스크립트
+│   ├── run_tweet_source_fetch.sh        # (수동 실행용) X 글 원문을 로그인 없이 받기 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
 ├── src
@@ -219,6 +276,7 @@ tech_news_summary_mcp/
 │   └── services
 │       ├── gcs_download_json.py       # GCS -> 로컬 다운로드
 │       ├── gcs_upload_json.py         # 로컬 -> GCS 업로드
+│       ├── gemini_config.py           # Gemini API 설정(config.json) 공통 로더
 │       ├── news_crawler_etnews.py     # ETNEWS 뉴스 크롤러
 │       ├── news_crawler_thelec.py     # 디일렉 뉴스 크롤러
 │       ├── news_crawler_zdnet.py      # ZDNet Korea 뉴스 크롤러
@@ -231,8 +289,9 @@ tech_news_summary_mcp/
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
+│       ├── tweet_source_fetch.py      # (수동 실행용) X 글 원문을 로그인 없이 받아 restore-source 입력 형식으로 저장 (FxTwitter 공개 API)
 │       ├── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
-│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정)
+│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정, 재수집 원문으로 본문 교체)
 ├── tests                          # 단위테스트 
 ├── requirements-dev.txt           # 개발·테스트 전용 의존성 (pytest, pytest-mock, httpx)
 └── requirements.txt    

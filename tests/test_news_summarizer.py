@@ -1,9 +1,13 @@
 import io
 import os
 import site
+import subprocess
+import sys
 import json
 import logging
+import threading
 import time
+from unittest.mock import MagicMock
 
 import httpx2
 import pytest
@@ -17,11 +21,8 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-# news_summarizer 는 import 시점에 config.json 의 GEMINI_API_KEY 로 Gemini 클라이언트를 만든다(파일이 없으면 import 실패).
-if not os.path.exists(os.path.join(pjt_home_path, 'config.json')):
-    pytest.skip("config.json 이 없어 news_summarizer 를 import 할 수 없습니다.", allow_module_level=True)
-
 from src.services import news_summarizer
+from src.services.gemini_config import GeminiConfigError
 
 DUMMY_API_KEY = "dummy-api-key-for-unit-test-0123456789"
 
@@ -51,12 +52,16 @@ class _ForbiddenClient:
 @pytest.fixture(autouse=True)
 def _forbid_real_gemini_calls(monkeypatch):
     """
-    모든 테스트에 자동 적용: 모듈이 import 시 실제 키로 만든 client 를 '호출되면 실패하는' 대역으로 바꾸고,
-    httpx2 / httpx 의 실제 네트워크 전송도 막는다. summarize_news 는 모든 예외를 삼키므로,
+    모든 테스트에 자동 적용: 지연 초기화되는 client 슬롯을 '호출되면 실패하는' 대역으로 바꾸고
+    관리 캐시 상태(_managed_client, _managed_client_pid)도 함께 초기화하며,
+    httpx2 / httpx 의 실제 네트워크 전송도 막는다. summarize_news 는 일반 예외를 삼키므로,
     대역이 호출됐는지는 테스트가 끝난 뒤 따로 확인한다.
     """
     forbidden = _ForbiddenClient()
     monkeypatch.setattr(news_summarizer, "client", forbidden)
+    monkeypatch.setattr(news_summarizer, "_managed_client", None)
+    monkeypatch.setattr(news_summarizer, "_managed_client_pid", None)
+    monkeypatch.setattr(news_summarizer, "_client_lock", threading.Lock())
 
     def _no_network(self, request):
         raise RuntimeError(f"테스트에서 실제 네트워크 요청을 보냈습니다: {request.method} {request.url.host}")
@@ -70,6 +75,7 @@ def _forbid_real_gemini_calls(monkeypatch):
 
     yield
     assert forbidden.models.calls == [], "대역 없이 news_summarizer.client 를 호출한 테스트가 있습니다."
+    assert not news_summarizer._client_lock.locked(), "테스트 종료 후 news_summarizer._client_lock 이 잠긴 상태입니다."
 
 
 # --- 클라이언트 대역 테스트: 요청 설정 확인 ---
@@ -764,4 +770,280 @@ def test_main_saved_json_unchanged_by_log_changes(main_env, mock_models):
         {"title": long_title, "date": "2025-06-27", "url": "https://zdnet.co.kr/long", "summary": "* 줄1\n* 줄2"},
     ]
     assert "..." not in json.loads(output_path.read_text(encoding="utf-8"))[1]["title"]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
+
+
+# --- 지연 초기화 · fork/스레드 안전성 · 의존성 주입 · 설정 오류 전파 ---
+
+def test_import_has_no_config_or_client_side_effects():
+    """새 프로세스에서 config.json 열기와 genai.Client 생성을 막아도 news_summarizer import 가 성공한다."""
+    script = """
+import builtins
+import io
+import os
+import pathlib
+from google import genai
+
+_real_open = builtins.open
+_real_io_open = io.open
+_real_path_open = pathlib.Path.open
+
+def _check_not_config_json(file):
+    try:
+        path = os.fsdecode(file)
+    except TypeError:
+        path = str(file)
+    if "config.json" in path:
+        raise AssertionError(f"import 시점에 config.json 을 열었습니다: {path}")
+
+def _guard_open(file, *args, **kwargs):
+    _check_not_config_json(file)
+    return _real_open(file, *args, **kwargs)
+
+def _guard_io_open(file, *args, **kwargs):
+    _check_not_config_json(file)
+    return _real_io_open(file, *args, **kwargs)
+
+def _guard_path_open(self, *args, **kwargs):
+    _check_not_config_json(self)
+    return _real_path_open(self, *args, **kwargs)
+
+def _guard_client(*args, **kwargs):
+    raise AssertionError("import 시점에 genai.Client 를 생성했습니다.")
+
+builtins.open = _guard_open
+io.open = _guard_io_open
+pathlib.Path.open = _guard_path_open
+genai.Client = _guard_client
+
+from src.services import news_summarizer
+assert news_summarizer.client is None
+assert not hasattr(news_summarizer, "API_KEY")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=pjt_home_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_get_gemini_client_lazy_creation_caching_and_reset(tmp_path, monkeypatch):
+    """get_gemini_client() 는 최초 호출 시 1회만 생성·캐싱하고, reset_gemini_client() 후 다시 생성한다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "  lazy-news-key \n"}), encoding="utf-8")
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+
+    created_keys = []
+
+    def fake_client(api_key):
+        created_keys.append(api_key)
+        return object()
+
+    monkeypatch.setattr(news_summarizer.genai, "Client", fake_client)
+
+    first = news_summarizer.get_gemini_client()
+    second = news_summarizer.get_gemini_client()
+    assert first is second
+    assert created_keys == ["lazy-news-key"]
+
+    news_summarizer.reset_gemini_client()
+    assert news_summarizer.client is None
+
+    third = news_summarizer.get_gemini_client()
+    assert third is not first
+    assert created_keys == ["lazy-news-key", "lazy-news-key"]
+
+
+def test_get_gemini_client_is_thread_safe(tmp_path, monkeypatch):
+    """여러 스레드가 동시에 get_gemini_client() 를 처음 호출해도 genai.Client 생성은 1회뿐이고 같은 인스턴스를 받는다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "thread-safe-key"}), encoding="utf-8")
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+
+    created = []
+
+    def slow_client(api_key):
+        time.sleep(0.02)
+        inst = object()
+        created.append(inst)
+        return inst
+
+    monkeypatch.setattr(news_summarizer.genai, "Client", slow_client)
+
+    num_threads = 6
+    barrier = threading.Barrier(num_threads)
+    results = []
+    errors_caught = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            results.append(news_summarizer.get_gemini_client())
+        except Exception as exc:
+            errors_caught.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert errors_caught == []
+    assert len(created) == 1
+    assert len(results) == num_threads
+    assert all(r is created[0] for r in results)
+
+
+def test_get_gemini_client_fork_safety_and_preserves_injected_fake(tmp_path, monkeypatch):
+    """PID 가 바뀌면 관리 클라이언트는 새로 생성하되, 테스트가 직접 주입한 대역은 PID 와 무관하게 유지한다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "fork-key"}), encoding="utf-8")
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+
+    created = []
+
+    def fake_client(api_key):
+        inst = object()
+        created.append(inst)
+        return inst
+
+    monkeypatch.setattr(news_summarizer.genai, "Client", fake_client)
+
+    pid = {"value": 1001}
+    monkeypatch.setattr(news_summarizer.os, "getpid", lambda: pid["value"])
+
+    parent_client = news_summarizer.get_gemini_client()
+    assert news_summarizer.get_gemini_client() is parent_client
+    assert len(created) == 1
+
+    # fork 후 자식 프로세스(PID 변경)에서는 부모 클라이언트를 재사용하지 않고 새로 생성한다
+    pid["value"] = 1002
+    child_client = news_summarizer.get_gemini_client()
+    assert child_client is not parent_client
+    assert news_summarizer.get_gemini_client() is child_client
+    assert len(created) == 2
+
+    # 반대로 테스트가 module.client 에 직접 대역을 주입한 경우 PID 가 바뀌어도 대역을 그대로 반환한다
+    injected = object()
+    monkeypatch.setattr(news_summarizer, "client", injected)
+    pid["value"] = 2001
+    assert news_summarizer.get_gemini_client() is injected
+    pid["value"] = 2002
+    assert news_summarizer.get_gemini_client() is injected
+    assert len(created) == 2
+
+
+def test_reset_client_state_after_fork_child(tmp_path, monkeypatch):
+    """fork 자식 훅 호출 시 관리 클라이언트는 초기화되고 새 unlocked Lock 으로 교체되며, 외부 주입 대역은 유지된다."""
+    (tmp_path / "config.json").write_text(json.dumps({"GEMINI_API_KEY": "at-fork-key"}), encoding="utf-8")
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+
+    created = []
+    monkeypatch.setattr(news_summarizer.genai, "Client", lambda api_key: created.append(object()) or created[-1])
+
+    managed = news_summarizer.get_gemini_client()
+    assert news_summarizer.client is managed
+    assert news_summarizer._managed_client is managed
+    assert news_summarizer._managed_client_pid is not None
+
+    # before-fork 훅으로 락이 잡힌 상태에서 자식 훅이 실행되는 상황을 모의한다
+    old_lock = news_summarizer._client_lock
+    old_lock.acquire()
+    try:
+        news_summarizer._reset_client_state_after_fork_child()
+    finally:
+        old_lock.release()
+
+    assert news_summarizer.client is None
+    assert news_summarizer._managed_client is None
+    assert news_summarizer._managed_client_pid is None
+    assert news_summarizer._client_lock is not old_lock
+    assert not news_summarizer._client_lock.locked()
+
+    recreated = news_summarizer.get_gemini_client()
+    assert recreated is not managed
+    assert len(created) == 2
+
+    # 외부에서 직접 주입한 client 대역은 자식 훅 호출 후에도 유지된다
+    injected = object()
+    monkeypatch.setattr(news_summarizer, "client", injected)
+    prev_lock = news_summarizer._client_lock
+    news_summarizer._reset_client_state_after_fork_child()
+
+    assert news_summarizer.client is injected
+    assert news_summarizer._managed_client is None
+    assert news_summarizer._managed_client_pid is None
+    assert news_summarizer._client_lock is not prev_lock
+    assert not news_summarizer._client_lock.locked()
+    assert news_summarizer.get_gemini_client() is injected
+
+
+def test_client_dependency_injection_without_config_json(main_env, monkeypatch):
+    """news_summarizer.client 가 None 이고 config.json 이 없어도 client= 주입으로 summarize_news/main 이 동작한다."""
+    set_articles, output_path, upload = main_env
+    monkeypatch.setattr(news_summarizer, "client", None)
+    monkeypatch.setattr(
+        news_summarizer,
+        "load_api_key_from_config",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("config.json 을 읽으면 안 됩니다")),
+    )
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = _ok_response("* 주입된 요약")
+
+    assert news_summarizer.summarize_news(NEWS_ITEM, client=fake_client) == "* 주입된 요약"
+
+    set_articles("zdnet_semiconductor", [_article("주입 기사", "https://zdnet.co.kr/di")])
+    news_summarizer.main("20250628", client=fake_client)
+
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    assert saved == [{
+        "title": "주입 기사",
+        "date": "2025-06-28",
+        "url": "https://zdnet.co.kr/di",
+        "summary": "* 주입된 요약",
+    }]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
+
+
+@pytest.mark.parametrize("config_content", [None, json.dumps({"GEMINI_API_KEY": "   "})],
+                         ids=["missing_config", "blank_key"])
+def test_summarize_news_propagates_gemini_config_error(tmp_path, monkeypatch, config_content):
+    """client 가 None 이고 config.json 이 없거나 키가 비면 '요약 실패' 로 삼키지 않고 GeminiConfigError 를 올린다."""
+    if config_content is not None:
+        (tmp_path / "config.json").write_text(config_content, encoding="utf-8")
+    monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(news_summarizer, "client", None)
+
+    with pytest.raises(GeminiConfigError):
+        news_summarizer.summarize_news(NEWS_ITEM)
+
+
+def test_main_aborts_safely_on_config_error_without_saving_or_uploading(main_env, monkeypatch):
+    """기사가 1건 이상 있고 config.json 이 없으면 main() 이 SystemExit(1) 로 종료하며 저장·업로드를 하지 않는다."""
+    set_articles, output_path, upload = main_env
+    monkeypatch.setattr(news_summarizer, "client", None)
+    set_articles("zdnet_semiconductor", [_article("기사", "https://zdnet.co.kr/a")])
+
+    with pytest.raises(SystemExit) as exc_info:
+        news_summarizer.main("20250628")
+
+    assert exc_info.value.code == 1
+    assert not output_path.exists()
+    upload.assert_not_called()
+
+
+def test_main_succeeds_without_config_json_when_no_articles(main_env, monkeypatch, mocker):
+    """모든 기사 파일이 비어 있으면 config.json 이 없어도 get_gemini_client() 를 부르지 않고 정상 종료한다."""
+    set_articles, output_path, upload = main_env
+    monkeypatch.setattr(news_summarizer, "client", None)
+    spy_get_client = mocker.spy(news_summarizer, "get_gemini_client")
+
+    news_summarizer.main("20250628")
+
+    spy_get_client.assert_not_called()
+    assert json.loads(output_path.read_text(encoding="utf-8")) == []
     upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")

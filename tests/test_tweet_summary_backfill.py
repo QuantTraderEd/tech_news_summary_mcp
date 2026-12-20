@@ -15,14 +15,10 @@ src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.abspath(os.path.join(src_path, os.pardir))
 site.addsitedir(pjt_home_path)
 
-# tweet_summary_backfill 은 tweet_summarizer 를 가져다 쓰고, tweet_summarizer 는 import 시점에
-# config.json 의 GEMINI_API_KEY 를 읽고 없으면 sys.exit(1) 한다.
-if not os.path.exists(os.path.join(pjt_home_path, 'config.json')):
-    pytest.skip("config.json 이 없어 tweet_summarizer 를 import 할 수 없습니다.", allow_module_level=True)
-
 from src.services import tweet_summarizer
 from src.services import tweet_image_url_backfill as bf
 from src.services import tweet_summary_backfill as sb
+from src.services.gemini_config import GeminiConfigError
 
 API_ERR = tweet_summarizer.API_ERROR_TEXT
 # autouse 픽스처가 바꾸기 전의 로컬 작업 폴더
@@ -175,6 +171,8 @@ def isolate(monkeypatch, tmp_path):
     forbidden = MagicMock()
     forbidden.models.generate_content.side_effect = AssertionError("테스트에서 실제 Gemini API 를 호출했습니다")
     monkeypatch.setattr(tweet_summarizer, "client", forbidden)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client", None)
+    monkeypatch.setattr(tweet_summarizer, "_managed_client_pid", None)
     monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
 
     from google.cloud import storage
@@ -2838,3 +2836,1650 @@ def test_check_only_patches_applied_rejects_key_order_change_of_untouched_post()
     assert reordered == other and list(reordered) != list(other)
     ok, reason = sb.check_only_patches_applied([post, other], [good, reordered], {0: fix_all(D1, 1)})
     assert ok is False and reason
+
+
+# ==================================================================
+# 작업 8: restore-source (재수집한 원문으로 text 교체 + 원문에서 다시 요약)
+# ==================================================================
+
+SJ = "semi_journal_jp"
+EN_TRANSLATED = "Kioxia Iwate: when you get off at Kitakami Station, the Kitakami Line stretches to Yokote."  # 영어 번역문
+EN_TRANSLATED_LONG = EN_TRANSLATED * 4                                                             # 250자 이상
+
+
+def sj_url(post_id):
+    return post_url(post_id, SJ)
+
+
+def sj_raw(post_id, text):
+    return raw_post(post_id, text, SJ)
+
+
+def en_agg(post_id, text=EN_TRANSLATED_LONG, **fields):
+    """영어 번역문으로 저장된 누적 파일 항목 (250자 이상이면 세 필드, 아니면 번역만)"""
+    if len(text) >= 250:
+        values = {"translated_text": f"영어에서 옮긴 번역 {post_id}", "title": f"영어 제목 {post_id}",
+                  "summary": f"영어 요약 {post_id}"}
+    else:
+        values = {"translated_text": f"영어에서 옮긴 번역 {post_id}"}
+    values.update(fields)
+    return agg_post(post_id, text, SJ, **values)
+
+
+class FakeRestoreStore(FakeStore):
+    """SourceRestoreStore 와 같은 인터페이스의 메모리 저장소. 백업은 경로 이름으로 보관한다."""
+
+    backup_name = staticmethod(sb.SourceRestoreStore.backup_name)
+    user_posts_backup_name = staticmethod(sb.SourceRestoreStore.user_posts_backup_name)
+
+    def __init__(self, aggs=None, user_posts=None):
+        self.user_generations = {}
+        self.user_conflicts = set()      # (ymd, username): 업로드할 때 ConcurrentModificationError
+        self.named_backups = {}          # 백업 경로 -> bytes
+        super().__init__(aggs, user_posts)
+
+    def put_user_posts(self, ymd, username, posts):
+        if isinstance(posts, bytes):
+            data = posts
+        elif isinstance(posts, dict):
+            data = json.dumps(posts, ensure_ascii=False, indent=4).encode()
+        else:
+            data = json.dumps({"data": posts}, ensure_ascii=False, indent=4).encode()
+        self.next_generation += 1
+        self.user_files[(ymd, username)] = data
+        self.user_generations[(ymd, username)] = self.next_generation
+
+    def list_user_posts_dates(self, username):
+        return sorted(ymd for (ymd, name) in self.user_files if name == username)
+
+    def read_user_posts_file(self, ymd, username):
+        self.calls.append(("read_user_posts_file", ymd, username))
+        if (ymd, username) not in self.user_files:
+            return None
+        obj = sb.parse_user_posts_object(self.user_files[(ymd, username)])
+        return sb.UserPostsFile(obj=obj, posts=obj["data"], generation=self.user_generations[(ymd, username)])
+
+    def backup_agg(self, ymd, generation):
+        self.calls.append(("backup_agg", ymd))
+        name = self.backup_name(ymd)
+        if name in self.named_backups:
+            return False
+        data, current = self.aggs[ymd]
+        if current != generation:
+            raise bf.ConcurrentModificationError("changed")
+        self.named_backups[name] = data
+        return True
+
+    def backup_user_posts(self, ymd, username, generation):
+        self.calls.append(("backup_user_posts", ymd, username))
+        name = self.user_posts_backup_name(ymd, username)
+        if name in self.named_backups:
+            return False
+        if self.user_generations[(ymd, username)] != generation:
+            raise bf.ConcurrentModificationError("changed")
+        self.named_backups[name] = self.user_files[(ymd, username)]
+        return True
+
+    def upload_user_posts(self, ymd, username, content, generation):
+        self.calls.append(("upload_user_posts", ymd, username))
+        if (ymd, username) in self.user_conflicts or self.user_generations[(ymd, username)] != generation:
+            raise bf.ConcurrentModificationError(f"{ymd} {username} conflict")
+        self.put_user_posts(ymd, username, content)
+        return self.next_generation
+
+    # --- 확인용
+    def user_posts(self, ymd, username):
+        return json.loads(self.user_files[(ymd, username)])["data"]
+
+
+def write_source(tmp_path, files, name="recollect"):
+    """재수집 결과 폴더를 만든다. files: {(yyyymmdd, user): [게시글]}. state/logs 같은 다른 폴더도 둔다."""
+    root = tmp_path / name
+    for (ymd, username), posts in files.items():
+        (root / ymd).mkdir(parents=True, exist_ok=True)
+        (root / ymd / f"{username}_posts.json").write_text(
+            json.dumps({"data": posts}, ensure_ascii=False, indent=4), encoding="utf-8")
+    for other in ("state", "logs", "tools", "verify"):
+        (root / other).mkdir(parents=True, exist_ok=True)
+    (root / "state" / f"{SJ}.json").write_text('{"days": {}}', encoding="utf-8")
+    (root / "logs" / "x_posts.json").write_text("not json", encoding="utf-8")    # 일자 폴더가 아니면 무시
+    return str(root)
+
+
+def load_source(tmp_path, files, usernames=None):
+    return sb.load_source_dir(write_source(tmp_path, files), usernames)
+
+
+def run_restore(store, source, **kwargs):
+    return sb.run_restore_source(store, source, **kwargs)
+
+
+def ops_count(store, kind):
+    return len([c for c in store.calls if c[0] == kind])
+
+
+# ------------------------------------------------------------------ 판정 도우미
+
+def test_has_kana_and_whitespace_only():
+    assert sb.has_kana("キオクシア") and sb.has_kana("ひらがな") and sb.has_kana("ｷｵｸｼｱ")
+    assert not sb.has_kana("中国的煤矿事故") and not sb.has_kana("Memory prices") and not sb.has_kana("")
+    assert not sb.has_kana("ー・゠") and not sb.has_kana(None)          # 장음 부호·가운뎃점 같은 부호만으로는 세지 않는다
+
+    assert sb.differs_only_in_whitespace("a b\nc", "ab c")
+    assert sb.differs_only_in_whitespace(JA_SHORT + "\u200b", JA_SHORT)  # 폭 없는 공백
+    assert sb.differs_only_in_whitespace("【見出し】本文", "【見出し】\n\n本文")
+    assert not sb.differs_only_in_whitespace(JA_SHORT, JA_SHORT)         # 같으면 공백만 다른 것이 아님
+    assert not sb.differs_only_in_whitespace(EN_TRANSLATED, JA_SHORT)
+    assert not sb.differs_only_in_whitespace(None, JA_SHORT)
+
+
+def test_source_text_problem_follows_summarizer_length_rules():
+    assert sb.source_text_problem(JA_SHORT) == (None, ["translated_text"])
+    assert sb.source_text_problem(JA_LONG) == (None, ["translated_text", "title", "summary"])
+    assert sb.source_text_problem("")[0] == "nothing_to_summarize"
+    assert sb.source_text_problem(None)[0] == "nothing_to_summarize"
+    assert sb.source_text_problem("キオクシア岩手")[0] == "nothing_to_summarize"          # 15자 미만
+    assert sb.source_text_problem(EN_TRANSLATED)[0] == "no_kana"                         # 번역문을 읽었을 수 있음
+    assert sb.source_text_problem("中国的煤矿事故导致产量下降，这是今年第三次发生事故。")[0] == "no_kana"
+    assert sb.source_text_problem(KO + " キ")[0] == "korean_post"
+
+
+def test_planned_summary_fields_ignores_stored_values_and_restores_call(gemini):
+    post = en_agg(1, text=JA_LONG)
+    assert sb.planned_summary_fields(post) == ["translated_text", "title", "summary"]
+    assert sb.planned_summary_fields(agg_post(2, JA_SHORT, translated_text="저장된 번역")) == ["translated_text"]
+    assert sb.planned_summary_fields(agg_post(3, TINY)) == []
+    assert gemini.count == 0 and tweet_summarizer.call_gemini_api is gemini
+
+
+# ------------------------------------------------------------------ 입력 폴더
+
+def test_load_source_dir_reads_date_folders_and_detects_conflicts(tmp_path):
+    files = {
+        ("20261201", SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_LONG), {"id": "x", "text": "url 없음"}],
+        ("20261202", SJ): [sj_raw(2, JA_LONG), sj_raw(3, JA_SHORT)],               # 2: 같은 원문이 두 파일에
+        ("20261203", SJ): [sj_raw(3, JA_SHORT + "違う")],                            # 3: 원문이 엇갈림
+        ("20261203", MEMS): [raw_post(9, JA_SHORT, MEMS)],
+    }
+    source = load_source(tmp_path, files)
+
+    assert source.usernames == [MEMS, SJ]
+    assert source.files == 4 and source.posts == 6
+    assert source.texts == {sj_url(1): JA_SHORT, sj_url(2): JA_LONG, post_url(9, MEMS): JA_SHORT}
+    assert source.conflicts == {sj_url(3): [f"20261202/{SJ}_posts.json", f"20261203/{SJ}_posts.json"]}
+    assert source.source_dates[sj_url(2)] == ["20261201", "20261202"]
+    assert source.has_url(sj_url(3)) and not source.has_url(sj_url(4))
+    assert len(source.invalid_posts) == 1 and source.invalid_posts[0]["reason"] == "url 없음"
+
+    only_mems = sb.load_source_dir(source.source_dir, (MEMS,))
+    assert only_mems.usernames == [MEMS] and list(only_mems.texts) == [post_url(9, MEMS)]
+
+
+def test_load_source_dir_rejects_bad_input(tmp_path):
+    with pytest.raises(ValueError):
+        sb.load_source_dir(str(tmp_path / "missing"))
+    root = write_source(tmp_path, {("20261201", SJ): [sj_raw(1, JA_SHORT)]})
+    with pytest.raises(ValueError):                                        # 계정이 없으면 읽은 글 0건
+        sb.load_source_dir(root, ("nobody",))
+    Path(root, "20261202").mkdir()
+    Path(root, "20261202", f"{SJ}_posts.json").write_text('{"data": [', encoding="utf-8")   # 쓰는 중인 파일
+    with pytest.raises(ValueError):
+        sb.load_source_dir(root)
+
+
+# ------------------------------------------------------------------ 저장소
+
+def test_source_restore_store_paths_and_gcs_calls():
+    S = sb.SourceRestoreStore
+    assert S.backup_name(D1) == f"news_data_backup/source_restore/{D1}/summarized_posts_agg.json"
+    assert S.user_posts_backup_name(D1, SJ) == f"news_data_backup/source_restore/{D1}/{SJ}_posts.json"
+    assert S.agg_name(D1) == f"news_data/{D1}/summarized_posts_agg.json"
+
+    bucket = make_bucket()
+    store = S(bucket)
+    # 누적 파일 백업도 새 경로로 (부모 클래스의 backup_agg 가 self.backup_name 을 쓴다)
+    assert store.backup_agg(D1, 7) is True
+    assert bucket.copy_blob.call_args.kwargs == {
+        "new_name": f"news_data_backup/source_restore/{D1}/summarized_posts_agg.json",
+        "if_generation_match": 0, "if_source_generation_match": 7}
+    assert store.backup_user_posts(D1, SJ, 8) is True
+    assert bucket.copy_blob.call_args.kwargs == {
+        "new_name": f"news_data_backup/source_restore/{D1}/{SJ}_posts.json",
+        "if_generation_match": 0, "if_source_generation_match": 8}
+    # 백업이 이미 있으면 False, 없는데 실패하면 원본이 바뀐 것
+    bucket.copy_blob.side_effect = PreconditionFailed("exists")
+    bucket.get_blob.return_value = MagicMock()
+    assert store.backup_user_posts(D1, SJ, 8) is False
+    bucket.get_blob.return_value = None
+    with pytest.raises(bf.ConcurrentModificationError):
+        store.backup_user_posts(D1, SJ, 8)
+
+    # 업로드는 generation 조건으로
+    blob = MagicMock()
+    bucket.blob.return_value = blob
+    store.upload_user_posts(D1, SJ, b"{}", 9)
+    bucket.blob.assert_called_with(f"news_data/{D1}/{SJ}_posts.json")
+    assert blob.upload_from_string.call_args.kwargs == {"content_type": "application/json", "if_generation_match": 9}
+    blob.upload_from_string.side_effect = PreconditionFailed("changed")
+    with pytest.raises(bf.ConcurrentModificationError):
+        store.upload_user_posts(D1, SJ, b"{}", 9)
+
+    # 읽기: 최상위 객체와 generation
+    file_blob = MagicMock(generation=5)
+    file_blob.download_as_bytes.return_value = json.dumps({"data": [sj_raw(1, EN)], "meta": 1}).encode()
+    bucket.get_blob.return_value = file_blob
+    user_file = store.read_user_posts_file(D1, SJ)
+    assert user_file.obj == {"data": [sj_raw(1, EN)], "meta": 1} and user_file.posts == [sj_raw(1, EN)]
+    assert user_file.generation == 5
+    assert file_blob.download_as_bytes.call_args.kwargs == {"if_generation_match": 5}
+    file_blob.download_as_bytes.return_value = b'{"data": {}}'
+    with pytest.raises(bf.AggFormatError):
+        store.read_user_posts_file(D1, SJ)
+    bucket.get_blob.return_value = None
+    assert store.read_user_posts_file(D1, SJ) is None
+
+    # 목록
+    bucket.list_blobs.return_value = [MagicMock(), MagicMock()]
+    bucket.list_blobs.return_value[0].name = f"news_data/{D2}/{SJ}_posts.json"
+    bucket.list_blobs.return_value[1].name = f"news_data/{D1}/{SJ}_posts.json"
+    assert store.list_user_posts_dates(SJ) == [D1, D2]
+    assert bucket.list_blobs.call_args.kwargs == {"prefix": "news_data/", "match_glob": f"news_data/*/{SJ}_posts.json"}
+
+
+def test_create_source_restore_store(monkeypatch):
+    from google.cloud import storage
+
+    client = MagicMock()
+    client.bucket.return_value = make_bucket()
+    monkeypatch.setattr(storage, "Client", lambda *a, **kw: client)
+    store = sb.create_source_restore_store()
+    assert isinstance(store, sb.SourceRestoreStore)
+    client.bucket.assert_called_once_with("gcs-private-pjt-data")
+
+
+# ------------------------------------------------------------------ 반영
+
+def basic_case(tmp_path):
+    """
+    D1 누적 파일: 0 다른 계정 글, 1 영어(긴 글) -> 원문 250자 이상, 2 영어(긴 글, 제목·요약 있음) -> 원문 250자 미만,
+                  3 이미 원문, 4 공백류만 다름, 5 입력 폴더에 없음
+    D1 사용자별 파일: 1, 2, 3, 4 와 누적 파일에 없는 6(영어)
+    """
+    odd_order = {"url": sj_url(1), "translated_text": "영어에서 옮긴 번역 1", "id": "1", "text": EN_TRANSLATED_LONG,
+                 "title": "영어 제목 1", "created_at": "2026-01-01T01:00:00.000Z", "summary": "영어 요약 1",
+                 "image_urls": ["https://pbs.twimg.com/media/A?format=jpg&name=large"], "extra": {"k": [1, 2]}}
+    agg = [long_post(10, user="other"), odd_order, en_agg(2), en_agg(3, text=JA_SHORT),
+           en_agg(4, text=JA_SHORT.replace("、", "、\n")), en_agg(5)]
+    user = {"data": [sj_raw(6, EN_TRANSLATED), sj_raw(4, JA_SHORT.replace("、", "、\n")), sj_raw(3, JA_SHORT),
+                     sj_raw(2, EN_TRANSLATED_LONG), sj_raw(1, EN_TRANSLATED_LONG)],
+            "meta": {"collected_by": "daily"}}
+    store = FakeRestoreStore({D1: agg}, {(D1, SJ): user})
+    source = load_source(tmp_path, {("20260101", SJ): [sj_raw(1, JA_LONG), sj_raw(2, JA_SHORT), sj_raw(3, JA_SHORT),
+                                                       sj_raw(4, JA_SHORT), sj_raw(6, JA_SHORT)]})
+    return store, source
+
+
+def test_restore_long_short_and_keep_title_summary(tmp_path, gemini):
+    store, source = basic_case(tmp_path)
+    original = store.agg_posts(D1)
+    original_agg_bytes = store.agg_bytes(D1)
+    original_user = store.user_posts(D1, SJ)
+    original_user_bytes = store.user_files[(D1, SJ)]
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.exit_code == 0 and summary.failed == [] and summary.stop_reason is None
+    posts = store.agg_posts(D1)
+    # 1: 원문 250자 이상 -> text 와 세 필드 모두 원문에서 다시 만듦. 키 순서와 다른 값은 그대로
+    assert posts[1] == dict(original[1], text=JA_LONG, translated_text="생성값 1", title="생성값 2", summary="생성값 3")
+    assert list(posts[1]) == list(original[1])
+    # 2: 원문 250자 미만 -> 번역만 다시 만들고 저장된 제목·요약은 값과 키를 그대로
+    assert posts[2] == dict(original[2], text=JA_SHORT, translated_text="생성값 4")
+    assert posts[2]["title"] == "영어 제목 2" and posts[2]["summary"] == "영어 요약 2"
+    assert list(posts[2]) == list(original[2])
+    for index in (0, 3, 4, 5):
+        assert posts[index] == original[index] and list(posts[index]) == list(original[index])
+    # 원문으로 요약했다 (영어 본문을 넘기지 않음), 저장된 값을 재사용하지 않음
+    assert gemini.count == 4 and summary.gemini_calls == 4
+    assert all("Kioxia" not in prompt and "영어에서 옮긴" not in prompt for prompt in gemini.prompts)
+    assert all("キオクシア" in prompt for prompt in gemini.prompts)
+
+    # 사용자별 파일: 누적 파일에서 바꾼 1·2 와 누적 파일에 없는 6 의 text 만 바뀐다. 3(같음)·4(공백류만 다름)는 그대로
+    user = store.user_posts(D1, SJ)
+    assert [p["text"] for p in user] == [JA_SHORT, original_user[1]["text"], JA_SHORT, JA_SHORT, JA_LONG]
+    for before, after in zip(original_user, user):
+        assert list(after) == list(before)
+        assert {k: v for k, v in after.items() if k != "text"} == {k: v for k, v in before.items() if k != "text"}
+    assert json.loads(store.user_files[(D1, SJ)])["meta"] == {"collected_by": "daily"}   # 최상위 값도 그대로
+
+    # 백업은 새 경로에 원본 그대로
+    assert store.named_backups == {
+        f"news_data_backup/source_restore/{D1}/summarized_posts_agg.json": original_agg_bytes,
+        f"news_data_backup/source_restore/{D1}/{SJ}_posts.json": original_user_bytes}
+    # 누적 파일을 먼저 반영한 뒤 사용자별 파일
+    kinds = [c[0] for c in store.calls if c[0] in ("upload_agg", "upload_user_posts")]
+    assert kinds == ["upload_agg", "upload_user_posts"]
+
+    row = summary.dates[D1]
+    assert (row["target_long"], row["target_short"], row["already_source"], row["whitespace_only"]) == (1, 1, 1, 1)
+    assert (row["restored"], row["user_targets"], row["user_restored"], row["failed"]) == (2, 3, 3, 0)
+    assert row["result"] == "uploaded" and row["users"][SJ]["result"] == "uploaded"
+    agg_changed = [item for item in summary.changed if item["file"] == "summarized_posts_agg.json"]
+    assert [(item["url"], item["fields"]) for item in agg_changed] == [
+        (sj_url(1), ["translated_text", "title", "summary"]), (sj_url(2), ["translated_text"])]
+    assert agg_changed[1]["old"] == {"translated_text": "영어에서 옮긴 번역 2", "title": "영어 제목 2", "summary": "영어 요약 2"}
+    assert agg_changed[1]["new"] == {"translated_text": "생성값 4", "title": "영어 제목 2", "summary": "영어 요약 2"}
+    assert {item["url"] for item in summary.changed if item["file"] == f"{SJ}_posts.json"} == \
+           {sj_url(1), sj_url(2), sj_url(6)}
+    # 글별 분류에는 본문을 넣지 않는다
+    classes = {(item["file"], item["url"]): item["class"] for item in summary.items}
+    assert classes[("summarized_posts_agg.json", sj_url(1))] == "target_long"
+    assert classes[("summarized_posts_agg.json", sj_url(2))] == "target_short"
+    assert classes[("summarized_posts_agg.json", sj_url(3))] == "already_source"
+    assert classes[("summarized_posts_agg.json", sj_url(4))] == "whitespace_only"
+    assert classes[(f"{SJ}_posts.json", sj_url(6))] == "target"
+    assert all("text" not in item for item in summary.items)
+    item1 = next(item for item in summary.items if item["url"] == sj_url(1) and item["file"] == "summarized_posts_agg.json")
+    assert (item1["stored_len"], item1["source_len"], item1["result"]) == (len(EN_TRANSLATED_LONG), len(JA_LONG), "restored")
+
+
+def test_restore_second_run_skips_everything(tmp_path, gemini):
+    store, source = basic_case(tmp_path)
+    run_restore(store, source, execute=True)
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    calls, uploads = gemini.count, ops_count(store, "upload_agg") + ops_count(store, "upload_user_posts")
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.exit_code == 0 and gemini.count == calls
+    assert ops_count(store, "upload_agg") + ops_count(store, "upload_user_posts") == uploads
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    row = summary.dates[D1]
+    assert row["target_long"] == row["target_short"] == row["user_targets"] == 0
+    assert row["already_source"] == 3 and row["whitespace_only"] == 1
+
+
+def test_restore_preview_writes_nothing_and_counts(tmp_path, gemini):
+    store, source = basic_case(tmp_path)
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+
+    summary = run_restore(store, source)
+
+    assert gemini.count == 0 and summary.gemini_calls == 0
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    assert store.named_backups == {} and ops_count(store, "backup_agg") == 0 and ops_count(store, "upload_agg") == 0
+    assert ops_count(store, "backup_user_posts") == 0 and ops_count(store, "upload_user_posts") == 0
+    row = summary.dates[D1]
+    assert (row["target_long"], row["target_short"], row["already_source"], row["whitespace_only"]) == (1, 1, 1, 1)
+    assert row["expected_calls"] == 3 + 1 and row["user_targets"] == 3 and row["result"] == "preview"
+    assert "restored" not in row and "failed" not in row
+    assert summary.exit_code == 0 and summary.changed == []
+
+
+def test_restore_quality_failure_keeps_text_too(tmp_path, gemini):
+    # 1: 한국어가 아닌 결과가 3번 -> text 도 그대로, 2: 같은 일자의 다른 글은 반영
+    gemini.bad_when = lambda n, prompt: FAIL_MARK in prompt
+    gemini.bad_value = JA_RESULT
+    bad_source = JA_SHORT + FAIL_MARK
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)]})
+    original = store.agg_posts(D1)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, bad_source), sj_raw(2, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert gemini.count == 3 + 1
+    posts = store.agg_posts(D1)
+    assert posts[0] == original[0]                                         # text 도 바꾸지 않음
+    assert posts[1] == dict(original[1], text=JA_SHORT, translated_text="생성값 4")
+    user = store.user_posts(D1, SJ)
+    assert user[0]["text"] == EN_TRANSLATED and user[1]["text"] == JA_SHORT   # 실패한 글은 사용자별 파일도 그대로
+    assert [(f["url"], f["reason"], f["attempts"]) for f in summary.failed] == [(sj_url(1), "non_korean", 3)]
+    assert summary.failed[0]["rejected"] == {"translated_text": JA_RESULT}
+    assert summary.exit_code == 1
+    row = summary.dates[D1]
+    assert row["failed"] == 1 and row["retries"] == 2 and row["restored"] == 1 and row["user_waiting_agg"] == 1
+    waiting = [item for item in summary.items if item["class"] == "waiting_agg"]
+    assert [(item["file"], item["url"]) for item in waiting] == [(f"{SJ}_posts.json", sj_url(1))]
+
+    # 다시 실행하면 실패한 글만 다시 시도하고 사용자별 파일도 함께 바뀐다
+    gemini.bad_when = lambda n, prompt: False
+    again = run_restore(store, source, execute=True)
+    assert again.exit_code == 0 and gemini.count == 4 + 1
+    assert store.agg_posts(D1)[0]["text"] == bad_source and store.user_posts(D1, SJ)[0]["text"] == bad_source
+
+
+@pytest.mark.parametrize("bad, reason, calls", [
+    (MIXED_RESULT, "mixed_script", 3),     # 다른 문자가 섞인 결과도 3회까지
+    (API_ERR, "summary_failed", 1),         # 요약 실패는 다시 시도하지 않는다
+])
+def test_restore_mixed_script_or_api_failure_keeps_text(tmp_path, gemini, bad, reason, calls):
+    gemini.bad_when = lambda n, prompt: True
+    gemini.bad_value = bad
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert gemini.count == calls * 3                                      # 긴 원문이라 시도마다 세 필드
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    assert [(f["reason"], f["attempts"]) for f in summary.failed] == [(reason, calls)]
+    assert summary.dates[D1]["result"] == "no_change" and summary.exit_code == 1
+    assert ops_count(store, "upload_agg") == 0 and ops_count(store, "upload_user_posts") == 0
+
+
+@pytest.mark.parametrize("source_text, reason", [
+    (EN_TRANSLATED_LONG + " more", "no_kana"),                          # 재수집이 번역문을 읽었을 수 있음
+    ("中国的煤矿事故导致产量下降，这是今年第三次发生事故。", "no_kana"),
+    ("キオクシア岩手", "nothing_to_summarize"),                           # 15자 미만
+    ("", "nothing_to_summarize"),
+])
+def test_restore_skips_unusable_source_with_reason(tmp_path, gemini, source_text, reason):
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, source_text)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert gemini.count == 0
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    assert {(item["file"], item["reason"]) for item in summary.skipped} == {
+        ("summarized_posts_agg.json", reason), (f"{SJ}_posts.json", reason)}
+    assert summary.dates[D1][f"skipped_{reason}"] == 1
+    assert summary.exit_code == 0 and summary.failed == []      # 사유를 남기고 넘어간다 (종료 코드에는 반영하지 않음)
+
+
+def test_restore_skips_source_conflict_and_duplicate_url(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1), en_agg(2), en_agg(2, EN_TRANSLATED_LONG + " again")]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG), sj_raw(2, EN_TRANSLATED_LONG)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {("20260101", SJ): [sj_raw(1, JA_LONG), sj_raw(2, JA_LONG)],
+                                    ("20260102", SJ): [sj_raw(1, JA_LONG + "改")]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert gemini.count == 0 and store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    reasons = {(item["file"], item["url"]): item["reason"] for item in summary.skipped}
+    assert reasons[("summarized_posts_agg.json", sj_url(1))] == "source_conflict"
+    assert reasons[("summarized_posts_agg.json", sj_url(2))] == "duplicate_url"
+    assert reasons[(f"{SJ}_posts.json", sj_url(1))] == "source_conflict"
+    # 누적 파일에서 겹친 글은 사용자별 파일도 그대로 둔다 (누적 파일을 기다림)
+    assert [item["url"] for item in summary.items if item["class"] == "waiting_agg"] == [sj_url(2)]
+
+
+def test_restore_same_post_in_two_date_folders(tmp_path, gemini):
+    # 일일 배치는 배치를 돌린 일자 폴더에 저장하므로 같은 글이 이틀 치 폴더에 들어 있다. 입력 폴더의 일자(작성일)와도 다르다
+    store = FakeRestoreStore({D1: [en_agg(1)], D2: [en_agg(1), en_agg(2, EN_TRANSLATED)], D3: [long_post(3)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)], (D2, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    d3_bytes = store.agg_bytes(D3)
+    source = load_source(tmp_path, {("20251231", SJ): [sj_raw(1, JA_LONG)], ("20260102", SJ): [sj_raw(2, JA_SHORT)]})
+
+    preview = run_restore(store, source)
+    assert preview.dates[D1]["expected_calls"] == 3
+    assert preview.dates[D2]["expected_calls"] == 1                     # 1 은 앞 일자의 값을 다시 쓰므로 세지 않는다
+    assert preview.report_extra["multi_date_urls"] == {sj_url(1): [D1, D2]}
+    assert D3 not in preview.dates
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.exit_code == 0 and summary.uploaded_dates == [D1, D2]
+    d1, d2 = store.agg_posts(D1)[0], store.agg_posts(D2)[0]
+    assert d1["text"] == d2["text"] == JA_LONG
+    assert summary_of(d1) == summary_of(d2) == ("생성값 1", "생성값 2", "생성값 3")   # 같은 값을 쓴다
+    assert store.agg_posts(D2)[1]["text"] == JA_SHORT
+    assert gemini.count == 3 + 1
+    assert store.user_posts(D1, SJ)[0]["text"] == store.user_posts(D2, SJ)[0]["text"] == JA_LONG
+    assert store.agg_bytes(D3) == d3_bytes
+    reused = [item for item in summary.changed if item.get("reused")]
+    assert [(item["date"], item["url"], item["attempts"]) for item in reused] == [(D2, sj_url(1), 0)]
+    assert summary.report_extra["url_totals"]["in_two_or_more_agg_dates"] == 1
+
+
+def summary_of(post):
+    return post["translated_text"], post["title"], post["summary"]
+
+
+def test_restore_long_source_adds_missing_summary_keys_at_end(tmp_path, gemini):
+    # 저장된 글에 제목·요약이 없어도(영어 본문이 250자 미만) 원문이 250자 이상이면 세 필드를 만든다
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)]})
+    original = store.agg_posts(D1)[0]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    post = store.agg_posts(D1)[0]
+    assert list(post) == list(original) + ["title", "summary"]
+    assert summary_of(post) == ("생성값 1", "생성값 2", "생성값 3") and summary.exit_code == 0
+
+
+def test_restore_user_file_rules(tmp_path, gemini):
+    """
+    D1: 누적 파일이 이전 실행에서 이미 원문(1) -> 사용자별 파일만 바꿈
+    D2: 누적 파일에 그 글이 없음(2) -> 사용자별 파일만 바꿈. 사용자별 파일에서 공백류만 다른 글(3)은 그대로
+    """
+    store = FakeRestoreStore({D1: [en_agg(1, JA_SHORT)], D2: [long_post(9, user="other")]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED)],
+                              (D2, SJ): [sj_raw(2, EN_TRANSLATED), sj_raw(3, JA_SHORT + " ")]})
+    d1_agg, d2_agg = store.agg_bytes(D1), store.agg_bytes(D2)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_SHORT), sj_raw(3, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert gemini.count == 0 and summary.exit_code == 0
+    assert store.agg_bytes(D1) == d1_agg and store.agg_bytes(D2) == d2_agg
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_SHORT
+    assert [p["text"] for p in store.user_posts(D2, SJ)] == [JA_SHORT, JA_SHORT + " "]
+    assert summary.dates[D2]["users"][SJ]["whitespace_only"] == 1
+    assert summary.dates[D1]["user_restored"] == 1 and summary.dates[D2]["user_restored"] == 1
+
+
+def test_restore_keeps_existing_backup(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    agg_name = f"news_data_backup/source_restore/{D1}/summarized_posts_agg.json"
+    user_name = f"news_data_backup/source_restore/{D1}/{SJ}_posts.json"
+    store.named_backups[agg_name] = b"earlier agg backup"
+    store.named_backups[user_name] = b"earlier user backup"
+    # 지난 작업(summary_backfill)의 백업이 있어도 이 명령의 백업은 따로 만든다
+    store.named_backups[f"news_data_backup/summary_backfill/{D2}/summarized_posts_agg.json"] = b"old"
+    store.put_agg(D2, bf.serialize_agg([en_agg(2)]))
+    d2_original = store.agg_bytes(D2)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG), sj_raw(2, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.uploaded_dates == [D1, D2]
+    assert store.named_backups[agg_name] == b"earlier agg backup"          # 덮어쓰지 않음
+    assert store.named_backups[user_name] == b"earlier user backup"
+    assert store.named_backups[f"news_data_backup/source_restore/{D2}/summarized_posts_agg.json"] == d2_original
+    assert store.agg_posts(D1)[0]["text"] == JA_LONG and store.user_posts(D1, SJ)[0]["text"] == JA_LONG
+
+
+def test_restore_agg_generation_mismatch_skips_date_and_user_file(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1)], D2: [en_agg(2)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)], (D2, SJ): [sj_raw(2, EN_TRANSLATED_LONG)]})
+    real_read = store.read_agg
+
+    def read_then_change(ymd):
+        agg = real_read(ymd)
+        if ymd == D1:
+            store.put_agg(D1, store.agg_bytes(D1))          # 읽은 뒤 다른 실행이 같은 내용으로 다시 씀 (generation 만 바뀜)
+        return agg
+
+    store.read_agg = read_then_change
+    d1_bytes, d1_user = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG), sj_raw(2, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.conflict_dates == [D1] and summary.uploaded_dates == [D2] and summary.exit_code == 1
+    assert store.agg_bytes(D1) == d1_bytes and store.user_files[(D1, SJ)] == d1_user   # 사용자별 파일도 그대로
+    assert store.user_posts(D2, SJ)[0]["text"] == JA_LONG
+    item = next(i for i in summary.items if i["date"] == D1 and i["file"] == "summarized_posts_agg.json")
+    assert (item["result"], item["reason"]) == ("not_uploaded", "conflict")
+    assert not [c for c in store.calls if c[0] == "upload_user_posts" and c[1] == D1]
+
+
+def test_restore_user_file_generation_mismatch(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    real_read = store.read_user_posts_file
+
+    def read_then_change(ymd, username):
+        user_file = real_read(ymd, username)
+        store.put_user_posts(ymd, username, store.user_files[(ymd, username)])
+        return user_file
+
+    store.read_user_posts_file = read_then_change
+    user_bytes = store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.uploaded_dates == [D1] and store.agg_posts(D1)[0]["text"] == JA_LONG
+    assert store.user_files[(D1, SJ)] == user_bytes
+    assert summary.conflict_dates == [D1] and summary.exit_code == 1
+    assert summary.dates[D1]["users"][SJ]["result"] == "conflict"
+
+    # 다시 실행하면 누적 파일은 이미 원문이라 건너뛰고 사용자별 파일만 바꾼다
+    store.read_user_posts_file = real_read
+    calls = gemini.count
+    again = run_restore(store, source, execute=True)
+    assert again.exit_code == 0 and gemini.count == calls
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_LONG
+
+
+def test_restore_date_level_check_blocks_upload(tmp_path, gemini, monkeypatch):
+    store = FakeRestoreStore({D1: [en_agg(1), long_post(2)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    real = sb.check_only_source_restored
+
+    def reject_date_level(original, updated, changed):
+        if len(original) > 1:                                    # 일자 전체 검사만 거절한다 (글 단위 검사는 그대로)
+            return False, "test"
+        return real(original, updated, changed)
+
+    monkeypatch.setattr(sb, "check_only_source_restored", reject_date_level)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.verify_failed_dates == [D1] and summary.exit_code == 1
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    assert store.named_backups == {}
+
+
+def test_restore_user_file_check_blocks_upload(tmp_path, gemini, monkeypatch):
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    user_bytes = store.user_files[(D1, SJ)]
+    monkeypatch.setattr(sb, "check_only_text_restored", lambda original, updated, changed: (False, "test"))
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.uploaded_dates == [D1] and store.user_files[(D1, SJ)] == user_bytes
+    assert summary.verify_failed_dates == [D1] and summary.dates[D1]["users"][SJ]["result"] == "verify_failed"
+    assert ops_count(store, "backup_user_posts") == 0
+
+
+def test_check_only_source_restored_rejects_other_changes():
+    long_before, short_before = en_agg(1), en_agg(2)
+    long_after = dict(long_before, text=JA_LONG, translated_text="새 번역", title="새 제목", summary="새 요약")
+    short_after = dict(short_before, text=JA_SHORT, translated_text="새 번역")
+    other = long_post(3, user="other")
+    original = [long_before, short_before, other]
+    good = [long_after, short_after, other]
+    changed = {0: JA_LONG, 1: JA_SHORT}
+    assert sb.check_only_source_restored(original, good, changed) == (True, None)
+
+    def rejects(updated, changed_map=changed, base=original):
+        ok, reason = sb.check_only_source_restored(base, updated, changed_map)
+        return ok is False and bool(reason)
+
+    assert rejects([long_after, short_after, dict(other, title="바뀜")])                     # 대상이 아닌 글
+    assert rejects([dict(long_after, id="999"), short_after, other])                          # 요약 필드가 아닌 값
+    assert rejects([long_after, dict(short_after, title="새 제목"), other])                   # 짧은 원문의 제목은 유지해야
+    assert rejects([long_after, dict(short_after, text=JA_SHORT + "x"), other])               # text 가 원문과 다름
+    assert rejects([dict(long_after, title=long_before["title"]), short_after, other])        # 다시 만들지 않은 필드
+    assert rejects([dict(long_after, summary=JA_RESULT), short_after, other])                 # 한국어가 아님
+    assert rejects([dict(long_after, summary=MIXED_RESULT), short_after, other])              # 다른 문자가 섞임
+    assert rejects([dict(long_after, summary=API_ERR), short_after, other])
+    assert rejects([long_after, dict(short_after, extra="x"), other])                         # 키가 생김
+    reordered = {key: long_after[key] for key in reversed(list(long_after))}
+    assert rejects([reordered, short_after, other])                                           # 키 순서
+    assert rejects([long_after, short_after])                                                 # 게시글 수
+    # 원문 쪽 방어: 가나 없음, 이미 원문, 공백류만 다름, 겹친 url
+    en_source = EN_TRANSLATED_LONG + " more"
+    assert rejects([dict(long_after, text=en_source), short_after, other], {0: en_source, 1: JA_SHORT})
+    assert rejects(good, changed, [dict(long_before, text=JA_LONG), short_before, other])
+    assert rejects(good, changed, [dict(long_before, text=JA_LONG + "\n"), short_before, other])
+    dup = [long_before, dict(short_before, url=long_before["url"]), other]
+    assert rejects([long_after, dict(short_after, url=long_before["url"]), other], changed, dup)
+    # 짧은 원문의 저장된 글에 제목·요약이 없으면 만들지 않는다
+    bare = agg_post(4, EN_TRANSLATED, SJ, translated_text="번역")
+    assert sb.check_only_source_restored([bare], [dict(bare, text=JA_SHORT, translated_text="새 번역")],
+                                         {0: JA_SHORT}) == (True, None)
+    assert rejects([dict(bare, text=JA_SHORT, translated_text="새 번역", title="새 제목")], {0: JA_SHORT}, [bare])
+
+
+def test_check_only_text_restored_rejects_other_changes():
+    before = {"data": [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)], "meta": 1}
+    after = {"data": [dict(before["data"][0], text=JA_SHORT), before["data"][1]], "meta": 1}
+    assert sb.check_only_text_restored(before, after, {0: JA_SHORT}) == (True, None)
+
+    def rejects(updated, changed=None, base=before):
+        ok, reason = sb.check_only_text_restored(base, updated, changed or {0: JA_SHORT})
+        return ok is False and bool(reason)
+
+    assert rejects(dict(after, meta=2))
+    assert rejects({"data": after["data"]})
+    assert rejects({"data": [after["data"][0], dict(before["data"][1], text=JA_SHORT)], "meta": 1})
+    assert rejects({"data": [dict(after["data"][0], id="9"), before["data"][1]], "meta": 1})
+    assert rejects({"data": [dict(after["data"][0], text=JA_SHORT + "x"), before["data"][1]], "meta": 1})
+    assert rejects({"data": [after["data"][0]], "meta": 1})
+    assert rejects({"data": [dict(before["data"][0], text=EN_TRANSLATED + " x"), before["data"][1]], "meta": 1},
+                   {0: EN_TRANSLATED + " x"})                                                # 가나 없음
+
+
+def test_restore_stops_on_cooldown_and_reports_pending(tmp_path, gemini):
+    gemini.block_when = lambda n, prompt: n == 2
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED), en_agg(3, EN_TRANSLATED)],
+                              D2: [en_agg(4, EN_TRANSLATED)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED), sj_raw(3, EN_TRANSLATED)]})
+    d2_bytes = store.agg_bytes(D2)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(i, JA_SHORT + str(i)) for i in (1, 2, 3, 4)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.stop_reason == "gemini_cooldown" and summary.exit_code == 1
+    assert [p["text"] for p in store.agg_posts(D1)] == [JA_SHORT + "1", EN_TRANSLATED, EN_TRANSLATED]
+    assert [p["text"] for p in store.user_posts(D1, SJ)] == [JA_SHORT + "1", EN_TRANSLATED, EN_TRANSLATED]
+    assert summary.pending == [{"date": D1, "file": "summarized_posts_agg.json", "url": sj_url(3)}]
+    assert store.agg_bytes(D2) == d2_bytes and store.ops("read_agg", D2) == []
+
+
+def test_restore_signal_stops_before_next_date(tmp_path, gemini):
+    stop = {"now": False}
+
+    def stop_after_first_call(n, prompt):
+        stop["now"] = True
+        return False
+
+    gemini.bad_when = stop_after_first_call
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED)], D2: [en_agg(3, EN_TRANSLATED)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(i, JA_SHORT + str(i)) for i in (1, 2, 3)]})
+
+    summary = run_restore(store, source, execute=True, stop_requested=lambda: stop["now"])
+
+    assert summary.stop_reason == "signal" and gemini.count == 1
+    assert [p["text"] for p in store.agg_posts(D1)] == [JA_SHORT + "1", EN_TRANSLATED]
+    assert [item["url"] for item in summary.pending] == [sj_url(2)]
+    assert store.ops("read_agg", D2) == []
+
+
+def test_restore_bad_files_are_skipped(tmp_path, gemini):
+    store = FakeRestoreStore({D2: [en_agg(2)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)], (D2, SJ): b'{"data": {}}'})
+    store.put_agg(D1, b"{broken")
+    d1_user = store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    # D1: 누적 파일이 깨졌으면 사용자별 파일도 그대로, D2: 깨진 사용자별 파일만 건너뛰고 누적 파일은 반영
+    assert store.user_files[(D1, SJ)] == d1_user and summary.dates[D1] == {"result": "bad_file"}
+    assert store.agg_posts(D2)[0]["text"] == JA_LONG
+    assert [(f["date"], f["file"]) for f in summary.bad_files] == [(D1, "summarized_posts_agg.json"),
+                                                                    (D2, f"{SJ}_posts.json")]
+    assert summary.exit_code == 1
+
+
+def test_restore_user_file_without_agg_file(tmp_path, gemini):
+    store = FakeRestoreStore({}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_SHORT
+    assert summary.dates[D1]["result"] == "no_agg_file" and summary.exit_code == 0
+
+
+# ------------------------------------------------------------------ main
+
+def test_main_restore_source_preview_report_and_excluded_dates(tmp_path, gemini):
+    today = dt.datetime.now(dt.timezone.utc).date()
+    old, yesterday = old_ymd(), (today - dt.timedelta(days=1)).strftime("%Y%m%d")
+    store = FakeRestoreStore({old: [en_agg(1), en_agg(5)], yesterday: [en_agg(2)]},
+                             {(old, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    before = (store.agg_bytes(old), store.agg_bytes(yesterday), store.user_files[(old, SJ)])
+    root = write_source(tmp_path, {(old, SJ): [sj_raw(1, JA_LONG), sj_raw(5, EN_TRANSLATED + " x")],
+                                   (yesterday, SJ): [sj_raw(2, JA_SHORT), sj_raw(3, JA_SHORT)]})
+
+    assert sb.main(["restore-source", "--source-dir", root], store=store) == 0
+
+    assert gemini.count == 0 and store.named_backups == {}
+    assert (store.agg_bytes(old), store.agg_bytes(yesterday), store.user_files[(old, SJ)]) == before
+    assert [c[1] for c in store.ops("read_agg")] == [old]                     # UTC 어제·오늘은 읽지 않는다
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "restore-source")
+    report = reports[0]
+    assert report["command"] == "restore-source" and report["execute"] is False and report["source_dir"] == root
+    assert report["usernames"] is None
+    assert report["dates"][old]["target_long"] == 1 and report["dates"][old]["expected_calls"] == 3
+    assert report["totals"]["user_targets"] == 1
+    assert report["source"]["files"] == 2 and report["source"]["urls"] == 4
+    assert report["url_totals"] == {"source_urls": 4, "found_in_agg": 2, "target_in_agg": 1,
+                                    "in_two_or_more_agg_dates": 0, "not_found_in_range": 2}
+    assert {item["url"] for item in report["not_found"]} == {sj_url(2), sj_url(3)}
+    assert [(s["url"], s["reason"]) for s in report["skipped"]] == [(sj_url(5), "no_kana")]
+    assert report["pending"] == [] and report["changed"] == []
+    assert {"date", "file", "url", "stored_len", "source_len", "class"} <= set(report["items"][0])
+    assert JA_LONG not in json.dumps(report, ensure_ascii=False)              # 본문은 넣지 않는다
+
+
+def test_main_restore_source_execute_with_range_and_usernames(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1)], D2: [en_agg(2), agg_post(7, EN_TRANSLATED, MEMS, translated_text="t")]})
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG), sj_raw(2, JA_LONG)],
+                                   (D2, MEMS): [raw_post(7, JA_SHORT, MEMS)]})
+
+    assert sb.main(["restore-source", "--source-dir", root, "--start-ymd", D2, "--end-ymd", D2,
+                    "--usernames", MEMS, "--execute"], store=store) == 0
+
+    assert store.agg_posts(D1)[0]["text"] == EN_TRANSLATED_LONG                 # 범위 밖
+    assert store.agg_posts(D2)[0]["text"] == EN_TRANSLATED_LONG                 # 다른 계정
+    assert store.agg_posts(D2)[1]["text"] == JA_SHORT
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "restore-source")
+    assert reports[0]["usernames"] == [MEMS] and reports[0]["uploaded_dates"] == [D2]
+    assert reports[0]["gemini_calls"] == 1
+
+
+@pytest.mark.parametrize("argv", [
+    ["restore-source"],                                                      # --source-dir 필수
+    ["restore-source", "--source-dir", "/nonexistent/recollect"],
+    ["restore-source", "--source-dir", "/tmp", "--start-ymd", "20260102", "--end-ymd", "20260101"],
+    ["restore-source", "--source-dir", "/tmp", "--usernames", " , "],
+])
+def test_main_restore_source_rejects_bad_arguments(argv):
+    store = FakeRestoreStore()
+    with pytest.raises(SystemExit):
+        sb.main(argv, store=store)
+    assert store.calls == []
+
+
+# ------------------------------------------------------------------ restore-source 독립 검증 (tester 추가)
+
+def test_planned_summary_fields_restores_call_even_when_processing_raises(gemini, monkeypatch):
+    # 미리보기용 대역으로 바꾼 call_gemini_api 는 예외가 나도 되돌려야 한다 (남으면 실행 중 요약이 모두 실패 문구가 된다)
+    def boom(post, stats, reuse=None):
+        assert tweet_summarizer.call_gemini_api is sb._preview_call_gemini_api
+        raise RuntimeError("process_posts 실패")
+
+    monkeypatch.setattr(sb, "process_one_post", boom)
+    with pytest.raises(RuntimeError):
+        sb.planned_summary_fields(en_agg(1, text=JA_LONG))
+    assert tweet_summarizer.call_gemini_api is gemini
+
+
+def test_main_restore_source_creates_source_restore_store(tmp_path, gemini, monkeypatch):
+    # 저장소를 넘기지 않으면 restore-source 는 새 백업 경로의 저장소를 만든다 (다른 명령은 기존 저장소)
+    restore_store = FakeRestoreStore({D1: [en_agg(1)]})
+    plain_store = FakeStore({D1: [long_post(1)]})
+    made = []
+    monkeypatch.setattr(sb, "create_source_restore_store", lambda: made.append("restore") or restore_store)
+    monkeypatch.setattr(sb, "create_store", lambda: made.append("plain") or plain_store)
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    assert sb.main(["restore-source", "--source-dir", root]) == 0
+    assert made == ["restore"] and restore_store.ops("read_agg", D1)
+
+    assert sb.main(["fix-korean"]) == 0
+    assert made == ["restore", "plain"]
+
+
+def test_restore_post_level_check_failure_does_not_block_other_posts(tmp_path, gemini):
+    # 다시 만든 번역이 저장된 번역과 글자까지 같으면 글 단위 검사에 걸린다(다시 만들어지지 않음).
+    # 그 글만 실패로 남기고 text 도 그대로 두며, 같은 일자의 다른 글은 반영해야 한다 (일자 전체를 막지 않음)
+    marker_source = JA_SHORT + "同じ"
+    gemini.bad_when = lambda n, prompt: "同じ" in prompt
+    gemini.bad_value = "영어에서 옮긴 번역 1"                                # 저장된 값과 같은 결과
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)]})
+    original = store.agg_posts(D1)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, marker_source), sj_raw(2, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.uploaded_dates == [D1] and summary.verify_failed_dates == []
+    posts = store.agg_posts(D1)
+    assert posts[0] == original[0]
+    assert posts[1]["text"] == JA_SHORT
+    assert [(f["url"], f["reason"]) for f in summary.failed] == [(sj_url(1), "check_failed")]
+    assert [p["text"] for p in store.user_posts(D1, SJ)] == [EN_TRANSLATED, JA_SHORT]
+    assert summary.exit_code == 1
+
+
+def test_restore_reused_values_are_checked_against_later_folder(tmp_path, gemini):
+    # 뒤 일자의 저장된 번역이 앞 일자에서 만든 값과 같으면 재사용 값은 글 단위 검사에 걸리므로 그 일자에서 다시 만든다
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)],
+                              D2: [en_agg(1, EN_TRANSLATED, translated_text="생성값 1")]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.uploaded_dates == [D1, D2] and summary.exit_code == 0
+    assert store.agg_posts(D1)[0]["translated_text"] == "생성값 1"
+    assert store.agg_posts(D2)[0]["translated_text"] == "생성값 2" and store.agg_posts(D2)[0]["text"] == JA_SHORT
+    assert gemini.count == 2
+    assert not [item for item in summary.changed if item.get("reused")]
+
+
+def test_check_only_source_restored_rejects_key_order_change_of_other_post():
+    before, other = en_agg(1), long_post(3, user="other")
+    after = dict(before, text=JA_LONG, translated_text="새 번역", title="새 제목", summary="새 요약")
+    reordered_other = {key: other[key] for key in reversed(list(other))}
+    assert sb.check_only_source_restored([before, other], [after, other], {0: JA_LONG}) == (True, None)
+    ok, reason = sb.check_only_source_restored([before, other], [after, reordered_other], {0: JA_LONG})
+    assert ok is False and reason
+
+
+def test_check_only_text_restored_rejects_key_changes_and_unrestorable_targets():
+    before = {"data": [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)], "meta": 1}
+    target = dict(before["data"][0], text=JA_SHORT)
+
+    def rejects(first, base=before, changed=None):
+        updated = {"data": [first] + base["data"][1:], "meta": 1}
+        ok, reason = sb.check_only_text_restored(base, updated, changed or {0: JA_SHORT})
+        return ok is False and bool(reason)
+
+    assert not rejects(target)
+    assert rejects(dict(target, extra="x"))                                          # 키가 생김
+    assert rejects({key: target[key] for key in reversed(list(target))})            # 키 순서
+    assert rejects({key: value for key, value in target.items() if key != "image_urls"})   # 키가 빠짐 (예외가 아니라 거절)
+    dup = {"data": [sj_raw(1, EN_TRANSLATED), sj_raw(1, EN_TRANSLATED)], "meta": 1}
+    assert rejects(target, base=dup)                                                 # 파일 안에서 url 이 겹침
+    already = {"data": [sj_raw(1, JA_SHORT), before["data"][1]], "meta": 1}
+    assert rejects(target, base=already)                                             # 이미 원문
+    spaced = {"data": [sj_raw(1, JA_SHORT + "\n"), before["data"][1]], "meta": 1}
+    assert rejects(target, base=spaced)                                              # 공백류만 다름
+
+
+# ------------------------------------------------------------------ restore-source: 일본어가 남은 결과 거르기
+
+JA_SRC_FACTORY = "半導体の生産ラインを拡張する計画です。キオクシアは北上工場に投資する。"
+JP_LEFTOVERS = [
+    "삼성전자의 半導体 생산 라인이 확장됩니다",       # 원문에 있는 한자어가 그대로 남음
+    "반도체 생산 라인을 拡張합니다",                   # 한글에 붙은 한자어
+    "키옥시아의 半導体생산 라인 투자가 이어진다",       # 한글에 붙은 한자어 (값 전체는 한국어)
+]
+
+
+@pytest.mark.parametrize("value, flagged", [
+    ("삼성전자의 半導体 생산 라인이 확장됩니다", ["半導体"]),
+    ("반도체 생산 라인을 拡張합니다", ["拡張"]),
+    ("키옥시아의 半導体생산 라인 투자가 이어진다", ["半導体"]),
+    ("플라즈마 チャンバー 를 교체한다", ["チャンバー"]),          # 가타카나
+    ("공장을 짓기로 했다 する", ["する"]),                        # 히라가나 한 글자라도
+    ("美中 갈등이 커진다", ["美中"]),                             # 한자 2자 이상은 약칭이어도 걸린다 (지시된 기준)
+])
+def test_find_japanese_leftover_flags_untranslated_japanese(value, flagged):
+    findings = sb.find_japanese_leftover(value)
+    assert [finding.split("'")[1] for finding in findings] == flagged
+
+
+@pytest.mark.parametrize("value", [
+    "키옥시아(キオクシア)가 투자를 늘린다",                        # 괄호 안 병기
+    "니혼게이자이 「半導体」 특집과 『日経新聞』 보도",               # 인용
+    "“拡張計画” 이라고 밝혔다, '北上工場' 도 언급",               # 따옴표
+    "반도체 투자 #半導体 #キオクシア 확대",                        # 해시태그
+    "자세한 내용 https://example.jp/半導体/キオクシア 참고",        # 링크
+    "@日本ユーザー 님이 $日本 을 언급",                            # @계정, $티커
+    "美 정부와 中 기업, 日 정부의 대응",                            # 한 글자 한자 약칭
+    "메모리 가격이 오른다", "", None,
+])
+def test_find_japanese_leftover_allows_quoted_tags_links_and_single_kanji(value):
+    assert sb.find_japanese_leftover(value) == []
+
+
+def test_japanese_check_is_opt_in_and_other_commands_are_unchanged():
+    # 기존 검사(기본값)는 원문에 있는 낱말이면 통과시킨다. restore-source 만 japanese_check=True 로 거른다
+    for value in JP_LEFTOVERS:
+        assert sb.patched_value_problem("translated_text", value, JA_SRC_FACTORY) is None
+        assert sb.find_mixed_script(value, JA_SRC_FACTORY) == []
+        problem = sb.patched_value_problem("translated_text", value, JA_SRC_FACTORY, japanese_check=True)
+        assert problem and "일본어가 남음" in problem
+    assert sb.patched_value_problem("title", "키옥시아(キオクシア) 투자", JA_SRC_FACTORY, japanese_check=True) is None
+    assert sb.japanese_leftover_fields({"text": JA_SRC_FACTORY, "translated_text": JP_LEFTOVERS[0], "title": "제목"}) == \
+           {"translated_text": ["'半導体' (半導体): 한자 2자 이상"]}
+
+
+def test_resummarize_and_patch_still_accept_japanese_leftover(tmp_path, gemini):
+    # 기존 명령의 결과가 그대로인지: resummarize 는 원문에 있는 한자어가 남은 결과를 지금처럼 받아들인다
+    gemini.bad_when = lambda n, prompt: True
+    gemini.bad_value = JP_LEFTOVERS[0]
+    store = FakeStore({D1: [ja_post(1, JA_SRC_FACTORY)]})
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+    assert summary.failed == [] and gemini.count == 1
+    assert store.agg_posts(D1)[0]["translated_text"] == JP_LEFTOVERS[0]
+    # resummarize_post 의 기본값도 그대로
+    result, attempts, reason, _, _ = sb.resummarize_post(raw_post(2, JA_SRC_FACTORY), Counter())
+    assert (result["translated_text"], attempts, reason) == (JP_LEFTOVERS[0], 1, None)
+    # patch 도 같은 값을 통과시킨다
+    post = agg_post(3, JA_SRC_FACTORY, translated_text="삼성전자의 반도체 생산 라인")
+    plan = sb.plan_post_patches(post, [{"ymd": D1, "url": post_url(3), "field": "translated_text",
+                                        "old": "반도체", "new": "半導体"}])
+    assert plan.status == sb.PLAN_APPLY
+
+
+def test_restore_japanese_leftover_until_limit_keeps_text(tmp_path, gemini):
+    gemini.bad_when = lambda n, prompt: True
+    gemini.bad_value = JP_LEFTOVERS[1]
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SRC_FACTORY)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert gemini.count == 3                                                 # 처음 포함 3회
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes   # text 도 그대로
+    [failed] = summary.failed
+    assert (failed["url"], failed["reason"], failed["attempts"]) == (sj_url(1), "japanese_leftover", 3)
+    assert failed["rejected"] == {"translated_text": JP_LEFTOVERS[1]}
+    assert failed["japanese_leftover"] == {"translated_text": ["'拡張' (拡張합니다): 한자 2자 이상"]}
+    assert summary.exit_code == 1 and summary.dates[D1]["retries"] == 2
+
+
+def test_restore_japanese_leftover_then_clean_result_is_applied(tmp_path, gemini, caplog):
+    # 긴 원문: 첫 시도의 제목에만 일본어가 남아도 그 글 전체를 다시 요약한다
+    gemini.bad_when = lambda n, prompt: n == 2
+    gemini.bad_value = "北上駅 투자 확대"                 # 원문에 있는 한자어라 기존 검사(find_mixed_script)는 통과한다
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.exit_code == 0 and summary.failed == [] and gemini.count == 6
+    post = store.agg_posts(D1)[0]
+    assert post["text"] == JA_LONG and summary_of(post) == ("생성값 4", "생성값 5", "생성값 6")
+    assert summary.changed[0]["attempts"] == 2 and summary.dates[D1]["retries"] == 1
+    assert "일본어가 남은 결과" in caplog.text and "北上駅" in caplog.text
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_LONG
+
+
+def test_restore_kept_title_summary_are_not_checked_for_japanese(tmp_path, gemini):
+    # 원문 250자 미만: 다시 만든 번역만 검사하고, 유지하는 제목·요약에 일본어가 있어도 거르지 않는다
+    store = FakeRestoreStore({D1: [en_agg(1, title="半導体 제목", summary="キオクシア 요약")]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    post = store.agg_posts(D1)[0]
+    assert summary.exit_code == 0 and post["text"] == JA_SHORT and post["translated_text"] == "생성값 1"
+    assert (post["title"], post["summary"]) == ("半導体 제목", "キオクシア 요약")
+
+
+def test_check_only_source_restored_rejects_japanese_leftover_in_generated_fields():
+    long_before, short_before = en_agg(1), en_agg(2)
+    long_after = dict(long_before, text=JA_LONG, translated_text="새 번역", title="새 제목", summary="새 요약")
+    short_after = dict(short_before, text=JA_SHORT, translated_text="새 번역")
+    # 원문에 있는 낱말이라 기존 검사(find_mixed_script)는 통과하는 값
+    leftover = "키옥시아 이와테의 北上駅 에서 내리면 横手駅 까지 이어진다"
+    assert sb.find_mixed_script(leftover, JA_LONG) == []
+    for name in ("translated_text", "title", "summary"):
+        ok, reason = sb.check_only_source_restored([long_before], [dict(long_after, **{name: leftover})],
+                                                   {0: JA_LONG})
+        assert ok is False and "일본어가 남음" in reason
+    ok, reason = sb.check_only_source_restored([short_before], [dict(short_after, translated_text=leftover)],
+                                               {0: JA_SHORT})
+    assert ok is False and "일본어가 남음" in reason
+    # 괄호 병기는 통과
+    assert sb.check_only_source_restored(
+        [long_before], [dict(long_after, title="키옥시아(キオクシア) 투자")], {0: JA_LONG}) == (True, None)
+
+
+def test_restore_reused_values_with_japanese_leftover_are_not_reused(tmp_path, gemini, monkeypatch):
+    # 앞 일자 값 재사용도 같은 검사를 거친다: 검사를 건너뛴 값이 캐시에 들어가도 뒤 일자에서는 쓰지 않고 다시 요약한다
+    leftover = "키옥시아 이와테의 北上駅 에서 내린다"
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)], D2: [en_agg(1, EN_TRANSLATED)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+    real = sb.restore_post
+    calls = []
+
+    def first_unchecked(stored, src, stats):
+        calls.append(stored["url"])
+        if len(calls) == 1:
+            values = {"translated_text": leftover}
+            return sb.build_restored_post(stored, src, values), 1, None, None, None, values
+        return real(stored, src, stats)
+
+    monkeypatch.setattr(sb, "restore_post", first_unchecked)
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.verify_failed_dates == [D1]                       # 일자 전체 검사가 막는다
+    assert store.agg_posts(D1)[0]["text"] == EN_TRANSLATED
+    d2 = store.agg_posts(D2)[0]
+    assert (d2["text"], d2["translated_text"]) == (JA_SHORT, "생성값 1")    # 캐시 값을 쓰지 않고 다시 요약
+    assert len(calls) == 2 and not [item for item in summary.changed if item.get("reused")]
+
+
+def test_restore_japanese_leftover_failure_does_not_block_other_posts_in_date(tmp_path, gemini):
+    # (tester 추가) 일본어가 끝내 남은 글은 그 글만 실패로 남기고 text 도 그대로 둔다.
+    # 일자 전체 검사에 기대지 않고 글 단위에서 걸러야 같은 일자의 다른 글이 반영된다
+    gemini.bad_when = lambda n, prompt: "拡張" in prompt
+    gemini.bad_value = JP_LEFTOVERS[1]
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)]})
+    original = store.agg_posts(D1)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SRC_FACTORY), sj_raw(2, JA_SHORT)]})
+
+    summary = run_restore(store, source, execute=True)
+
+    assert summary.uploaded_dates == [D1] and summary.verify_failed_dates == []
+    posts = store.agg_posts(D1)
+    assert posts[0] == original[0]
+    assert (posts[1]["text"], posts[1]["translated_text"]) == (JA_SHORT, "생성값 4")
+    assert [(f["url"], f["reason"], f["attempts"]) for f in summary.failed] == [(sj_url(1), "japanese_leftover", 3)]
+    assert [p["text"] for p in store.user_posts(D1, SJ)] == [EN_TRANSLATED, JA_SHORT]
+    assert summary.dates[D1]["restored"] == 1 and summary.exit_code == 1
+
+
+# ------------------------------------------------------------------ restore-source: 사람이 검토한 값 (--reviewed-file)
+
+REV_SHORT = "키옥시아 이와테에 가려고 기타카미역에 내리면 거기서 기타카미선이 요코테역까지 뻗어 있다."
+REV_LONG = {"translated_text": "검토한 긴 번역입니다", "title": "검토한 제목", "summary": "검토한 요약입니다"}
+
+
+def reviewed_entry(post_id, **values):
+    entry = {"url": sj_url(post_id)}
+    entry.update(values)
+    return entry
+
+
+def write_reviewed(tmp_path, items, name="reviewed.json"):
+    path = tmp_path / name
+    path.write_text(items if isinstance(items, str) else json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    return str(path)
+
+
+def run_reviewed(store, source, items, **kwargs):
+    return run_restore(store, source, reviewed=sb.parse_reviewed(items), **kwargs)
+
+
+def reviewed_report(summary):
+    return summary.report_extra["reviewed"]
+
+
+def test_parse_reviewed_keeps_summary_fields_and_ignores_other_keys():
+    reviewed = sb.parse_reviewed([
+        {"url": sj_url(1), "translated_text": "번역", "note": "보ッシュ -> 보쉬", "confidence": 1},
+        {"url": sj_url(2), "translated_text": "번역 2", "title": "제목", "summary": "요약", "ymd": D1},
+    ])
+    assert reviewed == {sj_url(1): {"translated_text": "번역"},
+                        sj_url(2): {"translated_text": "번역 2", "title": "제목", "summary": "요약"}}
+    assert list(reviewed) == [sj_url(1), sj_url(2)]                     # 파일 순서
+
+
+@pytest.mark.parametrize("items", [
+    {"url": "https://x.com/a/status/1", "translated_text": "번역"},                  # 목록이 아님
+    [],                                                                          # 빈 목록
+    ["https://x.com/a/status/1"],                                                # 항목이 객체가 아님
+    [{"translated_text": "번역"}],                                                # url 없음
+    [{"url": "", "translated_text": "번역"}],                                     # url 이 빈 문자열
+    [{"url": 1, "translated_text": "번역"}],                                      # url 이 문자열이 아님
+    [{"url": "https://x.com/a/status/1"}],                                       # translated_text 없음
+    [{"url": "https://x.com/a/status/1", "translated_text": ""}],                # translated_text 가 빈 문자열
+    [{"url": "https://x.com/a/status/1", "translated_text": None}],              # 값이 문자열이 아님
+    [{"url": "https://x.com/a/status/1", "translated_text": "번역", "title": 3}],
+    [{"url": "https://x.com/a/status/1", "translated_text": "번역", "summary": None}],
+    [{"url": "https://x.com/a/status/1", "translated_text": "번역"},
+     {"url": "https://x.com/a/status/1", "translated_text": "다른 번역"}],          # 같은 url 이 두 번
+])
+def test_parse_reviewed_rejects_bad_format(items):
+    with pytest.raises(ValueError):
+        sb.parse_reviewed(items)
+
+
+@pytest.mark.parametrize("content", [
+    json.dumps({"url": "x", "translated_text": "번역"}),
+    json.dumps([]),
+    json.dumps([{"url": "https://x.com/a/status/1"}]),
+    json.dumps([{"url": "https://x.com/a/status/1", "translated_text": ""}]),
+    json.dumps([{"url": "https://x.com/a/status/1", "translated_text": "a"},
+                {"url": "https://x.com/a/status/1", "translated_text": "b"}]),
+    '[{"url": ',                                                                 # JSON 형식 오류
+    None,                                                                        # 파일 없음
+])
+def test_main_restore_source_rejects_bad_reviewed_file_before_gcs(tmp_path, gemini, content):
+    store = FakeRestoreStore({D1: [en_agg(1)]})
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+    path = str(tmp_path / "missing.json") if content is None else write_reviewed(tmp_path, content)
+    with pytest.raises(SystemExit) as exc:
+        sb.main(["restore-source", "--source-dir", root, "--reviewed-file", path, "--execute"], store=store)
+    assert exc.value.code == 2                                               # 다른 인자 오류와 같은 종료 코드
+    assert store.calls == [] and gemini.count == 0
+
+
+def test_reviewed_file_option_only_for_restore_source():
+    with pytest.raises(SystemExit):
+        sb.build_parser().parse_args(["resummarize", "--targets", "t.txt", "--reviewed-file", "r.json"])
+
+
+def test_restore_reviewed_short_post_writes_only_translated_text(tmp_path, gemini):
+    # 번역만 글: translated_text 만 쓰고, 파일의 title·summary 는 적용하지 않고 보고한다. Gemini 를 부르지 않는다
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    original = store.agg_posts(D1)[0]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+    items = [reviewed_entry(1, translated_text=REV_SHORT, title="검토 제목", summary="검토 요약", note="메모")]
+
+    summary = run_reviewed(store, source, items, execute=True)
+
+    assert gemini.count == 0 and summary.gemini_calls == 0 and summary.exit_code == 0
+    post = store.agg_posts(D1)[0]
+    assert post == dict(original, text=JA_SHORT, translated_text=REV_SHORT)
+    assert (post["title"], post["summary"]) == ("영어 제목 1", "영어 요약 1") and list(post) == list(original)
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_SHORT
+    agg_changed = [item for item in summary.changed if item["file"] == "summarized_posts_agg.json"]
+    assert [(c["url"], c["fields"], c["source"], c["attempts"]) for c in agg_changed] == [
+        (sj_url(1), ["translated_text"], "reviewed", 0)]
+    assert agg_changed[0]["unapplied_fields"] == ["title", "summary"]
+    item = next(i for i in summary.items if i["file"] == "summarized_posts_agg.json")
+    assert (item["source"], item["review_check"], item["result"]) == ("reviewed", "ok", "restored")
+    report = reviewed_report(summary)
+    assert report["unapplied_fields"] == [{"date": D1, "url": sj_url(1), "fields": ["title", "summary"]}]
+    assert report["totals"] == {"entries": 1, "target_urls": 1, "targets": 1, "check_ok": 1, "check_failed": 0,
+                                "restored": 1, "unapplied": 1, "unused": 0}
+    assert report["unused"] == []
+    assert "note" not in json.dumps(summary.changed, ensure_ascii=False)
+
+
+def test_restore_reviewed_long_post_writes_three_fields(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    original = store.agg_posts(D1)[0]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, **REV_LONG)], execute=True)
+
+    assert gemini.count == 0 and summary.exit_code == 0
+    post = store.agg_posts(D1)[0]
+    assert post == dict(original, text=JA_LONG, **REV_LONG)
+    assert list(post) == list(original) + ["title", "summary"]           # 없던 키는 기존 키 뒤에
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_LONG
+    [changed] = [c for c in summary.changed if c["file"] == "summarized_posts_agg.json"]
+    assert changed["fields"] == ["translated_text", "title", "summary"] and "unapplied_fields" not in changed
+    assert reviewed_report(summary)["unapplied_fields"] == []
+
+
+@pytest.mark.parametrize("missing", ["title", "summary"])
+def test_restore_reviewed_long_post_incomplete_is_failed(tmp_path, gemini, missing):
+    store = FakeRestoreStore({D1: [en_agg(1)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+    values = {key: value for key, value in REV_LONG.items() if key != missing}
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, **values)], execute=True)
+
+    assert gemini.count == 0                                               # Gemini 로 대신 만들지 않는다
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    [failed] = summary.failed
+    assert (failed["url"], failed["reason"], failed["source"], failed["attempts"]) == \
+           (sj_url(1), "reviewed_incomplete", "reviewed", 0)
+    assert failed["missing_fields"] == [missing]
+    assert summary.exit_code == 1 and summary.dates[D1]["result"] == "no_change"
+    assert ops_count(store, "upload_agg") == 0 and ops_count(store, "upload_user_posts") == 0
+
+
+JA_FACTORY_SHORT = "半導体の生産ラインを拡張する計画です。キオクシアは北上工場に投資する。"
+
+
+@pytest.mark.parametrize("source_text, values, reason, detail_key", [
+    (JA_SHORT, {"translated_text": JA_RESULT}, "non_korean", "non_korean"),
+    (JA_SHORT, {"translated_text": "보ッシュ의 투자가 이어진다"}, "mixed_script", "mixed_script"),
+    (JA_SHORT, {"translated_text": "자본主义 경제가 이어진다"}, "mixed_script", "mixed_script"),
+    (JA_FACTORY_SHORT, {"translated_text": "삼성전자의 半導体 생산 라인이 확장됩니다"}, "japanese_leftover", "japanese_leftover"),
+    (JA_LONG, dict(REV_LONG, title="北上駅の投資計画"), "non_korean", "non_korean"),
+])
+def test_restore_reviewed_quality_failure_is_not_retried(tmp_path, gemini, source_text, values, reason, detail_key):
+    stored_text = EN_TRANSLATED_LONG if len(source_text) >= 250 else EN_TRANSLATED
+    store = FakeRestoreStore({D1: [en_agg(1, stored_text), en_agg(2, EN_TRANSLATED)]},
+                             {(D1, SJ): [sj_raw(1, stored_text), sj_raw(2, EN_TRANSLATED)]})
+    original = store.agg_posts(D1)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, source_text), sj_raw(2, JA_SHORT)]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, **values)], execute=True)
+
+    assert gemini.count == 1                                                # 검토 파일에 없는 2 만 Gemini 로
+    posts = store.agg_posts(D1)
+    assert posts[0] == original[0]                                          # text 도 그대로
+    assert (posts[1]["text"], posts[1]["translated_text"]) == (JA_SHORT, "생성값 1")
+    assert [p["text"] for p in store.user_posts(D1, SJ)] == [stored_text, JA_SHORT]
+    [failed] = summary.failed
+    assert (failed["url"], failed["reason"], failed["attempts"], failed["source"]) == (sj_url(1), reason, 0, "reviewed")
+    assert failed["rejected"] == values and failed[detail_key]
+    assert summary.dates[D1]["retries"] == 0 and summary.exit_code == 1
+    item = next(i for i in summary.items if i["url"] == sj_url(1) and i["file"] == "summarized_posts_agg.json")
+    assert (item["review_check"], item["result"]) == (reason, "failed")
+    [check] = [c for c in reviewed_report(summary)["checks"] if c["url"] == sj_url(1)]
+    assert check["check"] == reason and check[detail_key] and check["result"] == "failed"
+    waiting = [i for i in summary.items if i["class"] == "waiting_agg"]
+    assert [(i["file"], i["url"]) for i in waiting] == [(f"{SJ}_posts.json", sj_url(1))]
+
+
+@pytest.mark.parametrize("value", ["영어에서 옮긴 번역 1", "   "])
+def test_restore_reviewed_post_level_check_failure(tmp_path, gemini, value):
+    # 저장된 번역과 같은 값, 공백뿐인 값은 반영 전 검사(check_only_source_restored)에 걸린다
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, translated_text=value)], execute=True)
+
+    assert gemini.count == 0
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    [failed] = summary.failed
+    assert failed["reason"] == "check_failed" and failed["detail"] and failed["source"] == "reviewed"
+
+
+def test_restore_reviewed_check_cannot_be_bypassed(tmp_path, gemini, monkeypatch):
+    # 글 단위 검사를 통과하더라도 일자 전체 검사(check_only_source_restored)는 그대로 거친다
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), long_post(2)]})
+    agg_bytes = store.agg_bytes(D1)
+    real = sb.check_only_source_restored
+    seen = []
+
+    def reject_date_level(original, updated, changed):
+        seen.append(len(original))
+        if len(original) > 1:
+            return False, "test"
+        return real(original, updated, changed)
+
+    monkeypatch.setattr(sb, "check_only_source_restored", reject_date_level)
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, translated_text=REV_SHORT)], execute=True)
+
+    assert 1 in seen and 2 in seen
+    assert summary.verify_failed_dates == [D1] and store.agg_bytes(D1) == agg_bytes
+
+
+def test_restore_reviewed_same_post_in_two_date_folders(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1)], D2: [en_agg(1)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)], (D2, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+
+    preview = run_reviewed(store, source, [reviewed_entry(1, **REV_LONG)])
+    assert preview.dates[D1]["expected_calls"] == preview.dates[D2]["expected_calls"] == 0
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, **REV_LONG)], execute=True)
+
+    assert gemini.count == 0 and summary.exit_code == 0 and summary.uploaded_dates == [D1, D2]
+    for ymd in (D1, D2):
+        post = store.agg_posts(ymd)[0]
+        assert post["text"] == JA_LONG and summary_of(post) == tuple(REV_LONG.values())
+        assert store.user_posts(ymd, SJ)[0]["text"] == JA_LONG
+    assert reviewed_report(summary)["totals"]["targets"] == 2
+    assert reviewed_report(summary)["totals"]["target_urls"] == 1
+    assert not [c for c in summary.changed if c.get("reused")]
+
+
+def test_restore_reviewed_values_not_used_for_non_targets(tmp_path, gemini):
+    """
+    1: 이미 원문 (번역을 덮어쓰지 않음), 2: 공백류만 다름, 3: 원문에 가나 없음(건너뜀), 4: 입력 폴더에 없음,
+    5: 입력 폴더에는 있지만 범위 안 누적 파일에 없음(사용자별 파일에만), 6: 범위 밖 일자에만 있음, 7: 다른 계정(--usernames 밖)
+    """
+    store = FakeRestoreStore({D1: [en_agg(1, JA_SHORT), en_agg(2, JA_SHORT + "\n"), en_agg(3)],
+                              D3: [en_agg(6, EN_TRANSLATED)]},
+                             {(D1, SJ): [sj_raw(5, EN_TRANSLATED)]})
+    agg_bytes = store.agg_bytes(D1)
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_SHORT), sj_raw(3, EN_TRANSLATED + " x"),
+                                              sj_raw(5, JA_SHORT), sj_raw(6, JA_SHORT)],
+                                   (D1, MEMS): [raw_post(7, JA_SHORT, MEMS)]})
+    source = sb.load_source_dir(root, (SJ,))
+    items = [reviewed_entry(n, translated_text=f"검토한 번역 {n}") for n in (1, 2, 3, 4, 5, 6)]
+    items.append({"url": post_url(7, MEMS), "translated_text": "검토한 번역 7"})
+
+    summary = run_reviewed(store, source, items, execute=True, end_ymd=D2)
+
+    assert gemini.count == 0 and summary.changed == [c for c in summary.changed if c["file"] == f"{SJ}_posts.json"]
+    assert store.agg_bytes(D1) == agg_bytes                                 # 이미 원문인 글의 번역도 그대로
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_SHORT                  # 사용자별 파일은 기존 규칙 그대로
+    unused = {(u["url"], u["reason"]) for u in reviewed_report(summary)["unused"]}
+    assert unused == {(sj_url(1), "already_source"), (sj_url(2), "whitespace_only"), (sj_url(3), "no_kana"),
+                      (sj_url(4), "not_in_source"), (sj_url(5), "not_found_in_agg"), (sj_url(6), "not_found_in_agg"),
+                      (post_url(7, MEMS), "not_in_source")}
+    assert reviewed_report(summary)["totals"]["unused"] == 7
+    assert reviewed_report(summary)["totals"]["targets"] == 0
+    assert not [i for i in summary.items if i.get("source")]
+
+
+def test_restore_reviewed_and_gemini_in_one_run(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED), en_agg(3)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_SHORT + "二"), sj_raw(3, JA_LONG)]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(2, translated_text=REV_SHORT)], execute=True)
+
+    assert summary.exit_code == 0 and gemini.count == 1 + 3 and summary.gemini_calls == 4
+    posts = store.agg_posts(D1)
+    assert [p["translated_text"] for p in posts] == ["생성값 1", REV_SHORT, "생성값 2"]
+    sources = {c["url"]: c.get("source") for c in summary.changed if c["file"] == "summarized_posts_agg.json"}
+    assert sources == {sj_url(1): None, sj_url(2): "reviewed", sj_url(3): None}
+    assert [p["text"] for p in store.user_posts(D1, SJ)] == [JA_SHORT, JA_SHORT + "二"]
+
+
+def test_restore_reviewed_preview_checks_without_writes(tmp_path, gemini):
+    # 1: 검토 값 통과(번역만, title 은 적용하지 않음), 2: 검토 값이 검사에 걸림, 3: Gemini 대상, 4: 쓰지 않는 검토 값(이미 원문)
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED), en_agg(3), en_agg(4, JA_SHORT)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED), sj_raw(2, EN_TRANSLATED)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_SHORT + "二"), sj_raw(3, JA_LONG),
+                                               sj_raw(4, JA_SHORT)]})
+    items = [reviewed_entry(1, translated_text=REV_SHORT, title="검토 제목"),
+             reviewed_entry(2, translated_text="보ッシュ의 투자"),
+             reviewed_entry(4, translated_text="검토한 번역 4")]
+
+    summary = run_reviewed(store, source, items)
+
+    assert gemini.count == 0 and summary.gemini_calls == 0
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    assert ops_count(store, "backup_agg") == ops_count(store, "upload_agg") == 0
+    assert ops_count(store, "upload_user_posts") == 0
+    row = summary.dates[D1]
+    assert row["expected_calls"] == 3 and row["result"] == "preview"        # 검토 값을 쓰는 글은 세지 않는다
+    assert row["user_targets"] == 1 and row["user_waiting_agg"] == 1        # 검사에 걸릴 2 는 사용자별 파일도 그대로
+    assert summary.failed == [] and summary.exit_code == 0                  # 미리보기는 종료 코드에 반영하지 않음
+    report = reviewed_report(summary)
+    checks = {c["url"]: c for c in report["checks"]}
+    assert checks[sj_url(1)]["check"] == "ok" and "result" not in checks[sj_url(1)]
+    assert checks[sj_url(2)]["check"] == "mixed_script" and checks[sj_url(2)]["mixed_script"]
+    assert report["unapplied_fields"] == [{"date": D1, "url": sj_url(1), "fields": ["title"]}]
+    assert report["unused"] == [{"url": sj_url(4), "reason": "already_source", "dates": [D1]}]
+    assert report["totals"] == {"entries": 3, "target_urls": 2, "targets": 2, "check_ok": 1, "check_failed": 1,
+                                "restored": 0, "unapplied": 1, "unused": 1}
+
+
+def test_restore_reviewed_failure_does_not_count_toward_stop_rules(tmp_path, gemini, monkeypatch):
+    # 검토 값이 걸린 것은 Gemini 실패가 아니므로 연속 실패 수·쿨다운 중단에 넣지 않는다
+    monkeypatch.setattr(sb, "MAX_CONSECUTIVE_FAILURES", 1)
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED), en_agg(2, EN_TRANSLATED)]})
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT), sj_raw(2, JA_SHORT + "二")]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, translated_text=JA_RESULT)], execute=True)
+
+    assert summary.stop_reason is None and gemini.count == 1
+    assert store.agg_posts(D1)[1]["text"] == JA_SHORT + "二"
+
+
+def test_restore_without_reviewed_has_no_reviewed_report(tmp_path, gemini):
+    store, source = basic_case(tmp_path)
+    summary = run_restore(store, source, execute=True)
+    assert "reviewed" not in summary.report_extra
+    assert not [i for i in summary.items if "source" in i or "review_check" in i]
+    assert not [c for c in summary.changed if "source" in c]
+
+
+def test_main_restore_source_with_reviewed_file_report(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1), en_agg(2, EN_TRANSLATED)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED_LONG)]})
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG), sj_raw(2, JA_SHORT)]})
+    path = write_reviewed(tmp_path, [reviewed_entry(1, **REV_LONG), reviewed_entry(9, translated_text="없는 글")])
+
+    assert sb.main(["restore-source", "--source-dir", root, "--reviewed-file", path, "--execute"], store=store) == 0
+
+    assert gemini.count == 1                                                # 2 만 Gemini 로
+    assert summary_of(store.agg_posts(D1)[0]) == tuple(REV_LONG.values())
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "restore-source")
+    report = reports[0]
+    assert report["reviewed_file"] == path
+    assert report["reviewed"]["totals"]["restored"] == 1
+    assert report["reviewed"]["unused"] == [{"url": sj_url(9), "reason": "not_in_source"}]
+    assert [(i["url"], i["source"]) for i in report["items"] if i.get("source")] == [(sj_url(1), "reviewed")]
+    assert [c["source"] for c in report["changed"] if c.get("source")] == ["reviewed"]
+
+
+def test_main_restore_source_without_reviewed_file_report_keys(tmp_path, gemini):
+    store = FakeRestoreStore({D1: [en_agg(1)]})
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+    assert sb.main(["restore-source", "--source-dir", root], store=store) == 0
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "restore-source")
+    assert "reviewed_file" not in reports[0] and "reviewed" not in reports[0]
+
+
+# ------------------------------------------------------------------ restore-source 검토 값: 검증 보강
+
+@pytest.mark.parametrize("items", [
+    5,                                                   # 최상위가 수 (목록이 아님)
+    True,                                                # 최상위가 참/거짓
+    [5],                                                 # 항목이 수
+    [None],                                              # 항목이 null
+    [["https://x.com/a/status/1", "번역"]],               # 항목이 목록
+])
+def test_parse_reviewed_rejects_non_container_values_with_value_error(items):
+    # 목록·객체 검사가 없으면 TypeError 가 나 main 이 인자 오류(종료 코드 2)로 거부하지 못하고 예외로 끝난다
+    with pytest.raises(ValueError):
+        sb.parse_reviewed(items)
+
+
+@pytest.mark.parametrize("content", ["5", "[5]", "[null]", '"https://x.com/a/status/1"'])
+def test_main_restore_source_rejects_non_container_reviewed_file(tmp_path, gemini, content):
+    store = FakeRestoreStore({D1: [en_agg(1)]})
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+    path = write_reviewed(tmp_path, content)
+    with pytest.raises(SystemExit) as exc:
+        sb.main(["restore-source", "--source-dir", root, "--reviewed-file", path, "--execute"], store=store)
+    assert exc.value.code == 2
+    assert store.calls == [] and gemini.count == 0
+
+
+def test_main_restore_source_rejects_empty_reviewed_file_path(tmp_path, gemini):
+    # 셸 변수가 비어 --reviewed-file "" 가 되면 옵션을 무시하고 Gemini 로 처리하지 않고 인자 오류로 거부한다
+    store = FakeRestoreStore({D1: [en_agg(1)]})
+    before = store.agg_bytes(D1)
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+    with pytest.raises(SystemExit) as exc:
+        sb.main(["restore-source", "--source-dir", root, "--reviewed-file", "", "--execute"], store=store)
+    assert exc.value.code == 2
+    assert store.calls == [] and gemini.count == 0
+    assert store.agg_bytes(D1) == before
+
+
+def test_main_restore_source_rejects_empty_reviewed_file_path_in_preview(tmp_path, gemini, capsys):
+    # --execute 없이(미리보기)도 빈 경로는 무시하지 않고 인자 오류로 거부한다. 저장소·Gemini 호출 0, 오류 문구에 옵션 이름
+    store = FakeRestoreStore({D1: [en_agg(1)]})
+    before = store.agg_bytes(D1)
+    root = write_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_LONG)]})
+    with pytest.raises(SystemExit) as exc:
+        sb.main(["restore-source", "--source-dir", root, "--reviewed-file", ""], store=store)
+    assert exc.value.code == 2
+    assert "검토 값 파일을 읽지 못했습니다" in capsys.readouterr().err
+    assert store.calls == [] and gemini.count == 0
+    assert store.agg_bytes(D1) == before
+
+
+def test_restore_reviewed_two_folders_keep_each_folders_other_values(tmp_path, gemini):
+    # 두 일자 폴더의 사본은 그 폴더의 글로 따로 만든다. 앞 폴더에서 만든 글을 뒤 폴더에 그대로 넣지 않는다
+    d2_image = ["https://pbs.twimg.com/media/d2.jpg"]
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)], D2: [dict(en_agg(1, EN_TRANSLATED), image_urls=d2_image)]},
+                             {(D1, SJ): [sj_raw(1, EN_TRANSLATED)], (D2, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    before = {ymd: store.agg_posts(ymd)[0] for ymd in (D1, D2)}
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+
+    summary = run_reviewed(store, source, [reviewed_entry(1, translated_text=REV_SHORT)], execute=True)
+
+    assert gemini.count == 0 and summary.exit_code == 0 and summary.uploaded_dates == [D1, D2]
+    for ymd in (D1, D2):
+        assert store.agg_posts(ymd)[0] == dict(before[ymd], text=JA_SHORT, translated_text=REV_SHORT)
+    assert store.agg_posts(D2)[0]["image_urls"] == d2_image and store.agg_posts(D1)[0]["image_urls"] == []
+    checks = reviewed_report(summary)["checks"]
+    assert [(c["date"], c["check"], c["result"]) for c in checks] == [(D1, "ok", "restored"), (D2, "ok", "restored")]
+
+
+@pytest.mark.parametrize("failing", [D1, D2])
+def test_restore_reviewed_failure_in_one_folder_does_not_use_gemini_in_other(tmp_path, gemini, failing):
+    # 한 폴더의 사본만 검사에 걸리면(저장된 번역이 검토 값과 같음) 그 폴더만 실패로 남긴다.
+    # 다른 폴더는 같은 검토 값을 쓰고, 걸린 폴더도 Gemini 로 대신 만들지 않는다. 사용자별 파일은 걸린 폴더만 그대로
+    passing = D2 if failing == D1 else D1
+    aggs = {passing: [en_agg(1, EN_TRANSLATED)], failing: [en_agg(1, EN_TRANSLATED, translated_text=REV_SHORT)]}
+    store = FakeRestoreStore(aggs, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)], (D2, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    failing_agg, failing_user = store.agg_bytes(failing), store.user_files[(failing, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+    # 번역만 글: 파일의 title·summary 는 적용하지 않으므로 저장된 글에 없던 키도 생기지 않는다
+    items = [reviewed_entry(1, translated_text=REV_SHORT, title="검토 제목", summary="검토 요약")]
+
+    summary = run_reviewed(store, source, items, execute=True)
+
+    assert gemini.count == 0 and summary.gemini_calls == 0
+    assert store.agg_bytes(failing) == failing_agg and store.user_files[(failing, SJ)] == failing_user
+    post = store.agg_posts(passing)[0]
+    assert (post["text"], post["translated_text"]) == (JA_SHORT, REV_SHORT)
+    assert "title" not in post and "summary" not in post
+    assert store.user_posts(passing, SJ)[0]["text"] == JA_SHORT
+    [failed] = summary.failed
+    assert (failed["date"], failed["reason"], failed["source"], failed["attempts"]) == (failing, "check_failed", "reviewed", 0)
+    assert summary.exit_code == 1 and summary.stop_reason is None
+    checks = {c["date"]: c for c in reviewed_report(summary)["checks"]}
+    assert (checks[passing]["check"], checks[passing]["result"]) == ("ok", "restored")
+    assert (checks[failing]["check"], checks[failing]["result"]) == ("check_failed", "failed")
+    waiting = [(i["date"], i["file"]) for i in summary.items if i["class"] == "waiting_agg"]
+    assert waiting == [(failing, f"{SJ}_posts.json")]
+
+
+def test_restore_reviewed_agg_conflict_keeps_user_file_then_rerun(tmp_path, gemini):
+    # 검토 값을 쓴 누적 파일을 올리지 못하면 사용자별 파일도 그대로 둔다. 다시 실행하면 함께 처리되고, 그다음은 쓰지 않는다
+    store = FakeRestoreStore({D1: [en_agg(1, EN_TRANSLATED)]}, {(D1, SJ): [sj_raw(1, EN_TRANSLATED)]})
+    agg_bytes, user_bytes = store.agg_bytes(D1), store.user_files[(D1, SJ)]
+    source = load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_SHORT)]})
+    items = [reviewed_entry(1, translated_text=REV_SHORT)]
+    store.conflict_dates.add(D1)
+
+    first = run_reviewed(store, source, items, execute=True)
+
+    assert gemini.count == 0 and first.conflict_dates == [D1] and first.exit_code == 1
+    assert store.agg_bytes(D1) == agg_bytes and store.user_files[(D1, SJ)] == user_bytes
+    assert ops_count(store, "upload_user_posts") == 0
+    [check] = reviewed_report(first)["checks"]
+    assert (check["check"], check["result"]) == ("ok", "not_uploaded")
+    assert reviewed_report(first)["totals"]["restored"] == 0
+
+    store.conflict_dates.clear()
+    second = run_reviewed(store, source, items, execute=True)
+
+    assert second.exit_code == 0 and gemini.count == 0
+    assert store.agg_posts(D1)[0]["translated_text"] == REV_SHORT
+    assert store.user_posts(D1, SJ)[0]["text"] == JA_SHORT
+    assert reviewed_report(second)["totals"]["restored"] == 1
+
+    uploads = ops_count(store, "upload_agg") + ops_count(store, "upload_user_posts")
+    third = run_reviewed(store, source, items, execute=True)
+
+    assert ops_count(store, "upload_agg") + ops_count(store, "upload_user_posts") == uploads   # 쓰기 0
+    assert third.exit_code == 0 and gemini.count == 0
+    assert reviewed_report(third)["unused"] == [{"url": sj_url(1), "reason": "already_source", "dates": [D1]}]
+
+
+# ------------------------------------------------------------------ config.json 부재 시 지연 초기화 동작
+
+def test_main_non_gemini_commands_and_preview_succeed_without_config_json(tmp_path, monkeypatch):
+    """config.json 이 없고 client 가 None 이어도 fix-korean --execute, patch --execute, summarize 미리보기는 exit_code 0 으로 완료된다."""
+    no_config_home = tmp_path / "no_config_home"
+    no_config_home.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(no_config_home))
+
+    # 1) fix-korean --execute
+    ko_store = FakeStore({D1: [agg_post(1, KO, translated_text="이미 한국어입니다.")]})
+    assert sb.main(["fix-korean", "--execute"], store=ko_store) == 0
+    assert ko_store.agg_posts(D1)[0]["translated_text"] == ""
+    assert len(ko_store.ops("upload_agg", D1)) == 1
+
+    # 2) patch --execute
+    patch_store = FakeStore({D1: [broken_post(1)]})
+    patches_path = write_patches(tmp_path, fix_all(D1, 1))
+    assert sb.main(["patch", "--patches", patches_path, "--execute"], store=patch_store) == 0
+    assert len(patch_store.ops("upload_agg", D1)) == 1
+
+    # 3) summarize 미리보기 (--execute 없음)
+    preview_store = FakeStore({D1: []}, {(D1, KAKA): [raw_post(10, EN, KAKA)]})
+    assert sb.main(["summarize", "--usernames", KAKA], store=preview_store) == 0
+    assert preview_store.ops("upload_agg") == []
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    assert reports[-1]["exit_code"] == 0 and reports[-1]["totals"]["expected_calls"] == 1
+
+
+def test_main_summarize_execute_fails_with_gemini_config_error_without_config_json(tmp_path, monkeypatch, caplog):
+    """config.json 이 없을 때 summarize --execute 는 GeminiConfigError 로 즉시 중단되며 GCS 업로드 없이 보고서에 exception 을 남긴다."""
+    no_config_home = tmp_path / "no_config_home"
+    no_config_home.mkdir()
+    monkeypatch.setattr(tweet_summarizer, "client", None)
+    monkeypatch.setattr(tweet_summarizer, "pjt_home_path", str(no_config_home))
+
+    store = FakeStore({D1: [long_post(1, user="other")]}, {(D1, KAKA): [raw_post(10, EN, KAKA)]})
+    before = store.agg_bytes(D1)
+    caplog.set_level("ERROR", logger=sb.logger.name)
+
+    exit_code = sb.main(["summarize", "--execute", "--usernames", KAKA], store=store)
+
+    assert exit_code == 1
+    assert store.ops("upload_agg") == []
+    assert store.agg_bytes(D1) == before
+    _, reports = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    assert len(reports) == 1
+    assert reports[0]["exit_code"] == 1 and reports[0]["stop_reason"] == "exception"
+    assert any(
+        r.exc_info is not None and isinstance(r.exc_info[1], GeminiConfigError)
+        for r in caplog.records
+    )

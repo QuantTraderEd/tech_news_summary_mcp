@@ -3,7 +3,7 @@
 
 GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)에서 image_urls 키가 없는 게시글을 찾아,
 X 의 공개 임베드 응답(https://cdn.syndication.twimg.com/tweet-result)으로 첨부 사진 URL 을 조회해 채웁니다.
-개발 계획서: doc/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md
+개발 계획서: doc/plans/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md
 
 명령
   inventory : 대상 파악 (읽기 전용, 조회 없음). run 이 끝난 뒤 다시 실행하면 검증에 쓴다

@@ -1,6 +1,8 @@
 import os
+import sys
 import site
 import logging
+import subprocess
 import pytest
 
 from unittest.mock import patch
@@ -9,11 +11,6 @@ src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
-
-# src.main 은 import 시점에 tweet_summarizer 를 불러오고, tweet_summarizer 는 config.json 이 없으면 sys.exit(1) 한다.
-# (tests/test_tweet_summarizer.py 와 같은 방식으로 config.json 이 없으면 모듈 전체를 건너뛴다)
-if not os.path.exists(os.path.join(pjt_home_path, 'config.json')):
-    pytest.skip("config.json 이 없어 src.main 을 import 할 수 없습니다.", allow_module_level=True)
 
 from src import main as app_main
 
@@ -218,3 +215,57 @@ def test_rerun_end_to_end_nothing_in_gcs_does_not_touch_stale_local_files(rerun_
     assert gemini_calls == []
     assert gcs.store == {}
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_import_src_main_has_no_config_or_client_side_effects():
+    """새 프로세스에서 config.json 열기와 genai.Client 생성을 막아도 src.main import 가 성공한다(gunicorn --preload 무부작용)."""
+    script = """
+import builtins
+import io
+import os
+import pathlib
+from google import genai
+
+_real_open = builtins.open
+_real_io_open = io.open
+_real_path_open = pathlib.Path.open
+
+def _check_not_config_json(file):
+    try:
+        path = os.fsdecode(file)
+    except TypeError:
+        path = str(file)
+    if "config.json" in path:
+        raise AssertionError(f"import 시점에 config.json 을 열었습니다: {path}")
+
+def _guard_open(file, *args, **kwargs):
+    _check_not_config_json(file)
+    return _real_open(file, *args, **kwargs)
+
+def _guard_io_open(file, *args, **kwargs):
+    _check_not_config_json(file)
+    return _real_io_open(file, *args, **kwargs)
+
+def _guard_path_open(self, *args, **kwargs):
+    _check_not_config_json(self)
+    return _real_path_open(self, *args, **kwargs)
+
+def _guard_client(*args, **kwargs):
+    raise AssertionError("import 시점에 genai.Client 를 생성했습니다.")
+
+builtins.open = _guard_open
+io.open = _guard_io_open
+pathlib.Path.open = _guard_path_open
+genai.Client = _guard_client
+
+import src.main as m
+assert m.news_summarizer.client is None
+assert m.tweet_summarizer.client is None
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=pjt_home_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
