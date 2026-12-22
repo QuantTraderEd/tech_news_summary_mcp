@@ -1527,7 +1527,7 @@ def test_resummarize_after_fix_korean_keeps_first_backup(gemini):
 
 
 def test_resummarize_retries_non_korean_result_then_applies(gemini):
-    # 긴 글에서 제목만 한국어가 아니어도 그 글 전체를 다시 요약한다
+    # 긴 글에서 제목만 한국어가 아니면 제목만 다시 요청하고, 통과한 번역·요약은 그대로 쓴다
     gemini.bad_when = lambda n, prompt: n == 2
     gemini.bad_value = JA_RESULT
     store = FakeStore({D1: [ja_post(1, JA_LONG)]})
@@ -1535,9 +1535,9 @@ def test_resummarize_retries_non_korean_result_then_applies(gemini):
     summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
 
     assert summary.exit_code == 0 and summary.failed == []
-    assert gemini.count == 6 and summary.gemini_calls == 6
+    assert gemini.count == 4 and summary.gemini_calls == 4
     post = store.agg_posts(D1)[0]
-    assert (post["translated_text"], post["title"], post["summary"]) == ("생성값 4", "생성값 5", "생성값 6")
+    assert (post["translated_text"], post["title"], post["summary"]) == ("생성값 1", "생성값 4", "생성값 3")
     assert summary.changed[0]["attempts"] == 2
     assert summary.dates[D1]["retries"] == 1
 
@@ -3810,13 +3810,16 @@ def test_japanese_check_is_opt_in_and_other_commands_are_unchanged():
 
 
 def test_resummarize_and_patch_still_accept_japanese_leftover(tmp_path, gemini):
-    # 기존 명령의 결과가 그대로인지: resummarize 는 원문에 있는 한자어가 남은 결과를 지금처럼 받아들인다
+    # resummarize 는 원문에 있는 한자어가 남은 결과를 지금처럼 받아들인다. (용어 목록에 있는 낱말만 고친다)
     gemini.bad_when = lambda n, prompt: True
+    for value, stored in ((JP_LEFTOVERS[1], JP_LEFTOVERS[1]),
+                          (JP_LEFTOVERS[0], "삼성전자의 반도체 생산 라인이 확장됩니다")):
+        gemini.bad_value, calls = value, gemini.count
+        store = FakeStore({D1: [ja_post(1, "ラインを拡張します。" + JA_SRC_FACTORY)]})
+        summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+        assert summary.failed == [] and gemini.count - calls == 1
+        assert store.agg_posts(D1)[0]["translated_text"] == stored
     gemini.bad_value = JP_LEFTOVERS[0]
-    store = FakeStore({D1: [ja_post(1, JA_SRC_FACTORY)]})
-    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
-    assert summary.failed == [] and gemini.count == 1
-    assert store.agg_posts(D1)[0]["translated_text"] == JP_LEFTOVERS[0]
     # resummarize_post 의 기본값도 그대로
     result, attempts, reason, _, _ = sb.resummarize_post(raw_post(2, JA_SRC_FACTORY), Counter())
     assert (result["translated_text"], attempts, reason) == (JP_LEFTOVERS[0], 1, None)
@@ -4483,3 +4486,302 @@ def test_main_summarize_execute_fails_with_gemini_config_error_without_config_js
         r.exc_info is not None and isinstance(r.exc_info[1], GeminiConfigError)
         for r in caplog.records
     )
+
+
+# ==================================================================
+# 용어 자동 교정과 품질 검사 (summarize, resummarize)
+# ==================================================================
+
+SEMI = "semi_journal_jp"
+JA_TERMS = "Rapidus（ラピダス）とキオクシアは、京セラのセラミックとデータセンター向けのメモリーを使う。ブロードコムも参加。"   # 15~249자
+JA_TERMS_LONG = JA_TERMS * 5                                                                              # 250자 이상
+HEADER_LEFT = "【TDK、太陽誘電異例の協業 AI特需가 흔드는 전자부품업계】"
+HEADER_LEFT_POST = HEADER_LEFT + "\n\nTDK가 다른 회사와 협업에 나섰다. 전자부품 수요가 크게 늘고 있다."      # 전체로는 한국어
+
+
+def answers(gemini, *values):
+    """Gemini 응답을 호출 순서대로 정한다. 정한 것보다 더 부르면 FakeGemini 의 기본값("생성값 n")"""
+    def pick(n, prompt):
+        if n > len(values):
+            return False
+        gemini.bad_value = values[n - 1]
+        return True
+    gemini.bad_when = pick
+
+
+def semi_store(text=JA_TERMS, count=1):
+    return FakeStore({D1: [long_post(900, user="other")]},
+                     {(D1, SEMI): [raw_post(i, text, SEMI) for i in range(1, count + 1)]})
+
+
+@pytest.mark.parametrize("value, flagged", [
+    (HEADER_LEFT + "\n\nTDK가 협업에 나섰다.", ["'の'"]),
+    ("\"AlN은 세계 최초로 반도체화에 성공한,いわば(말하자면) NTT발 반도체다\"라고 한다", ["'い'"]),
+    ("“성공한 いわば NTT발”", ["'い'"]),
+    ("‘키옥시아의 メモリ 사업’", ["'メ'"]),
+    ("「공장을 する」 『공장을 する』", ["'す'", "'す'"]),
+    ("[르네사스, 반도체の 설계]", ["'の'"]),
+    ("【キオクシア、AIメモリーで韓国勢の代替狙う】\n키옥시아는 26일", ["【キオクシア"]),        # 줄 처음의 머리글 전체가 일본어
+    ("첫 줄\n  【半導体増産】 둘째 줄", ["【半導体増産】"]),
+    ("[キオクシア(키옥시아)] 투자", ["["]),
+    ("【키옥시아 “메모리の 증산”】", ["'の'"]),                                                # 안쪽 인용은 한 번만
+])
+def test_find_untranslated_quote_flags_leftover_japanese(value, flagged):
+    findings = sb.find_untranslated_quote(value, JA_TERMS)
+    assert len(findings) == len(flagged), findings
+    assert all(finding.startswith(head) for finding, head in zip(findings, flagged)), findings
+
+
+@pytest.mark.parametrize("value", [
+    "'原'은 'はる'로 읽는다", "지명은 “はる”, 「はる」, 【はる】라고 쓴다",                       # 한글이 없는 인용
+    "【키옥시아(キオクシア), 증산】", "“키옥시아（キオクシア）가 증산”",                          # 안쪽 괄호의 병기
+    "【키옥시아 'キオクシア' 증산】", "「『はる』라고 읽는다」",                                   # 안쪽의 다른 인용
+    "【삼성・SK, 증산ー투자】",                                                                  # 가운뎃점·줄표로 쓴 기호
+    "“자세한 내용 #キオクシア @キオクシア https://a.jp/キオクシア 참고”",
+    "Moore's 법칙은 'はる'라고 읽는 'なつ'와 다르다",                                             # 영어 소유격은 따옴표가 아니다
+    "본문 중간의 【半導体】 표기", "【NVIDIA GTC 2026】", "【키옥시아, 太陽誘電와 협력】",
+    "키옥시아가 메모리를 증산한다", "", None,
+])
+def test_find_untranslated_quote_allows_normal_text(value):
+    assert sb.find_untranslated_quote(value, JA_TERMS) == []
+
+
+def test_find_untranslated_quote_chinese_header_needs_japanese_source():
+    # 한자만 있는 머리글은 원문이 일본어일 때만 본다 (중국어 계정의 글이 다시 요청되지 않도록)
+    assert sb.find_untranslated_quote("【半導体増産】 소식", "【半導体増産】中国企業在擴產") == []
+    assert len(sb.find_untranslated_quote("【半導体増産】 소식", "【半導体増産】を発表")) == 1
+
+
+def test_new_quote_check_is_not_used_by_patch_and_restore_source(tmp_path, gemini):
+    source = "【TDK、太陽誘電異例の協業】" + JA_TERMS
+    assert sb.find_mixed_script(HEADER_LEFT_POST, source) == []                  # 기존 검사의 판정은 그대로
+    assert len(sb.find_untranslated_quote(HEADER_LEFT_POST, source)) == 1
+    assert sb.patched_value_problem("translated_text", HEADER_LEFT_POST, source) is None
+    # restore-source 는 용어도 고치지 않고 글 전체를 다시 요청한다
+    answers(gemini, "라피ダス가 증산한다", "라피다스가 증산한다")
+    store = FakeRestoreStore({D1: [en_agg(1, "Rapidus uses ceramic parts from Kyocera.", translated_text="번역")]})
+    summary = run_restore(store, load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_TERMS)]}), execute=True)
+    assert gemini.count == 2 and summary.failed == [] and summary.auto_fixes == []
+    assert store.agg_posts(D1)[0]["translated_text"] == "라피다스가 증산한다"
+
+
+def test_summarize_fixes_broken_terms_without_another_request(gemini, tmp_path):
+    answers(gemini, "라피ダス은 브ロードコム(브로드コム)과 협력한다. 키옥시아(キオクシア)도 참여한다.")
+    store = semi_store()
+
+    assert sb.main(["summarize", "--execute", "--usernames", SEMI], store=store) == 0
+
+    assert gemini.count == 1
+    assert store.agg_posts(D1)[1] == raw_post(
+        1, JA_TERMS, SEMI, translated_text="라피더스는 브로드컴과 협력한다. 키옥시아(キオクシア)도 참여한다.")
+    paths, [report] = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    where = {"date": D1, "url": post_url(1, SEMI), "field": "translated_text"}
+    assert report["auto_fixes"] == [{**where, "before": "라피ダス은", "after": "라피더스는"},
+                                    {**where, "before": "브ロードコム(브로드コム)과", "after": "브로드컴과"}]
+    assert report["auto_fix_count"] == 2 and report["retries"] == 0 and report["quality_flagged"] == []
+    assert "flagged_targets_file" not in report and list(paths[0].parent.glob("*.txt")) == []
+    assert report["dates"][D1]["auto_fixes"] == 2 and report["totals"]["auto_fixes"] == 2
+
+
+def test_summarize_requests_only_flagged_fields_again(gemini):
+    # 번역은 교정으로 해결, 제목은 일본어라 다시 요청, 요약은 통과 -> 호출 3 + 1
+    answers(gemini, "세라ミック를 쓴다", "キオクシアとラピダスが協業", "요약", "키옥시アと 협업", "키옥시아와 라피다스의 협업")
+    store = semi_store(JA_TERMS_LONG)
+
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+
+    assert gemini.count == 5 == summary.gemini_calls                     # 3 + 제목 2번
+    assert all("title" in prompt for prompt in gemini.prompts[3:])
+    post = store.agg_posts(D1)[1]
+    assert list(post) == DAILY_KEY_ORDER
+    assert (post["translated_text"], post["title"], post["summary"]) == ("세라믹을 쓴다", "키옥시아와 라피더스의 협업", "요약")
+    assert summary.dates[D1]["retries"] == 2 and summary.quality_flagged == [] and summary.exit_code == 0
+    assert [fix["field"] for fix in summary.auto_fixes] == ["translated_text", "title"]
+
+
+def test_summarize_quote_check_requests_again(gemini):
+    answers(gemini, HEADER_LEFT, "【TDK, 태양유전과 협업】")
+    store = semi_store()
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 2 and summary.quality_flagged == []
+    assert store.agg_posts(D1)[1]["translated_text"] == "【TDK, 태양유전과 협업】"
+
+
+def test_summarize_flagged_until_limit_stores_least_flagged_value(gemini, caplog):
+    # 끝까지 걸리면 가장 적게 걸린 값을 저장하고 목록에 남긴다. 종료 코드는 0
+    answers(gemini, "번역", "도쿄일렉ตร론과 블룸버グ", "요약", "키옥시아와 블룸버グ", "日本語のままの題名")
+    store = semi_store(JA_TERMS_LONG)
+
+    assert sb.main(["summarize", "--execute", "--usernames", SEMI], store=store) == 0
+
+    assert gemini.count == 3 + 2
+    post = store.agg_posts(D1)[1]
+    assert (post["translated_text"], post["title"], post["summary"]) == ("번역", "키옥시아와 블룸버グ", "요약")
+    paths, [report] = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    [flagged] = report["quality_flagged"]
+    assert (flagged["date"], flagged["url"], flagged["user"], flagged["attempts"]) == (D1, post_url(1, SEMI), SEMI, 3)
+    assert list(flagged["fields"]) == ["title"] and flagged["fields"]["title"]["reason"] == "mixed_script"
+    assert ["グ" in finding for finding in flagged["fields"]["title"]["findings"]] == [True]
+    assert report["exit_code"] == 0 and report["failed"] == [] and report["retries"] == 2
+    assert report["dates"][D1]["quality_flagged"] == 1 and report["dates"][D1]["added"] == 1
+    # 걸린 글은 WARNING 로그와 resummarize --targets 에 넣을 수 있는 파일로도 남는다
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(post_url(1, SEMI) in line and D1 in line and "title" in line and "グ" in line for line in warnings)
+    path = Path(report["flagged_targets_file"])
+    assert path.parent == paths[0].parent and path.name == paths[0].stem + "_targets.txt"
+    assert sb.read_targets_file(str(path)) == [(D1, post_url(1, SEMI))]
+
+
+def test_summarize_least_flagged_prefers_korean_and_first_value(gemini):
+    # 한국어가 아닌 값은 걸린 곳 수와 관계없이 가장 나쁘고, 같은 정도면 먼저 나온 값을 쓴다
+    answers(gemini, "日本語の訳文です", "블룸버グ, 도쿄일렉ตร론", "인텔グ, 도쿄일렉ตร론")
+    store = semi_store()
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 3
+    assert store.agg_posts(D1)[1]["translated_text"] == "블룸버グ, 도쿄일렉ตร론"
+    assert len(summary.quality_flagged[0]["fields"]["translated_text"]["findings"]) == 2
+
+
+def test_summarize_does_not_store_partly_fixed_japanese_as_korean(gemini):
+    # 번역되지 않은 일본어 제목에서 용어만 한글로 바뀌면 한자가 남아도 검사를 통과할 수 있으므로 고치지 않는다
+    terms = sb.tweet_term_fix.load_terms()
+    source = "キオクシア、増産投資。" + JA_TERMS
+    assert sb.fix_summary_value("キオクシア、増産投資", source, terms) == ("キオクシア、増産投資", [])
+    assert sb.fix_summary_value("キオクシア、NVIDIA", source, terms)[0] == "키옥시아、NVIDIA"
+    answers(gemini, "キオクシア、増産投資", "키옥시아, 증산 투자")
+    store = semi_store(source)
+    sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 2 and store.agg_posts(D1)[1]["translated_text"] == "키옥시아, 증산 투자"
+
+
+def test_summarize_api_failure_on_second_request_is_a_failure(gemini):
+    # 다시 요청하다 API 가 실패하면 기존 규칙대로 저장하지 않는다. 다시 실행하면 그 글만 처리된다
+    answers(gemini, "日本語の訳文です", API_ERR, "번역 2")
+    store = semi_store(count=2)
+
+    first = sb.run_summarize(store, [D1], [SEMI], execute=True)
+
+    assert first.failed == [{"date": D1, "url": post_url(1, SEMI), "user": SEMI}] and first.exit_code == 1
+    assert first.quality_flagged == [] and gemini.count == 3
+    assert [p["url"] for p in store.agg_posts(D1)[1:]] == [post_url(2, SEMI)]
+    second = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert second.exit_code == 0 and gemini.count == 4 and len(store.agg_posts(D1)) == 3
+
+
+def test_summarize_cooldown_on_second_request_stops(gemini):
+    answers(gemini, "日本語の訳文です")
+    gemini.block_when = lambda n, prompt: n == 2
+    store = semi_store(count=3)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert summary.stop_reason == "gemini_cooldown" and gemini.count == 2
+    assert len(store.agg_posts(D1)) == 1 and store.ops("upload_agg") == []
+
+
+def test_summarize_conflict_does_not_report_fixes_or_flagged(gemini):
+    # 올리지 못한 일자의 값은 저장되지 않았으므로 대상 파일·교정 내역에 넣지 않는다
+    answers(gemini, "라피ダス", "블룸버グ에", "블룸버グ에", "블룸버グ에")
+    store = semi_store(count=2)
+    store.conflict_dates.add(D1)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert summary.conflict_dates == [D1]
+    assert summary.auto_fixes == [] and summary.quality_flagged == []
+
+
+def test_summarize_other_languages_are_unchanged(gemini):
+    # 영어·중국어·한국어 원문의 정상 결과는 다시 요청하지 않고 값도 그대로다
+    chinese = "【快讯】中芯国际（SMIC）将在上海扩建半导体工厂，预计明年投产。"
+    values = ["\"엔비디아(NVIDIA)의 Blackwell\" 출하가 늘고 있다", "【속보】 SMIC(중신궈지, 中芯国际)가 상하이 공장을 증설한다", "제목", "요약"]
+    answers(gemini, *values)
+    store = FakeStore({D1: []}, {(D1, KAKA): [raw_post(1, EN, KAKA), raw_post(2, chinese, KAKA), raw_post(3, KO_LONG, KAKA)]})
+    summary = sb.run_summarize(store, [D1], [KAKA], execute=True)
+    assert gemini.count == 4 and summary.quality_flagged == [] and summary.auto_fixes == []
+    posts = store.agg_posts(D1)
+    assert [post["translated_text"] for post in posts] == [values[0], values[1], ""]
+    assert (posts[2]["title"], posts[2]["summary"]) == ("제목", "요약")
+
+
+def test_summarize_korean_source_keeps_empty_translation_when_title_is_requested_again(gemini):
+    answers(gemini, "Korean title", "요약", "한국어 제목")
+    store = FakeStore({D1: []}, {(D1, KAKA): [raw_post(1, KO_LONG, KAKA)]})
+    summary = sb.run_summarize(store, [D1], [KAKA], execute=True)
+    [post] = store.agg_posts(D1)
+    assert (post["translated_text"], post["title"], post["summary"]) == ("", "한국어 제목", "요약")
+    assert gemini.count == 3 and summary.exit_code == 0
+
+
+def test_summarize_preview_does_not_check_or_write(gemini):
+    store = semi_store(JA_TERMS_LONG)
+    assert sb.main(["summarize", "--usernames", SEMI], store=store) == 0
+    paths, [report] = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    assert gemini.count == 0 and report["totals"]["expected_calls"] == 3
+    assert (report["retries"], report["auto_fix_count"], report["quality_flagged"]) == (0, 0, [])
+    assert list(paths[0].parent.glob("*.txt")) == []
+
+
+def test_resummarize_fixes_broken_terms_and_reports(tmp_path, gemini):
+    ymd = old_ymd()
+    answers(gemini, "라피ダス와 라피다스를 확인", "키엔스 アップル")
+    store = FakeStore({ymd: [ja_post(1, JA_TERMS)]})
+    path = write_targets(tmp_path, f"{ymd} {post_url(1)}\n")
+
+    assert sb.main(["resummarize", "--targets", path, "--execute"], store=store) == 0
+
+    assert gemini.count == 1
+    assert store.agg_posts(ymd)[0]["translated_text"] == "라피더스와 라피더스를 확인"
+    _, [report] = read_reports(Path(sb.LOCAL_WORK_DIR), "resummarize")
+    assert report["changed"][0]["new"] == {"translated_text": "라피더스와 라피더스를 확인"}
+    assert [(fix["before"], fix["after"]) for fix in report["auto_fixes"]] == [("라피ダス와", "라피더스와"), ("라피다스를", "라피더스를")]
+    assert report["auto_fix_count"] == 2 and report["retries"] == 0 and "quality_flagged" not in report
+
+
+def test_resummarize_untranslated_quote_until_limit_keeps_old_value(gemini):
+    answers(gemini, "번역", HEADER_LEFT_POST, "요약", HEADER_LEFT_POST, HEADER_LEFT_POST)
+    store = FakeStore({D1: [ja_post(1, JA_TERMS_LONG)]})
+    before = store.agg_bytes(D1)
+
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+
+    assert gemini.count == 3 + 1 + 1 and store.agg_bytes(D1) == before
+    [failed] = summary.failed
+    assert (failed["reason"], failed["attempts"]) == ("untranslated_quote", 3)
+    rejected = dict(failed["rejected"])
+    assert "太陽誘電異例の協業 AI特需가" in rejected.pop("title")                    # 줄바꿈은 process_posts 가 정리한다
+    assert rejected == {"translated_text": "번역", "summary": "요약"}
+    assert list(failed["untranslated_quote"]) == ["title"] and "mixed_script" not in failed
+    assert summary.auto_fixes == [] and summary.exit_code == 1
+
+
+def test_check_only_fields_resummarized_rejects_untranslated_quote():
+    original = [ja_post(1, JA_TERMS)]
+    ok, reason = sb.check_only_fields_resummarized(original, [dict(original[0], translated_text=HEADER_LEFT_POST)], {0})
+    assert ok is False and "인용·머리글" in reason
+
+
+@pytest.mark.parametrize("content", ["{", "{}", '{"terms": [{"ja": ["アイ"]}]}', None])
+def test_main_rejects_bad_terms_file_before_gcs(tmp_path, gemini, monkeypatch, content):
+    path = tmp_path / "terms.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    real = sb.tweet_term_fix.load_terms
+    monkeypatch.setattr(sb.tweet_term_fix, "load_terms", lambda: real(str(path)))
+    targets = write_targets(tmp_path, f"{D1} {post_url(1)}\n")
+    store = semi_store()
+    for argv in (["summarize", "--execute"], ["resummarize", "--targets", targets]):
+        with pytest.raises(SystemExit) as exc:
+            sb.main(argv, store=store)
+        assert exc.value.code == 2
+    assert store.calls == [] and gemini.count == 0
+    assert sb.main(["fix-korean"], store=store) == 0                     # 용어 목록을 쓰지 않는 명령은 그대로 동작한다
+
+
+def test_run_report_is_written_even_if_flagged_targets_file_fails(gemini):
+    answers(gemini, "블룸버グ에", "블룸버グ에", "블룸버グ에")
+    store = semi_store()
+    started_at = sb.dt.datetime(2026, 12, 22, 1, 2, 3)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    args = sb.build_parser().parse_args(["summarize", "--execute"])
+    # 대상 파일과 같은 이름의 폴더가 있어 쓰지 못하는 경우
+    (Path(sb.LOCAL_WORK_DIR) / "reports" / "20261222_010203_summarize_targets.txt").mkdir(parents=True)
+    path = sb.write_run_report(args, summary, started_at)
+    report = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert report["flagged_targets_file"] is None and len(report["quality_flagged"]) == 1
