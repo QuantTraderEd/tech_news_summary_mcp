@@ -97,7 +97,7 @@ nohup ./scripts/run_tweet_image_url_backfill.sh run --execute > /dev/null 2>&1 &
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_image_url_backfill.py -q` (X 와 GCS 를 실제로 호출하지 않습니다). 조회 방식을 처음 시험한 프로토타입은 `proto_type/tweet_image_url_embed.py` 입니다.
 
 ## 과거 트윗 요약 보완 (1회성 배치)
-GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(`config.json` 의 Gemini API 키 필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
+GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 을 일일 배치의 요약 규칙에 맞게 고칩니다. 요약은 일일 배치와 같은 `tweet_summarizer.process_posts()` 로 합니다. Cloud Run 이 아니라 GCP 리눅스 VM 에서 실행합니다(VM 서비스 계정에 버킷 읽기·쓰기 권한 필요. Gemini 호출이 필요한 실행(`retry-errors`·`summarize`·`resummarize`·`restore-source --execute`)에서만 `config.json` 의 `GEMINI_API_KEY` 가 필요하며, `fix-korean`·`patch` 및 모든 미리보기에는 필요하지 않습니다). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SUMMARY_BACKFILL_20261216.md`
 
 ```bash
 ./scripts/run_tweet_summary_backfill.sh fix-korean                                       # 미리보기 (GCS 에 쓰지 않음)
@@ -166,7 +166,7 @@ nohup ./scripts/run_tweet_summary_backfill.sh summarize --end-ymd 20261214 --exe
   ```
 - **종료 코드**: 모두 처리했으면 0, 중간에 멈췄거나 실패한 게시글·건너뛴 일자·형식이 잘못된 파일이 하나라도 있거나 예외가 나면 1 입니다.
 - **산출물**: 로그(`logs/`)와 실행 보고서(`reports/{YYYYmmdd_HHMMSS}_{명령}.json`: 일자별 건수, 바꾸거나 추가한 url, 실패한 url)는 VM 의 `data/backfill_summary/` 에만 남습니다. 실행 스크립트는 같은 VM 에서 겹쳐 실행되지 않게 막습니다.
-- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_summary_backfill.py -q` (Gemini 와 GCS 를 실제로 호출하지 않습니다. `config.json` 이 없으면 건너뜁니다).
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_summary_backfill.py -q` (Gemini 와 GCS 를 실제로 호출하지 않습니다).
 
 ## 트위터 유저별 과거 일자 범위 수집 (수동 배치)
 지정한 유저의 과거 일자(UTC) 범위 게시글을 X 검색 화면에서 하루치씩 수집해, 일일 수집과 같은 형식의 `{username}_posts.json` 으로 저장합니다. 일일 수집이 빠진 날이나 새로 추가한 유저의 과거 게시글을 채울 때 씁니다. Cloud Run 이 아니라 Chrome 이 있는 장비에서 직접 실행합니다(X 쿠키 `tweet_cookies.json` 사용, `config.json` 불필요, GCS 버킷 읽기·쓰기 권한 필요. `--no-gcs` 미리보기는 GCS 권한 불필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_SCRAPPER_HISTORY_20261211.md`
@@ -259,7 +259,7 @@ X 자동 번역 때문에 영어 본문으로 저장된 일본어 계정 글을 
 - **요청 내용**: 주소의 글 id 와 일반 헤더(`User-Agent`, `Accept`, HTTP 라이브러리 기본 헤더 `Accept-Encoding`·`Connection`)만 보내고, 쿠키·인증 정보·쿼리는 보내지 않습니다(`by-profile` 은 아래처럼 목록 쿼리 `with_replies`·`cursor` 만 붙입니다). 리디렉트(3xx)는 따라가지 않고 요청 실패로 셉니다(보고서 `detail` 에 `HTTP 302 리디렉트 (따라가지 않음)` 처럼 남음). 환경 변수 프록시(`HTTPS_PROXY` 등)와 `~/.netrc` 는 쓰지 않습니다. 실행 스크립트는 같은 장비에서 겹쳐 실행되지 않게 막습니다.
 - **종료 코드**: 모두 받았으면 0. 연속 실패·연속 글 없음·종료 신호로 멈췄거나 `error`·`check_failed` 글이 있으면 1. 글 없음, `lang` 이 `ja` 가 아닌 글, 요청 한도에 닿은 것은 종료 코드에 반영하지 않습니다.
 - **산출물**: 로그는 `data/tweet_source_fetch/logs/` 에 남습니다.
-- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_source_fetch.py -q` (실제로 요청하지 않습니다. `restore-source` 입력 읽기 확인 테스트는 `config.json` 이 없으면 건너뜁니다)
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_source_fetch.py -q` (실제로 요청하지 않습니다)
 
 ### 계정 글 목록으로 기간 글 받기 (`by-profile`)
 URL 을 모르는 과거 글(예: GCS 에 없는 기간)을 받으려고, FxTwitter 계정 글 목록(`https://api.fxtwitter.com/2/profile/<계정>/statuses?with_replies=1`)을 `cursor.bottom` 으로 넘겨 가며 지정 기간(UTC)의 본인 글을 `by-url` 과 같은 형식으로 저장합니다. `by-url` 과 같이 X 접속·로그인·쿠키·GCS 쓰기가 없고, 요청에는 쿼리 `with_replies=1`(없으면 HTTP 500)과 2쪽부터의 `cursor` 만 붙입니다. 빠짐없이 받은 날만 과거 일자 수집기 상태 파일 형식으로 적어, 과거 일자 수집기의 로그인 없는 업로드(`tweet_scrapper_history.py --upload-only --work-dir <출력 폴더>`, 위 "로그인 없는 업로드")가 그 날만 올릴 수 있게 합니다. 개발 계획서: `doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md`
@@ -380,6 +380,7 @@ tech_news_summary_mcp/
 │   └── services
 │       ├── gcs_download_json.py       # GCS -> 로컬 다운로드
 │       ├── gcs_upload_json.py         # 로컬 -> GCS 업로드
+│       ├── gemini_config.py           # Gemini API 설정(config.json) 공통 로더
 │       ├── news_crawler_etnews.py     # ETNEWS 뉴스 크롤러
 │       ├── news_crawler_thelec.py     # 디일렉 뉴스 크롤러
 │       ├── news_crawler_zdnet.py      # ZDNet Korea 뉴스 크롤러
