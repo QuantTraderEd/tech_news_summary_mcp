@@ -379,12 +379,23 @@ def test_standard_spelling_follows_stored_translations():
     assert tf.fix_text("앤스로픽, 레이저테크", "アンソロピックとレーザーテック", TERMS) == ("앤스로픽, 레이저테크", [])
 
 
+def test_shinetsu_and_sumitomo_bakelite_use_stored_spelling():
+    source = "信越化学と信越化学工業、信越半導体、住友ベークライトが値上げ"
+    for value, expected in (("신에츠化学와", "신에쓰화학과"), ("신에쓰化学工業은", "신에쓰화학공업은"), ("信越반도체가", "신에쓰반도체가"),
+                            ("스미토모 베이크ライト는", "스미토모베이클라이트는"), ("스미토모베이클ライト는", "스미토모베이클라이트는"),
+                            ("住友ベークライト는", "스미토모베이클라이트는")):
+        assert tf.fix_text(value, source, TERMS)[0] == expected
+    # 깨지지 않은 다른 표기는 통일하지 않는다
+    assert tf.fix_text("신에츠화학, 스미토모 베이크라이트", source, TERMS) == ("신에츠화학, 스미토모 베이크라이트", [])
+
+
 # ------------------------------------------------------------------ 용어 목록 파일
 
 def test_terms_file_contents():
     by_ja = {ja: term for term in TERMS.terms for ja in term.ja}
     assert by_ja["ラピダス"].ko == "라피더스" and by_ja["ラピダス"].en == ("Rapidus",)
-    for ja, ko in (("太陽誘電", "태양유전"), ("信越半導体", "신에츠 반도체"), ("信越化学工業", "신에츠화학공업"),
+    for ja, ko in (("太陽誘電", "태양유전"), ("信越半導体", "신에쓰반도체"), ("信越化学工業", "신에쓰화학공업"),
+                   ("信越化学", "신에쓰화학"), ("住友ベークライト", "스미토모베이클라이트"),
                    ("三井化学", "미쓰이화학"), ("硫酸銅", "황산구리"), ("銅張積層板", "동박적층판")):
         assert by_ja[ja].ko == ko
     # 표준 표기로 고친 결과가 다시 다른 용어의 교정 대상이 되지 않는다

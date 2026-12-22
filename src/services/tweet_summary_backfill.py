@@ -31,7 +31,7 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
 
 요약은 일일 배치와 같은 tweet_summarizer.process_posts() 로 합니다. 프롬프트와 길이 기준은 이 파일에 두지 않습니다.
 (예외: summarize·resummarize 의 모델 SUMMARIZE_MODEL·SUMMARIZE_THINKING_LEVEL 과, 프롬프트 끝에 덧붙이는 지시
- FIRST_REQUEST_INSTRUCTIONS·retry_instruction. 나머지 명령은 일일 배치의 모델과 프롬프트를 그대로 씁니다)
+ first_request_instructions·retry_instruction. 나머지 명령은 일일 배치의 모델과 프롬프트를 그대로 씁니다)
 
 안전장치
   1. 처음 덮어쓰기 전에 원본을 news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json 으로 복사합니다.
@@ -968,6 +968,11 @@ def _script_runs(text: str) -> list:
     return runs
 
 
+def _in_source(word: str, source: str) -> bool:
+    """값의 낱말이 원문에 있는지. 전각과 반각은 같은 글자로 본다 (원문 "３ｐｐｍ" 과 번역의 "ppm")"""
+    return word in source or unicodedata.normalize("NFKC", word) in unicodedata.normalize("NFKC", source)
+
+
 def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scripts: set, quoted: list):
     """runs[k] 구간이 깨진 것으로 보이면 사유, 아니면 None (find_mixed_script 의 규칙)"""
     script, start, end = runs[k]
@@ -976,8 +981,9 @@ def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scri
     before_hangul = k + 1 < len(runs) and runs[k + 1][1] == end and runs[k + 1][0] == "hangul"
     in_quote = any(quoted[start:end])
     if after_hangul and text[start - 1] in _MIXED_SCRIPT_NUMBER_WORDS and script in ("latin", "greek"):
-        unit = re.match(r"[^\W\d_]+", text[start:]).group(0)
-        if unit in _MIXED_SCRIPT_UNITS or unicodedata.normalize("NFKC", unit) in _MIXED_SCRIPT_UNITS:
+        # 단위 뒤의 지수와 조사는 빼고 본다 ("47만m²의", "수십nm의")
+        unit = re.match(r"[A-Za-zμ]*", unicodedata.normalize("NFKC", text[start:])).group(0)
+        if unit in _MIXED_SCRIPT_UNITS:
             return None
     if script == "latin":
         if after_hangul and frag[0].islower():
@@ -985,7 +991,7 @@ def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scri
         # 소문자로만 된 낱말 + 조사 (예: "iwate현", "dispositivi의"). 숫자·로마자·링크 뒤(HBM3e를, pse.is/8kafyz에서)와
         # 원문에 있는 낱말(neocloud들, capex가), 대문자가 섞인 낱말(iPhone을, xAI가)은 정상으로 본다
         preceded = start > 0 and (text[start - 1].isalnum() or text[start - 1] in "./-_")
-        if before_hangul and len(frag) >= 2 and frag.islower() and not preceded and frag not in source:
+        if before_hangul and len(frag) >= 2 and frag.islower() and not preceded and not _in_source(frag, source):
             return "원문에 없는 로마자 소문자 낱말"
         return None
     if script == "greek":
@@ -1005,7 +1011,7 @@ def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scri
             first -= 1
         while last + 1 < len(runs) and runs[last + 1][1] == runs[last][2] and runs[last + 1][0] in ("han", "kana"):
             last += 1
-        if before_hangul and text[runs[first][1]:runs[last][2]] in source:
+        if before_hangul and _in_source(text[runs[first][1]:runs[last][2]], source):
             return None
         return "인용·괄호 밖에 남은 가나"
     if script == "han":
@@ -1014,7 +1020,7 @@ def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scri
             return "한글 바로 뒤의 한자"
         # 한 글자 약칭(中 AMEC)과 괄호·따옴표 안의 병기·인용(자오하이쥔(赵海军))은 정상.
         # 원문에 있는 한자어를 괄호 밖에 그대로 둔 것(工場(공장)이)은 원문 표기로 보고 통과시킨다
-        if end - start >= 2 and not in_quote and frag not in source:
+        if end - start >= 2 and not in_quote and not _in_source(frag, source):
             return "원문에 없는 한자어"
         return None
     # 한글·로마자·한자·가나·그리스 문자가 아닌 문자(태국·아랍·키릴·히브리 문자 등)는 원문에 없으면 깨진 것으로 본다
@@ -1036,7 +1042,8 @@ def find_mixed_script(text: str, source: str) -> list:
       - 한자: 한글 바로 뒤, 또는 원문에 없는 2자 이상의 한자어가 괄호·따옴표 밖에 있음
       - 로마자: 한글 바로 뒤의 소문자(네ocloud들은), 원문에 없는 소문자 낱말 + 조사(iwate현). 대문자와 한글의 결합(SK하이닉스)은 정상
       - 그리스 문자: 한글 바로 뒤 (숫자 뒤 단위 900µm 는 정상)
-      - 수를 나타내는 한글 뒤의 단위(수십nm)는 정상
+      - 수를 나타내는 한글 뒤의 단위(수십nm, 47만m²)는 정상
+    원문에 있는지 볼 때 전각과 반각은 같은 글자로 본다. (_in_source)
     애매한 표기(번역하지 않은 소문자 낱말 등)는 걸리는 쪽으로 정했다. 걸리면 다시 요약하고, 끝내 걸리면 실행 보고서에
     남겨 사람이 확인하지만, 놓치면 깨진 값을 그대로 쓰게 되기 때문이다. (looks_non_korean 과 같은 이유)
     :return: 걸린 곳 설명 목록 ("'ตร' (도쿄일렉ตร론의): 원문에 없는 문자(THAI)"). 같은 설명은 한 번만. 없으면 []
@@ -1432,10 +1439,49 @@ _NAMES_IN_HANGUL = (
 _FIRST_TRANSLATION_INSTRUCTION = (
     "There are two exceptions to writing only in Korean. First, copy every web address and every @account exactly as it appears in the text, "
     f"character for character, and never leave one out. Second, keep {_ABBREVIATIONS_IN_LATIN}. {_NAMES_IN_HANGUL}")
+# 제목·요약에서 사실이 바뀌는 오류를 줄이는 지시. 9~11월분 321건을 사람이 원문과 대조해 찾은 오류에서 정했다.
+# (検討していく -> "추진하며", 同期間として過去最高 -> "역대 최고치", 원문에 없는 "자율주행 등")
+_KEEP_FACTS = (
+    "Do not state a plan, a review, an estimate, or a possibility as a settled fact (검토한다 must not become 추진한다). "
+    "Keep the conditions attached to a record or a comparison (such as 같은 기간 기준), and never add anything that is not in the text.")
 _FIRST_TITLE_INSTRUCTION = (
-    f"There is one exception to writing only in Korean. Keep @accounts and {_ABBREVIATIONS_IN_LATIN}. {_NAMES_IN_HANGUL}")
+    f"There is one exception to writing only in Korean. Keep @accounts and {_ABBREVIATIONS_IN_LATIN}. {_NAMES_IN_HANGUL} {_KEEP_FACTS}")
 FIRST_REQUEST_INSTRUCTIONS = {"translated_text": _FIRST_TRANSLATION_INSTRUCTION, "title": _FIRST_TITLE_INSTRUCTION,
                               "summary": _FIRST_TITLE_INSTRUCTION}
+
+# 일본어 원문에 그 표현이 있을 때만 모든 필드의 지시에 덧붙이는 지시 (first_request_instructions). 표현은 NFKC 로 바꾼 원문에서 찾는다.
+# 1. 일본을 가리키는 国内·国産·全国. "국내"·"국산"·"전국"으로 옮기면 한국으로 읽힌다. (国産CPU -> "국산 CPU")
+#    나라 이름의 끝 글자인 것(米国内, 中国産)과 国内総生産(GDP), 安全国家 같은 다른 낱말은 뺀다
+_DOMESTIC_PATTERN = re.compile(r"(?<![米中韓英独仏四他外自同各両諸])国(?:内(?!総生産)|産)|(?<!安)全国")
+DOMESTIC_WORDS_INSTRUCTION = (
+    "In this Japanese text, 国内, 国産, and 全国 mean Japan, or another country if the sentence is about that country. Korean readers would "
+    "take 국내, 국산, and 전국 alone to mean Korea, so always name the country: 일본 내, 일본산, 일본 전국 (国産CPU → 일본산 CPU), "
+    "or 중국 내 and so on for another country (中国の国産化 → 중국의 국산화).")
+# 2. 시기 바로 뒤의 にも (2027年度にも, 2027年3月期中にも, 年内にも, 来春にも, 8月下旬にも). "~에도"로 옮기면 뜻이 달라진다.
+#    시기가 아닌 말(米国にも, ほかにも)과 기간의 길이(10年にも及ぶ)는 뺀다. 지난 일이면 "~에도"가 맞을 수 있어
+#    (5月にも…発表しており) 지시에 앞으로의 일일 때라고 적는다
+_AS_EARLY_AS_PATTERN = re.compile(
+    r"(?:(?:[0-9一二三四五六七八九十数][カか個ヶヵケ]?|[今来翌当本])(?:年度?|年代|月期?|週間?|四?半期|期)|[0-9一二三四五六七八九十数今翌本当同明]日"
+    r"|同[年月]|(?:年度?|月|週|期)(?=内|末|明け|初)|[上下]半?期|近日|あす|[春夏秋冬])"
+    r"(?:\([^()]*\))?(?:の?(?:以?内|中|後|末|明け|初頭|初め|初|半ば|前半|後半|[上下]半?期|[上中下初]旬|[春夏秋冬]|ごろ|頃))*"
+    r"にも(?!及|わた|満た|かかわ|関わ|な[っりる])")
+AS_EARLY_AS_INSTRUCTION = (
+    "When にも comes right after a time and tells when a planned or expected event will happen, it means \"as early as\", not \"also\" "
+    "(2027年度にも → 이르면 2027년도에, not 2027년도에도).")
+
+
+def first_request_instructions(source: str) -> dict:
+    """
+    (summarize, resummarize) 필드 이름 -> 첫 요청부터 프롬프트에 덧붙일 지시. FIRST_REQUEST_INSTRUCTIONS 에, 원문이 일본어이고
+    그 표현이 있을 때만 DOMESTIC_WORDS_INSTRUCTION·AS_EARLY_AS_INSTRUCTION 을 더한다.
+    """
+    extra = []
+    if has_kana(source):
+        text = unicodedata.normalize("NFKC", source)
+        extra = [instruction for pattern, instruction in ((_DOMESTIC_PATTERN, DOMESTIC_WORDS_INSTRUCTION),
+                                                          (_AS_EARLY_AS_PATTERN, AS_EARLY_AS_INSTRUCTION)) if pattern.search(text)]
+    return {name: "\n".join([instruction, *extra]) for name, instruction in FIRST_REQUEST_INSTRUCTIONS.items()}
+
 
 # 품질 검사에 걸린 필드를 다시 요청할 때 위의 지시 다음에 덧붙이는 지시. 같은 프롬프트를 그대로 보내면
 # 같은 답이 다시 나오기도 한다. (2026-10월분에서 3건은 세 번 모두 일본어였다)
@@ -1494,15 +1540,16 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
     (summarize, resummarize) 게시글 1건을 SUMMARIZE_MODEL 로 요약하고, 확실한 오류를 고친 뒤(fix_summary_value) 품질 검사를 합니다.
     저장된 값은 재사용하지 않습니다.
     걸린 필드만 다시 요청해(통과한 필드는 process_posts 의 재사용으로 그대로 둔다) 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다.
-    첫 요청은 일일 배치의 프롬프트에 FIRST_REQUEST_INSTRUCTIONS 를 덧붙이고, 다시 요청할 때는 그 뒤에 직전 답이 걸린 사유에 맞는 지시
-    (retry_instruction)를 더 덧붙입니다.
+    첫 요청은 일일 배치의 프롬프트에 원문에 맞는 지시(first_request_instructions)를 덧붙이고, 다시 요청할 때는 그 뒤에 직전 답이
+    걸린 사유에 맞는 지시(retry_instruction)를 더 덧붙입니다.
     끝까지 걸린 필드는 그동안 나온 값 중 가장 적게 걸린 것(_problem_score, 같으면 먼저 나온 것)을 post 에 넣습니다.
     요약 자체가 실패하면(API 오류 등) 다시 시도하지 않습니다. (call_gemini_api 가 이미 재시도한다)
     """
     post_url, source = post.get("url"), post.get("text")
     accepted = {}      # 필드 이름 -> 검사를 통과한 값
     best = {}          # 필드 이름 -> (점수(_problem_score), 값, 문제 또는 None, 교정 내역). 점수가 낮을수록 적게 걸린 값
-    instructions = FIRST_REQUEST_INSTRUCTIONS      # 필드 이름 -> 프롬프트에 덧붙일 지시
+    first_instructions = first_request_instructions(source)
+    instructions = first_instructions      # 필드 이름 -> 프롬프트에 덧붙일 지시
     gemini_options = {"model": SUMMARIZE_MODEL, "thinking_level": SUMMARIZE_THINKING_LEVEL}
     rejections = []
     for attempt in range(1, RESUMMARIZE_MAX_ATTEMPTS + 1):
@@ -1529,7 +1576,7 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
         if not problems:
             break
         rejections.append({"attempt": attempt, "fields": problems})
-        instructions = {name: f"{FIRST_REQUEST_INSTRUCTIONS[name]}\n{retry_instruction(result[name], source, problem, name)}"
+        instructions = {name: f"{first_instructions[name]}\n{retry_instruction(result[name], source, problem, name)}"
                         for name, problem in problems.items()}
         logger.warning(f"  품질 검사에 걸린 결과 ({describe_problems(problems)}), "
                        f"시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")

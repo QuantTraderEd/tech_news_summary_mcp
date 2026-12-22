@@ -1349,6 +1349,31 @@ def test_find_mixed_script_allows_normal_notation(value, source):
     assert sb.find_mixed_script(value, source) == []
 
 
+JA_FULL_WIDTH = "濃度は３ｐｐｍ（ｐｐｍは１００万分の１）で、ﾛｰﾑの工場は４７万ｍ²。"
+
+
+@pytest.mark.parametrize("value, source, flagged", [
+    # 전각과 반각은 같은 글자로 본다
+    ("농도는 3ppm(ppm은 100만분의 1)이다", JA_FULL_WIDTH, None),
+    ("농도는 3ppm(ppm은 100만분의 1)이다", "濃度は3ppb。", "ppm"),
+    ("농도는 3ppm(ｐｐｍ은 100만분의 1)이다", "濃度は3ppm。", None),
+    ("ローム가 지은 공장", JA_FULL_WIDTH, None),
+    # 수를 나타내는 한글 뒤의 단위는 지수나 조사가 붙어도 정상
+    ("부지는 47만m²(약 14만 평)", JA_FULL_WIDTH, None),
+    ("부지는 47만m²의 공장, 수백km²에", JA_FULL_WIDTH, None),
+    ("용적은 5천m³이고 수십nm의 회로, 수백ｎｍ급", JA_FULL_WIDTH, None),
+    # 단위로 시작할 뿐인 깨진 글자와 수가 아닌 한글 뒤는 그대로 걸린다
+    ("다수만okichi가", JA_FULL_WIDTH, "okichi"),
+    ("47만mospheric 설비", JA_FULL_WIDTH, "mospheric"),
+    ("네ocloud들은 GPU를 산다", JA_FULL_WIDTH, "ocloud"),
+    ("부지m²", JA_FULL_WIDTH, "m"),
+    ("2027년도within", JA_FULL_WIDTH, "within"),
+])
+def test_find_mixed_script_width_and_units(value, source, flagged):
+    findings = sb.find_mixed_script(value, source)
+    assert [finding.split("'")[1] for finding in findings] == ([flagged] if flagged else []), findings
+
+
 def test_find_mixed_script_other_script_in_source_is_allowed_unless_next_to_hangul():
     source = "Привет мир, Samsung"
     assert sb.find_mixed_script("러시아어 인사 'Привет'", source) == []
@@ -5066,13 +5091,18 @@ def daily_prompts(text, monkeypatch):
     return fake.prompts
 
 
+JA_PLAN = "東芝は2027年度にも国内で国産CPUを量産する。"            # 国内·国産 과 시기 뒤의 にも 가 모두 있음
+
+
 @pytest.mark.parametrize("text, fields", [
     (JA_TERMS, ["translated_text"]), (JA_TERMS_LONG, ["translated_text", "title", "summary"]),
+    (JA_PLAN + JA_TERMS, ["translated_text"]), (JA_PLAN + JA_TERMS_LONG, ["translated_text", "title", "summary"]),
     (EN_LONG, ["translated_text", "title", "summary"]), (KO_LONG, ["title", "summary"]),
 ])
 def test_only_summarize_and_resummarize_use_other_model_and_first_instruction(tmp_path, gemini, monkeypatch, text, fields):
     daily = daily_prompts(text, monkeypatch)
-    expected = [f"{prompt}\n{sb.FIRST_REQUEST_INSTRUCTIONS[name]}" for prompt, name in zip(daily, fields, strict=True)]
+    extra = f"\n{sb.DOMESTIC_WORDS_INSTRUCTION}\n{sb.AS_EARLY_AS_INSTRUCTION}" if JA_PLAN in text else ""
+    expected = [f"{prompt}\n{sb.FIRST_REQUEST_INSTRUCTIONS[name]}{extra}" for prompt, name in zip(daily, fields, strict=True)]
 
     sb.run_summarize(semi_store(text), [D1], [SEMI], execute=True)
     assert gemini.prompts == expected and gemini.options == [CHECKED_OPTIONS] * len(fields)
@@ -5089,7 +5119,7 @@ def test_only_summarize_and_resummarize_use_other_model_and_first_instruction(tm
         failed["translated_text"] = ""
     sb.run_retry_errors(FakeStore({D1: [agg_post(1, text, **failed)]}), [D1], execute=True)
     assert gemini.prompts == daily and gemini.options == [{}] * len(fields)
-    if text in (JA_TERMS, JA_TERMS_LONG):
+    if JA_TERMS in text:
         gemini.prompts.clear(), gemini.options.clear()
         store = FakeRestoreStore({D1: [en_agg(1, "Rapidus uses ceramic parts from Kyocera.", translated_text="번역")]})
         run_restore(store, load_source(tmp_path, {(D1, SJ): [sj_raw(1, text)]}), execute=True)
@@ -5121,6 +5151,73 @@ def test_first_instruction_keeps_abbreviations_but_not_names(name):
     assert "names" not in keep                                           # 이름은 영문으로 두는 예외가 아니다
     for pair in ("Samsung → 삼성", "NVIDIA → 엔비디아", "Reuters → 로이터", "SK hynix → SK하이닉스"):
         assert pair in names
+
+
+def test_title_and_summary_instruction_keeps_facts():
+    for name in ("title", "summary"):
+        assert sb.FIRST_REQUEST_INSTRUCTIONS[name].endswith(
+            "Do not state a plan, a review, an estimate, or a possibility as a settled fact (검토한다 must not become 추진한다). "
+            "Keep the conditions attached to a record or a comparison (such as 같은 기간 기준), "
+            "and never add anything that is not in the text.")
+    assert "settled fact" not in sb.FIRST_REQUEST_INSTRUCTIONS["translated_text"]
+
+
+def added_instructions(source):
+    """원문에 따라 덧붙은 지시: "국내"(DOMESTIC_WORDS_INSTRUCTION), "이르면"(AS_EARLY_AS_INSTRUCTION). 세 필드에 똑같이 붙어야 한다"""
+    result = sb.first_request_instructions(source)
+    assert list(result) == list(sb.SUMMARY_FIELDS)
+    [added] = {result[name].removeprefix(sb.FIRST_REQUEST_INSTRUCTIONS[name]) for name in sb.SUMMARY_FIELDS}
+    names = {"": [], sb.DOMESTIC_WORDS_INSTRUCTION: ["국내"], sb.AS_EARLY_AS_INSTRUCTION: ["이르면"],
+             f"{sb.DOMESTIC_WORDS_INSTRUCTION}\n{sb.AS_EARLY_AS_INSTRUCTION}": ["국내", "이르면"]}
+    return names[added.removeprefix("\n")]
+
+
+@pytest.mark.parametrize("source, added", [
+    # 일본을 가리키는 国内·国産·全国 (semi_journal_jp 2026년 원문의 표현)
+    ("富士通が国産CPUを開発", ["국내"]), ("国内のAI向けデータセンター", ["국내"]), ("高専機構、全国51校のネットワークを活用", ["국내"]),
+    ("日本国内で不足してきた", ["국내"]), ("現在、国内外の20社以上で評価が進んでいる", ["국내"]), ("中国は国産製造装置での製造に意欲", ["국내"]),
+    ("韓国国内での大規模なデータセンター", ["국내"]), ("米国内と日本の国内で生産する", ["국내"]),
+    # 나라 이름의 끝 글자인 것과 다른 낱말
+    ("関税賦課を決定し、米国内での生産を奨励", []), ("中国産半導体が中国外の市場で", []), ("データを自国内で管理する", []),
+    ("四国産の部材を使う", []), ("実質国内総生産（GDP）の伸び", []), ("安全国家の取り組み", []), ("海外のメーカーが参入する", []),
+    # 원문에 가나가 없으면 덧붙이지 않는다
+    ("国产芯片 国内 国産", []), ("中国国内市场, 全国", []), ("国内 production in Japan", []), ("국내 반도체 전국 51개교", []),
+    # 시기 뒤의 にも (2026년 1~11월 원문의 표현)
+    ("2027年にも量産が始まる", ["이르면"]), ("2027年度にも回収効率を高めた部材の商用生産に乗り出す", ["이르면"]), ("年内にも稼働へ", ["이르면"]),
+    ("2026年内にも開始する", ["이르면"]), ("今期中にも出荷へ", ["이르면"]), ("2027年3月期中にも始める", ["이르면"]), ("来春にも発売", ["이르면"]),
+    ("この夏にも、導入を目指す", ["이르면"]), ("10日にも会議を開く", ["이르면"]), ("2026年末にも生産開始", ["이르면"]), ("8月中にも復旧", ["이르면"]),
+    ("２０２７年度にも量産", ["이르면"]), ("来年度（2027年度）にも量産", ["이르면"]), ("8月下旬にも合意", ["이르면"]), ("2027年度の後半にも", ["이르면"]),
+    ("数カ月後にも発表", ["이르면"]), ("7〜9月期にも黒字化", ["이르면"]), ("月内にも決める", ["이르면"]), ("来年春ごろにも稼働", ["이르면"]),
+    ("明日にも発表する", ["이르면"]), ("下期にも出荷する", ["이르면"]),
+    # 시기가 아닌 にも
+    ("米国にも工場を建てる", []), ("ほかにも3社が参加", []), ("日本にも拠点", []), ("海外にも進出", []), ("初学者にもおすすめ", []),
+    ("メモリーにも波及", []), ("来日にも意欲を示す", []), ("この時期にも増産した", []), ("前年同期にも赤字だった", []), ("国内にも工場がある", ["국내"]),
+    # 기간의 길이, 정도
+    ("交渉は10年にも及ぶ", []), ("3カ月にもわたる停止", []), ("在庫は1日にも満たない", []), ("2027年にもかかわらず", []), ("1年にもなる", []),
+    ("2027年度にも国内で量産", ["국내", "이르면"]),
+])
+def test_first_request_instructions_follow_words_in_source(source, added):
+    assert added_instructions(source) == added
+
+
+def test_first_request_instructions_without_text():
+    assert sb.first_request_instructions(None) == sb.first_request_instructions("") == sb.FIRST_REQUEST_INSTRUCTIONS
+
+
+def test_retry_keeps_instructions_added_for_source(gemini):
+    answers(gemini, "블룸버グ에 따르면", "이르면 2027년도에 일본 내에서 일본산 CPU를 양산한다")
+    summary = sb.run_summarize(semi_store(JA_PLAN + JA_TERMS), [D1], [SEMI], execute=True)
+    first, second = gemini.prompts
+    assert first.endswith(f"\n{sb.FIRST_REQUEST_INSTRUCTIONS['translated_text']}\n{sb.DOMESTIC_WORDS_INSTRUCTION}\n{sb.AS_EARLY_AS_INSTRUCTION}")
+    assert second == f"{first}\n{sb.RETRY_BROKEN_WORDS}" and summary.quality_flagged == []
+
+
+def test_full_width_unit_in_source_is_not_requested_again(gemini):
+    # 원문의 ３ｐｐｍ 을 ppm 으로 옮긴 맞는 번역을 두 번 다시 요청해 "피피엠"이 되던 것
+    answers(gemini, "농도는 3ppm(ppm은 100만분의 1)이고 부지는 47만m²의 공장이다")
+    store = semi_store(JA_FULL_WIDTH + JA_TERMS)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 1 and summary.quality_flagged == [] and summary.auto_fixes == []
 
 
 @pytest.mark.parametrize("command", ["summarize", "resummarize"])
