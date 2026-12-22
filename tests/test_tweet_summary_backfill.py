@@ -4785,3 +4785,26 @@ def test_run_report_is_written_even_if_flagged_targets_file_fails(gemini):
     path = sb.write_run_report(args, summary, started_at)
     report = json.loads(Path(path).read_text(encoding="utf-8"))
     assert report["flagged_targets_file"] is None and len(report["quality_flagged"]) == 1
+
+
+@pytest.mark.parametrize("value", ["“【キオクシア】 소식”", "【米】 소식", "【키옥시아(キオクシア(Kioxia)) 증산】"])
+def test_find_untranslated_quote_boundaries(value):
+    assert sb.find_untranslated_quote(value, JA_TERMS) == []
+
+
+def test_value_problem_counts_both_checks():
+    problem = sb.find_value_problem("블룸버グ는 “성공한 いわば 반도체”라고 전했다", JA_TERMS)
+    assert problem["reason"] == "mixed_script" and len(problem["findings"]) == 2
+
+
+def test_resummarize_reason_prefers_non_korean_and_conflict_reports_no_fixes(gemini):
+    answers(gemini, "번역", *["블룸버グ에", "日本語の要約です"] * 3)
+    store = FakeStore({D1: [ja_post(1, JA_TERMS_LONG)]})
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+    assert summary.failed[0]["reason"] == "non_korean"
+
+    answers(gemini, *["라피ダス가 증산"] * 20)
+    store = FakeStore({D1: [ja_post(1, JA_TERMS)]})
+    store.conflict_dates.add(D1)
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+    assert summary.conflict_dates == [D1] and summary.auto_fixes == []

@@ -5,12 +5,14 @@ Gemini 가 일본어 글을 한국어로 옮길 때 용어의 일부가 일본�
 같은 용어는 다시 요청해도 같은 자리에서 또 깨지므로, 용어 목록(tweet_terms_ja_ko.json)으로 고칠 수 있는 것은 여기서 고친다.
 글자만 다루는 순수 함수이며 GCS·Gemini 등 외부에 접속하지 않는다.
 
-고치는 것 (fix_text). 원칙은 "확실하지 않으면 바꾸지 않는다" 이다.
+고치는 것 (fix_text). 원칙은 "확실하지 않으면 바꾸지 않는다" 이다. 고치지 못한 값은 대개 품질 검사에 걸려 다시 요청되지만,
+잘못 고친 값은 한글만 남아 검사를 통과하고 그대로 저장되기 때문이다.
   - 깨진 낱말  : "한국어 표기의 앞부분 + 일본어 표기의 일부 + 한국어 표기의 뒷부분" 으로 앞뒤 조각이 모두 맞는 것
   - 남은 용어  : 괄호·인용 밖에 일본어 표기가 통째로 남은 것 (키옥시아 대신 キオクシア)
   - 깨진 모양  : 원문에 없는 글자(중국어 간체 등)로 깨진 것은 목록에 적은 모양과 정확히 같을 때만 (반导体 -> 반도체)
   - 표기 통일  : 용어에 unify 를 적은 것만 (라피다스·라피두스 -> 라피더스)
-앞의 두 가지와 표기 통일은 원문에 그 용어(ja 또는 en)가 있을 때만 한다. 고친 뒤 같은 말이 겹치면(브로드컴(브로드컴)) 하나로 줄이고,
+깨진 낱말은 옆의 한글을 가장 적게 쓰는 용어로 고친다. 옆 낱말은 삼키거나 지우지 않는다. (半導体 장비 -> 반도체 장비)
+깨진 모양 외에는 원문에 그 용어(ja 또는 en)가 있을 때만 한다. 고친 뒤 같은 말이 겹치면(브로드컴(브로드컴)) 하나로 줄이고,
 바꾼 낱말 바로 뒤의 조사를 받침에 맞춘다.
 
 용어 목록 파일의 형식 (UTF-8 JSON)
@@ -59,6 +61,13 @@ _JOSA_PAIRS = (("과", "와"), ("이", "가"), ("을", "를"), ("은", "는"), (
                ("으로의", "로의"), ("으로는", "로는"), ("으로도", "로도"), ("으로부터", "로부터"),
                ("으로서", "로서"), ("으로써", "로써"))
 _JOSA = {josa: pair for pair in _JOSA_PAIRS for josa in pair}
+# 용어 바로 뒤에 붙을 수 있는 말: 용·들·하는 같은 말과 조사. 뒤의 한글이 이것과 정확히 맞으면 그 앞에서 용어가 끝난 것으로 본다.
+# 그 밖의 한글은 용어의 남은 조각일 수 있다 (半導体조 장비, 日立타치제작소). 저장된 번역에서 용어 뒤에 실제로 붙은 말로 정했다
+_WORD_ENDING_PATTERN = re.compile(
+    "(?:용|들|형|급|제|화|별|당|끼리|업계|업체|기업|시장|산업|미터|하는|하고|하여|되는|되고)?(?:" + "|".join(sorted(
+        {*_JOSA, "의", "에", "에서", "에게", "에는", "에도", "에의", "에서는", "에서도", "에서의", "도", "만", "만의", "까지", "부터",
+         "보다", "이나", "나", "이라는", "라는", "이라고", "라고", "이며", "며", "이고", "이다", "다", "인", "입니다", "이었다", "였다",
+         "뿐만", "조차", "로서는", "으로서는", "로서의", "으로서의"}, key=len, reverse=True)) + ")?")
 
 # 고친 내역(before·after)에 남기는 앞뒤 글자 수의 한도
 _REPORT_CONTEXT = 15
@@ -202,10 +211,12 @@ def _same_word(left: str, right: str) -> bool:
 def _match_before(value: str, start: int, form: str) -> list:
     """
     value 의 start 바로 앞이 한국어 표기(form)의 앞부분으로 끝나는 경우를 모두 찾습니다. 낱말의 처음부터 맞아야 한다.
+    띄어 쓴 한 글자는 다른 낱말(이, 세)일 수 있어 조각으로 보지 않는다.
     :return: [(시작 위치, 맞은 글자 수)]
     """
     matches = []
-    for size in range(1, len(form) + 1):
+    separated = start > 0 and value[start - 1] in _SEPARATORS
+    for size in range(2 if separated else 1, len(form) + 1):
         index = start
         for ch in reversed(form[:size]):
             if index > 0 and value[index - 1] in _SEPARATORS:
@@ -219,13 +230,27 @@ def _match_before(value: str, start: int, form: str) -> list:
     return matches
 
 
+def _ends_word(form: str, value: str, index: int) -> bool:
+    """한국어 표기(form)를 value[index] 앞에 놓으면 거기서 낱말이 끝나는지 (다른 글자가 이어지지 않거나 접미사·조사만 이어짐)"""
+    if index == len(value) or not _same_word(form[-1], value[index]):
+        return True
+    match = _HANGUL_RUN_PATTERN.match(value, index)
+    following = match.group(0) if match else ""
+    if not _WORD_ENDING_PATTERN.fullmatch(following) or not following:
+        return False
+    # 표기의 끝 글자가 또 나오면 조사가 아니라 남은 조각일 수 있다 (インド도, 닛経이). 받침에 맞는 조사일 때만 조사로 본다 (安川와)
+    return following[0] != form[-1] or (following in _JOSA and _josa_for(form, following) == following)
+
+
 def _match_after(value: str, end: int, form: str) -> list:
     """
-    value 의 end 바로 뒤가 한국어 표기(form)의 뒷부분으로 시작하는 경우를 모두 찾습니다. 뒤에는 조사 등 한글이 이어질 수 있다.
+    value 의 end 바로 뒤가 한국어 표기(form)의 뒷부분으로 시작하는 경우를 모두 찾습니다. 거기서 낱말이 끝나야 하고,
+    띄어 쓴 한 글자는 조각으로 보지 않는다. 다음 낱말의 앞 글자를 용어의 끝으로 삼키지 않기 위해서다. (センサ 서비스)
     :return: [(끝 위치, 맞은 글자 수)]
     """
     matches = []
-    for size in range(1, len(form) + 1):
+    separated = end < len(value) and value[end] in _SEPARATORS
+    for size in range(2 if separated else 1, len(form) + 1):
         index = end
         for ch in form[-size:]:
             if index < len(value) and value[index] in _SEPARATORS:
@@ -234,9 +259,7 @@ def _match_after(value: str, end: int, form: str) -> list:
                 break
             index += 1
         else:
-            following = value[index] if index < len(value) else ""
-            if not (following and (_JA_PATTERN.match(following)
-                                   or (_is_ascii_word(value[index - 1]) and _is_ascii_word(following)))):
+            if _ends_word(form, value, index):
                 matches.append((index, size))
     return matches
 
@@ -245,9 +268,12 @@ def _match_term(value: str, start: int, end: int, term: Term) -> list:
     """
     value[start:end](이어진 일본어 구간)를 이 용어의 남은 조각으로 볼 수 있는 경우를 모두 찾습니다.
     남은 조각이 일본어 표기의 처음부터이면 앞에 한국어 조각이 없어야 하고, 처음이 아니면 있어야 한다. 끝도 같다.
-    :return: [(시작, 끝, 일본어 표기의 길이, 한글 조각이 있는지)]
+    거기서 낱말이 끝나는 경우가 있으면 그것만 쓴다. (メモリ리: メモリ + 리 가 아니라 メモリー 의 끝이 "리"로 남은 것)
+    :return: [(시작, 끝)]
     """
     fragment = _normalize_ja(value[start:end])
+    # 장음 부호만으로는 어느 용어의 조각인지 알 수 없으므로 앞의 한국어 표기가 온전할 때만 본다 (서버ー)
+    only_mark = not fragment.strip("ー")
     candidates = []
     for ja in term.ja:
         position = ja.find(fragment)
@@ -260,22 +286,19 @@ def _match_term(value: str, start: int, end: int, term: Term) -> list:
                     befores = [] if joined else [(start, 0)]
                 else:
                     befores = [m for m in _match_before(value, start, form)
-                               if abs(m[1] / len(form) - head) <= _POSITION_TOLERANCE]
+                               if abs(m[1] / len(form) - head) <= _POSITION_TOLERANCE
+                               and (m[1] == len(form) or not only_mark)]
                 if position + len(fragment) == len(ja):
-                    # 표준 표기의 끝 글자가 바로 뒤에 또 있으면 그 글자까지 용어의 일부다 (メーカー사 -> 제조사사)
-                    following = _HANGUL_RUN_PATTERN.match(value, end)
-                    repeated = (following and following.group(0)[0] == term.ko[-1] and following.group(0) not in _JOSA)
-                    afters = [] if repeated else [(end, 0)]
+                    afters = [(end, 0)]
                 else:
                     afters = [m for m in _match_after(value, end, form)
                               if abs(1 - m[1] / len(form) - tail) <= _POSITION_TOLERANCE]
                 for before, before_size in befores:
                     for after, after_size in afters:
                         if before_size + after_size <= len(form):
-                            korean = any(_is_hangul(ch) for ch in value[before:start] + value[end:after])
-                            candidates.append((before, after, len(ja), korean))
+                            candidates.append((before, after))
             position = ja.find(fragment, position + 1)
-    return candidates
+    return [span for span in candidates if _ends_word(term.ko, value, span[1])] or candidates
 
 
 def _paren_spans(value: str) -> list:
@@ -314,6 +337,25 @@ def _overlaps(start: int, end: int, spans) -> bool:
     return any(start < span_end and span_start < end for span_start, span_end in spans)
 
 
+def _choose(value: str, candidates: list):
+    """
+    한 일본어 구간의 후보 [(시작, 끝, 용어)] 중 쓸 것을 고릅니다.
+    옆의 한글을 가장 적게 쓰는 후보를 고르고, 그런 후보가 서로 다른 용어면(도쿄大学: 도쿄대, 도쿄과학대) 고르지 않는다.
+    더 넓은 후보는 고친 글이 띄어쓰기만 다를 때 표준 띄어쓰기를 따르려고 쓴다. (에ッジAI -> 엣지 AI, 半導体 장비 는 반도체 제조 장비 가 아니다)
+    고른 자리에서 낱말이 끝나지 않으면 뒤의 한글이 용어의 남은 조각일 수 있으므로 고르지 않는다. (半導体조 장비)
+    :return: (시작, 끝, 용어). 고를 수 없으면 None
+    """
+    width = min((right - left for left, right, _ in candidates), default=0)
+    narrowest = [candidate for candidate in candidates if candidate[1] - candidate[0] == width]
+    if len({(left, right, term.ko) for left, right, term in narrowest}) != 1:
+        return None
+    left, right, term = narrowest[0]
+    same = [other for other in candidates if other[0] <= left and right <= other[1]
+            and _compact(value[other[0]:left] + term.ko + value[right:other[1]]) == _compact(other[2].ko)]
+    chosen = max(same, key=lambda other: other[1] - other[0], default=narrowest[0])
+    return chosen if _ends_word(chosen[2].ko, value, chosen[1]) else None
+
+
 def _find_edits(value: str, source: str, term_list: TermList) -> list:
     """고칠 곳을 모두 찾습니다. 서로 겹치지 않으며 앞에서부터 차례로 돌려준다"""
     links = [match.span() for match in _LINK_PATTERN.finditer(value)]
@@ -323,10 +365,6 @@ def _find_edits(value: str, source: str, term_list: TermList) -> list:
         if not _overlaps(start, end, links) and not _overlaps(start, end, [(e.start, e.end) for e in edits]):
             edits.append(_Edit(start, end, new, forms))
 
-    for broken, ko in term_list.broken_shapes:
-        for match in re.finditer(re.escape(broken), value):
-            add(match.start(), match.end(), ko, (ko,))
-
     source_ja = _normalize_ja(source)
     source_lower = source_ja.lower()
     in_source = [term for term in term_list.terms
@@ -334,25 +372,25 @@ def _find_edits(value: str, source: str, term_list: TermList) -> list:
     for term in in_source:
         for word in term.unify:
             for match in re.finditer(re.escape(word), value):
-                add(match.start(), match.end(), term.ko, term.forms)
+                if match.start() == 0 or not _is_hangul(value[match.start() - 1]):      # 다른 낱말의 일부 (올라피다지만)
+                    add(match.start(), match.end(), term.ko, term.forms)
 
     tags = [match.span() for match in _TAG_PATTERN.finditer(value)]
     originals = _original_text_spans(value)
     for run in _JA_RUN_PATTERN.finditer(value):
         start, end = run.span()
-        candidates = []
-        for term in in_source:
-            for left, right, size, korean in _match_term(value, start, end, term):
-                # 한글 조각이 없으면 통째로 남은 용어다. 병기·인용·태그 안의 원문 표기는 정상이므로 두고, 깨진 낱말만 고친다
-                if korean or not _overlaps(start, end, originals + tags):
-                    candidates.append((right - left, size, left, right, term))
-        if not candidates:
+        chosen = _choose(value, [(*span, term) for term in in_source for span in _match_term(value, start, end, term)])
+        if chosen is None:
             continue
-        longest = max(candidate[:2] for candidate in candidates)
-        best = {(left, right, term.ko): term for *key, left, right, term in candidates if tuple(key) == longest}
-        if len(best) == 1:          # 가장 긴 용어로도 결과가 갈리면 바꾸지 않는다
-            (left, right, ko), term = best.popitem()
-            add(left, right, ko, term.forms)
+        left, right, term = chosen
+        # 한글 조각이 없으면 통째로 남은 용어다. 병기·인용·태그 안의 원문 표기는 정상이므로 두고, 깨진 낱말만 고친다
+        if _HANGUL_PATTERN.search(value[left:right]) or not _overlaps(start, end, originals + tags):
+            add(left, right, term.ko, term.forms)
+
+    # 용어로 고치지 못한 곳만 본다 (반도体材料 는 半導体材料 로 고칠 수 있다)
+    for broken, ko in term_list.broken_shapes:
+        for match in re.finditer(re.escape(broken), value):
+            add(match.start(), match.end(), ko, (ko,))
     return sorted(edits, key=lambda edit: edit.start)
 
 
@@ -385,39 +423,28 @@ def _ends_with_word(value: str, end: int, forms: tuple):
 
 def _merge_repeated(value: str, edits: list) -> list:
     """
-    고친 결과가 같은 말의 겹침이 되면 하나로 줄이도록 수정의 범위를 넓힙니다.
-    "브로드컴(브로드컴)", "키옥시아 키옥시아" 모두. 고친 낱말이 낀 겹침만 줄인다.
+    고친 결과가 "브로드컴(브로드컴)" 처럼 괄호 안팎이 같은 말이 되면 하나로 줄이도록 수정의 범위를 넓힙니다. 고친 낱말이 낀 것만 줄인다.
+    띄어 쓴 같은 말은 겹친 것인지 확실하지 않으므로 지우지 않는다. (ダイヤモンド 다이아몬드 파운드리)
     """
     merged, index = [], 0
     while index < len(edits):
         edit = edits[index]
         index += 1
         same = {_compact(form) for form in edit.forms}
-        # 앞의 같은 말: "키옥시아 [キオクシア]", "브로드컴([브로드コム])"
+        # 앞의 같은 말: "브로드컴([브로드コム])"
         limit = merged[-1].end if merged else 0
-        if edit.start > limit and value[edit.start - 1] == " ":
-            start = _ends_with_word(value, edit.start - 1, edit.forms)
-            if start is not None and start >= limit:
-                edit.start = start
-        elif (edit.start > limit and value[edit.start - 1] in "(（" and value[edit.end:edit.end + 1] in (")", "）")):
+        if edit.start > limit and value[edit.start - 1] in "(（" and value[edit.end:edit.end + 1] in (")", "）"):
             opening = edit.start - 1
             word_end = opening - 1 if opening > 0 and value[opening - 1] == " " else opening
             start = _ends_with_word(value, word_end, edit.forms)
             if start is not None and start >= limit:
                 edit.start, edit.end = start, edit.end + 1
-        # 뒤의 같은 말: "[브로드コム](브로드컴)", "[브ロードコム](브로드コム)", "[キオクシア] 키옥시아"
+        # 뒤의 같은 말: "[브로드コム](브로드컴)", "[브ロードコム](브로드コム)"
         match = _PAREN_AFTER_PATTERN.match(value, edit.end)
         if match and _compact(_apply(value, edits[index:], *match.span(1))) in same:
             edit.end = match.end()
             while index < len(edits) and edits[index].start < edit.end:
                 index += 1
-        elif value[edit.end:edit.end + 1] == " ":
-            next_start = edits[index].start if index < len(edits) else len(value)
-            for form in edit.forms:
-                end = edit.end + 1 + len(form)
-                if value[edit.end + 1:end] == form and end <= next_start:
-                    edit.end = end
-                    break
         merged.append(edit)
     return merged
 
