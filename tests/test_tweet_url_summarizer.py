@@ -621,3 +621,658 @@ def test_local_only_text_output_and_on_exists_replace(tmp_path, monkeypatch, cap
     assert len(agg_data) == 2
     assert agg_data[0]["id"] == ID1
     assert agg_data[1]["id"] == ID2
+
+
+# ============================================================
+# 5. 가짜 GCS 버킷 (실제 UrlSummarizerStore 상속 체인 검증용)
+# ============================================================
+
+from google.api_core.exceptions import PreconditionFailed
+
+
+class FakeBlob:
+    def __init__(self, bucket, name: str, data: bytes = None, generation: int = None):
+        self.bucket = bucket
+        self.name = name
+        self._data = data
+        self.generation = generation
+
+    def download_as_bytes(self, if_generation_match=None):
+        entry = self.bucket._objects.get(self.name)
+        if entry is None:
+            raise KeyError(f"blob not found: {self.name}")
+        data, gen = entry
+        if if_generation_match is not None and gen != if_generation_match:
+            raise PreconditionFailed("generation mismatch on download")
+        return data
+
+    def upload_from_string(self, content, content_type=None, if_generation_match=None):
+        self.bucket.write_calls.append((self.name, if_generation_match))
+        if self.name in self.bucket.fail_upload_names:
+            err = self.bucket.fail_upload_names.pop(self.name)
+            raise err
+        raw = content if isinstance(content, bytes) else content.encode("utf-8")
+        entry = self.bucket._objects.get(self.name)
+        if if_generation_match == 0:
+            if entry is not None:
+                raise PreconditionFailed(f"already exists: {self.name}")
+        elif if_generation_match is not None:
+            if entry is None or entry[1] != if_generation_match:
+                raise PreconditionFailed(f"generation mismatch: {self.name}")
+        self.bucket._next_gen += 1
+        self.generation = self.bucket._next_gen
+        self.bucket._objects[self.name] = (raw, self.generation)
+
+
+class FakeBucket:
+    """google.cloud.storage.Bucket 최소 대역 (if_generation_match·copy_blob 조건 엄격 검증)"""
+
+    def __init__(self, name: str = "fake-bucket"):
+        self.name = name
+        self._objects = {}          # blob_name -> (bytes, generation)
+        self._next_gen = 100
+        self.write_calls = []       # (blob_name, if_generation_match)
+        self.copy_calls = []        # (src_name, dst_name)
+        self.fail_upload_names = {} # blob_name -> Exception (1회성 주입)
+
+    def put_bytes(self, name: str, data: bytes) -> int:
+        self._next_gen += 1
+        self._objects[name] = (data, self._next_gen)
+        return self._next_gen
+
+    def put_json(self, name: str, obj) -> int:
+        return self.put_bytes(name, json.dumps(obj, ensure_ascii=False, indent=4).encode("utf-8"))
+
+    def get_bytes(self, name: str):
+        entry = self._objects.get(name)
+        return entry[0] if entry is not None else None
+
+    def get_json(self, name: str):
+        raw = self.get_bytes(name)
+        return json.loads(raw.decode("utf-8")) if raw is not None else None
+
+    def get_blob(self, name: str):
+        entry = self._objects.get(name)
+        if entry is None:
+            return None
+        return FakeBlob(self, name, entry[0], entry[1])
+
+    def blob(self, name: str):
+        entry = self._objects.get(name)
+        if entry is None:
+            return FakeBlob(self, name, None, None)
+        return FakeBlob(self, name, entry[0], entry[1])
+
+    def list_blobs(self, prefix: str = "", match_glob: str = None):
+        return [
+            FakeBlob(self, name, data, gen)
+            for name, (data, gen) in sorted(self._objects.items())
+            if name.startswith(prefix)
+        ]
+
+    def copy_blob(self, source_blob, destination_bucket, new_name=None,
+                  if_generation_match=None, if_source_generation_match=None):
+        dst_name = new_name or source_blob.name
+        self.copy_calls.append((source_blob.name, dst_name))
+        src_entry = self._objects.get(source_blob.name)
+        if src_entry is None:
+            raise PreconditionFailed("source missing")
+        src_data, src_gen = src_entry
+        if if_source_generation_match is not None and src_gen != if_source_generation_match:
+            raise PreconditionFailed("source generation mismatch")
+        if if_generation_match == 0 and dst_name in destination_bucket._objects:
+            raise PreconditionFailed("destination already exists")
+        destination_bucket.put_bytes(dst_name, src_data)
+
+
+def make_store(bucket=None):
+    b = bucket if bucket is not None else FakeBucket()
+    return tus.UrlSummarizerStore(b), b
+
+
+def sample_existing_post(post_id="100", user=USER_KNOWN, text="Existing post text here."):
+    return {
+        "url": f"https://x.com/{user}/status/{post_id}",
+        "id": str(post_id),
+        "created_at": "2026-12-10T01:00:00.000Z",
+        "text": text,
+        "image_urls": [],
+    }
+
+
+def sample_existing_agg(post_id="100", user=USER_KNOWN, text="Existing post text here."):
+    return {
+        **sample_existing_post(post_id, user, text),
+        "translated_text": "기존 번역입니다.",
+    }
+
+
+# ============================================================
+# 6. --dry-run (기본 동작) 테스트
+# ============================================================
+
+def test_dry_run_default_makes_zero_external_calls_and_zero_writes(tmp_path, monkeypatch, capsys):
+    store, bucket = make_store()
+    work_dir = tmp_path / "never_created"
+
+    # FxTwitter·Gemini 호출 시 즉시 실패하게 함
+    def fail_gemini(*args, **kwargs):
+        raise AssertionError("dry-run 에서 Gemini 를 호출하면 안 됩니다")
+
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", fail_gemini)
+    # 플래그 생략 -> 기본 --dry-run
+    non_batch_utc = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+    code = tus.main(
+        ["--work-dir", str(work_dir), "--format", "json", f"https://x.com/{USER_EXTRA}/status/{ID1}"],
+        store=store,
+        now_fn=lambda: non_batch_utc,
+    )
+    assert code == 0
+    assert not work_dir.exists()
+    assert bucket.write_calls == []
+    assert bucket.copy_calls == []
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_mode"] == "dry_run"
+    assert payload["totals"]["fx_requests"] == 0
+    assert payload["totals"]["gemini_calls"] == 0
+    item = payload["items"][0]
+    assert item["status"] == tus.ITEM_PLANNED
+    assert item["is_extra_account"] is True
+    assert item["gcs"]["primary_action"] == "create"
+    assert item["gcs"]["agg_action"] == "create"
+    assert item["dry_run"]["cache_exists"] is False
+    assert item["dry_run"]["expected_gemini_calls"] is None
+
+
+def test_dry_run_with_cache_estimates_gemini_calls_and_checks_existing(tmp_path, capsys):
+    store, bucket = make_store()
+    # raw 캐시 미리 배치 (EN_LONG -> 예상 3회)
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG)
+    tsh.write_json_atomic(
+        tsf.raw_path(str(tmp_path), ID1),
+        {"post_id": ID1, "url": status["url"], "body": {"code": 200, "status": status}},
+    )
+    # GCS 에는 다른 글 1건 존재 -> append 계획
+    bucket.put_json(store.user_posts_name(YMD1, USER_KNOWN), {"data": [sample_existing_post()]})
+    bucket.put_json(store.agg_name(YMD1), [sample_existing_agg()])
+
+    non_batch_utc = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+    code = tus.main(
+        ["--dry-run", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        store=store,
+        now_fn=lambda: non_batch_utc,
+    )
+    assert code == 0
+    item = json.loads(capsys.readouterr().out)["items"][0]
+    assert item["dry_run"]["cache_usable"] is True
+    assert item["dry_run"]["expected_gemini_calls"] == 3
+    assert item["gcs"]["primary_action"] == "append"
+    assert item["gcs"]["agg_action"] == "append"
+    assert bucket.write_calls == []
+
+
+def test_dry_run_detects_case_conflict_bad_file_and_batch_window(tmp_path, capsys):
+    store, bucket = make_store()
+    # 대소문자 충돌 파일
+    bucket.put_json(f"{tib.DATA_BASE_PATH}/{YMD1}/Semi_Journal_JP_posts.json", {"data": []})
+    code1 = tus.main(
+        ["--dry-run", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        store=store,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code1 == 1
+    item1 = json.loads(capsys.readouterr().out)["items"][0]
+    assert item1["status"] == tus.ITEM_CASE_CONFLICT
+    assert item1["gcs"]["case_conflict"] == "Semi_Journal_JP_posts.json"
+
+    # 파손된 누적 파일
+    store2, bucket2 = make_store()
+    bucket2.put_bytes(store2.agg_name(YMD1), b"{corrupted json")
+    code2 = tus.main(
+        ["--dry-run", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        store=store2,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code2 == 1
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_BAD_FILE
+
+    # UTC 오늘 + KST 19:40 배치 시간대 (10:40 UTC) -> 경고 표시, 종료 코드는 0
+    store3, _ = make_store()
+    batch_now = dt.datetime(2026, 12, 10, 10, 40, 0, tzinfo=dt.timezone.utc)
+    code3 = tus.main(
+        ["--dry-run", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        store=store3,
+        now_fn=lambda: batch_now,
+    )
+    assert code3 == 0
+    item3 = json.loads(capsys.readouterr().out)["items"][0]
+    assert item3["dry_run"]["in_batch_window"] is True
+    assert item3["dry_run"]["batch_window"] == "19:40"
+
+
+def test_dry_run_i_web_status_without_cache(tmp_path, capsys):
+    store, bucket = make_store()
+    bucket.put_json(store.agg_name(YMD1), [sample_existing_agg(post_id=ID1, user=USER_KNOWN)])
+
+    code = tus.main(
+        ["--dry-run", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/i/web/status/{ID1}"],
+        store=store,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code == 0
+    item = json.loads(capsys.readouterr().out)["items"][0]
+    assert item["gcs"]["primary_action"] == "pending_user_resolution"
+    assert item["gcs"]["agg_action"] == "skip_exists"
+    assert item["dry_run"]["expected_gemini_calls"] == 0
+
+
+# ============================================================
+# 7. --execute GCS 안전 반영 및 안전장치 6종
+# ============================================================
+
+def test_execute_creates_new_date_files_with_gen_0_and_syncs_local(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    store, bucket = make_store()
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG, photos=[make_photo("NewPic", "jpg")])
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    code = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    item = payload["items"][0]
+    assert item["status"] == tus.ITEM_OK
+    assert item["gcs"]["primary_action"] == "created"
+    assert item["gcs"]["agg_action"] == "created"
+    assert item["gcs"]["primary_backup"] is None
+    assert item["gcs"]["agg_backup"] is None
+    # 신규 생성은 generation=0 조건부 쓰기, 백업 없음
+    assert bucket.copy_calls == []
+    assert bucket.write_calls == [
+        (store.user_posts_name(YMD1, USER_KNOWN), 0),
+        (store.agg_name(YMD1), 0),
+    ]
+
+    # 로컬 파일 바이트 == GCS 업로드 바이트 일치 검증
+    local_primary_bytes = open(tsh.local_posts_path(USER_KNOWN, YMD1, str(tmp_path)), "rb").read()
+    local_agg_bytes = open(tus.local_agg_path(str(tmp_path), YMD1), "rb").read()
+    assert local_primary_bytes == bucket.get_bytes(store.user_posts_name(YMD1, USER_KNOWN))
+    assert local_agg_bytes == bucket.get_bytes(store.agg_name(YMD1))
+
+    # 실행 보고서 저장 확인
+    assert payload["report_path"] and os.path.exists(payload["report_path"])
+    report = json.loads(open(payload["report_path"], encoding="utf-8").read())
+    assert report["items"][0]["gcs"]["primary_action"] == "created"
+    assert report["items"][0]["gcs"]["agg_action"] == "created"
+
+
+def test_execute_appends_to_existing_with_backup_and_preserves_first_backup(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    store, bucket = make_store()
+
+    existing_p = sample_existing_post("555", USER_KNOWN)
+    existing_a = sample_existing_agg("555", USER_KNOWN)
+    orig_primary_gen = bucket.put_json(store.user_posts_name(YMD1, USER_KNOWN), {"data": [existing_p]})
+    orig_agg_gen = bucket.put_json(store.agg_name(YMD1), [existing_a])
+    orig_primary_bytes = bucket.get_bytes(store.user_posts_name(YMD1, USER_KNOWN))
+    orig_agg_bytes = bucket.get_bytes(store.agg_name(YMD1))
+
+    status1 = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG)
+    status2 = make_status(post_id=ID2, user=USER_KNOWN, text=EN_SHORT)
+    client = FakeFxClient({ID1: [ok_fetch(status1)], ID2: [ok_fetch(status2)]})
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 2건 연속 반영 (1건째가 최초 백업 생성, 2건째는 최초 백업 보존)
+    code = tus.main(
+        [
+            "--execute",
+            "--work-dir",
+            str(tmp_path),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+            f"https://x.com/{USER_KNOWN}/status/{ID2}",
+        ],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [i["gcs"]["primary_action"] for i in payload["items"]] == ["appended", "appended"]
+    assert [i["gcs"]["agg_action"] for i in payload["items"]] == ["appended", "appended"]
+
+    # 최초 백업 경로 및 내용 불변 검증
+    assert bucket.get_bytes(store.user_posts_backup_name(YMD1, USER_KNOWN)) == orig_primary_bytes
+    assert bucket.get_bytes(store.backup_name(YMD1)) == orig_agg_bytes
+    assert store.backup_name(YMD1) == f"news_data_backup/url_summarizer/{YMD1}/summarized_posts_agg.json"
+    assert store.user_posts_backup_name(YMD1, USER_KNOWN) == (
+        f"news_data_backup/url_summarizer/{YMD1}/{USER_KNOWN}_posts.json"
+    )
+
+    # 첫 업로드에 기존 generation 이 사용되었는지 확인
+    assert bucket.write_calls[0] == (store.user_posts_name(YMD1, USER_KNOWN), orig_primary_gen)
+    assert bucket.write_calls[1] == (store.agg_name(YMD1), orig_agg_gen)
+
+    # 기존 항목이 0번에 그대로 보존되고 끝에 2건 추가됨
+    final_primary = bucket.get_json(store.user_posts_name(YMD1, USER_KNOWN))["data"]
+    final_agg = bucket.get_json(store.agg_name(YMD1))
+    assert final_primary[0] == existing_p
+    assert [p["id"] for p in final_primary] == ["555", ID1, ID2]
+    assert final_agg[0] == existing_a
+    assert [p["id"] for p in final_agg] == ["555", ID1, ID2]
+
+
+def test_execute_skip_existing_by_post_id_makes_zero_gemini_and_gcs_writes(tmp_path, monkeypatch, capsys):
+    def fail_gemini(*args, **kwargs):
+        raise AssertionError("중복 skip 시 Gemini 를 호출하면 안 됩니다")
+
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", fail_gemini)
+    store, bucket = make_store()
+    # GCS 에는 URL 대소문자가 다르지만 같은 post_id 가 이미 존재
+    existing_diff_case = {
+        "url": f"https://x.com/Semi_Journal_JP/status/{ID1}",
+        "id": ID1,
+        "created_at": "2026-12-10T09:30:15.000Z",
+        "text": EN_LONG,
+        "image_urls": [],
+    }
+    bucket.put_json(store.user_posts_name(YMD1, USER_KNOWN), {"data": [existing_diff_case]})
+    bucket.put_json(store.agg_name(YMD1), [{**existing_diff_case, "translated_text": "기존 번역", "title": "제목", "summary": "요약"}])
+
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+
+    code = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code == 0
+    assert bucket.write_calls == []
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["totals"]["already_exists"] == 1
+    assert payload["totals"]["gemini_calls"] == 0
+    assert payload["items"][0]["status"] == tus.ITEM_ALREADY_EXISTS
+
+
+def test_execute_replace_in_place_warns_daily_mail_and_rejects_duplicates(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    store, bucket = make_store()
+
+    p0 = sample_existing_post("100", USER_KNOWN)
+    p1_old = sample_existing_post(ID1, USER_KNOWN, text="Old text before replace")
+    p2 = sample_existing_post("200", USER_KNOWN)
+    bucket.put_json(store.user_posts_name(YMD1, USER_KNOWN), {"data": [p0, p1_old, p2]})
+    bucket.put_json(
+        store.agg_name(YMD1),
+        [
+            sample_existing_agg("100", USER_KNOWN),
+            {**p1_old, "translated_text": "예전 번역"},
+            sample_existing_agg("200", USER_KNOWN),
+        ],
+    )
+    # 당일 메일용 파일 존재 -> 경고 확인
+    bucket.put_json(store.daily_mail_posts_name(YMD1), [])
+
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+
+    code = tus.main(
+        [
+            "--execute",
+            "--on-exists",
+            "replace",
+            "--work-dir",
+            str(tmp_path),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+        ],
+        client=client,
+        store=store,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code == 0
+    item = json.loads(capsys.readouterr().out)["items"][0]
+    assert item["gcs"]["primary_action"] == "replaced"
+    assert item["gcs"]["agg_action"] == "replaced"
+    assert item["gcs"]["daily_mail_exists"] is True
+
+    # 인덱스 1만 교체되고 0, 2는 그대로 유지
+    final_agg = bucket.get_json(store.agg_name(YMD1))
+    assert [p["id"] for p in final_agg] == ["100", ID1, "200"]
+    assert final_agg[0] == sample_existing_agg("100", USER_KNOWN)
+    assert final_agg[2] == sample_existing_agg("200", USER_KNOWN)
+    assert final_agg[1]["text"] == EN_LONG.rstrip()
+
+    # 중복 2건 이상이면 replace 거부 (Gemini 0회, 쓰기 0회)
+    store2, bucket2 = make_store()
+    bucket2.put_json(store2.user_posts_name(YMD1, USER_KNOWN), {"data": [p1_old, p1_old]})
+    bucket2.put_json(store2.agg_name(YMD1), [{**p1_old, "translated_text": "a"}])
+    gemini2 = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini2)
+
+    code2 = tus.main(
+        [
+            "--execute",
+            "--on-exists",
+            "replace",
+            "--work-dir",
+            str(tmp_path),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+        ],
+        client=client,
+        store=store2,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code2 == 1
+    assert gemini2.prompts == []
+    assert bucket2.write_calls == []
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_DUPLICATE_IN_GCS
+
+
+def test_execute_quality_flagged_blocked_by_default_and_allowed_with_flag(tmp_path, monkeypatch, capsys):
+    # 3회 모두 용어 자동 교정으로 해결되지 않는 일본어 미번역 문자열 반환 -> quality_flagged
+    def always_bad(n, prompt, options):
+        if "제목" in prompt or "title" in prompt.lower():
+            return "未翻訳テストタイトルです"
+        if "3줄" in prompt or "요약" in prompt or "summarize" in prompt.lower():
+            return "- 반도체 수요가 큽니다.\n- 공급이 부족합니다.\n- 투자가 늡니다."
+        return "これは翻訳されていないテスト文章のままです。"
+
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", FakeGemini(handler=always_bad))
+    store, bucket = make_store()
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=JA_LONG, lang="ja")
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 기본: 로컬은 저장, GCS 는 차단 (종료 코드 1)
+    code1 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code1 == 1
+    assert bucket.write_calls == []
+    assert os.path.exists(tus.local_agg_path(str(tmp_path), YMD1))
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_QUALITY_BLOCKED
+
+    # --allow-flagged 명시 시 GCS 반영 허용 (종료 코드 0)
+    code2 = tus.main(
+        [
+            "--execute",
+            "--allow-flagged",
+            "--work-dir",
+            str(tmp_path),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+        ],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code2 == 0
+    assert len(bucket.write_calls) == 2
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_OK
+
+
+def test_execute_idempotency_after_agg_failure_and_concurrent_modification(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    store, bucket = make_store()
+    # 1차 성공 후 2차 업로드 시 PreconditionFailed -> ConcurrentModificationError 주입
+    bucket.fail_upload_names[store.agg_name(YMD1)] = PreconditionFailed("race on agg")
+
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 1차 실행: 1차 업로드 성공, 2차 충돌로 실패
+    code1 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code1 == 1
+    item1 = json.loads(capsys.readouterr().out)["items"][0]
+    assert item1["status"] == tus.ITEM_CONFLICT
+    assert item1["gcs"]["primary_action"] == "created"
+    assert bucket.get_bytes(store.user_posts_name(YMD1, USER_KNOWN)) is not None
+    assert bucket.get_bytes(store.agg_name(YMD1)) is None
+
+    # 2차 재실행 (멱등성): raw 캐시 재사용(요청 0회), 1차는 already_exists 로 건너뛰고 2차만 생성 완료!
+    code2 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code2 == 0
+    assert client.calls == [ID1]
+    item2 = json.loads(capsys.readouterr().out)["items"][0]
+    assert item2["gcs"]["primary_action"] == "already_exists"
+    assert item2["gcs"]["agg_action"] == "created"
+    assert bucket.get_bytes(store.agg_name(YMD1)) is not None
+
+
+def test_execute_batch_window_blocks_today_and_yesterday_but_allows_past(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+
+    # KST 19:40 배치 시간대 = UTC 10:40
+    # 1) 대상 일자(20261210)가 UTC 오늘일 때 -> 차단
+    store1, bucket1 = make_store()
+    today_batch = dt.datetime(2026, 12, 10, 10, 40, 0, tzinfo=dt.timezone.utc)
+    code1 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store1,
+        now_fn=lambda: today_batch,
+    )
+    assert code1 == 1
+    assert client.calls == []
+    assert gemini.prompts == []
+    assert bucket1.write_calls == []
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_BATCH_WINDOW
+
+    # 2) 대상 일자(20261210)가 UTC 어제일 때 (현재 2026-12-11 10:40 UTC) -> 차단
+    yesterday_batch = dt.datetime(2026, 12, 11, 10, 40, 0, tzinfo=dt.timezone.utc)
+    code2 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store1,
+        now_fn=lambda: yesterday_batch,
+    )
+    assert code2 == 1
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_BATCH_WINDOW
+
+    # 3) 대상 일자(20261210)가 과거(2일 이상 전, 현재 2026-12-12 10:40 UTC) -> 배치 시간대여도 허용!
+    past_batch = dt.datetime(2026, 12, 12, 10, 40, 0, tzinfo=dt.timezone.utc)
+    code3 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store1,
+        now_fn=lambda: past_batch,
+    )
+    assert code3 == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_OK
+
+    # 4) 대상 일자(20261210)가 UTC 오늘이지만 배치 시간대 밖 (UTC 06:00 = KST 15:00) -> 허용!
+    store2, _ = make_store()
+    today_safe = dt.datetime(2026, 12, 10, 6, 0, 0, tzinfo=dt.timezone.utc)
+    code4 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store2,
+        now_fn=lambda: today_safe,
+    )
+    assert code4 == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_OK
+
+
+def test_execute_blocks_case_conflict_bad_file_and_summary_failure_without_gcs_writes(tmp_path, monkeypatch, capsys):
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_LONG)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 1) 대소문자 충돌 -> Gemini 0회, GCS 쓰기 0회
+    gemini1 = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini1)
+    store1, bucket1 = make_store()
+    bucket1.put_json(f"{tib.DATA_BASE_PATH}/{YMD1}/Semi_Journal_JP_posts.json", {"data": []})
+    code1 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store1,
+        now_fn=lambda: now,
+    )
+    assert code1 == 1
+    assert gemini1.prompts == []
+    assert bucket1.write_calls == []
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_CASE_CONFLICT
+
+    # 2) 파손된 GCS JSON -> 덮어쓰지 않고 중단
+    store2, bucket2 = make_store()
+    bucket2.put_bytes(store2.user_posts_name(YMD1, USER_KNOWN), b"not-json")
+    code2 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store2,
+        now_fn=lambda: now,
+    )
+    assert code2 == 1
+    assert bucket2.write_calls == []
+    assert bucket2.get_bytes(store2.user_posts_name(YMD1, USER_KNOWN)) == b"not-json"
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_BAD_FILE
+
+    # 3) 요약 실패(API_ERR) -> GCS 1차·2차 모두 미반영
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", FakeGemini(handler=lambda n, p, o: API_ERR))
+    store3, bucket3 = make_store()
+    code3 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store3,
+        now_fn=lambda: now,
+    )
+    assert code3 == 1
+    assert bucket3.write_calls == []
+    assert json.loads(capsys.readouterr().out)["items"][0]["status"] == tus.ITEM_SUMMARY_FAILED
+
