@@ -1390,7 +1390,7 @@ RETRY_WRONG_AMOUNTS = ("Your previous answer had an amount of money that does no
 def retry_instruction(value: str, source: str, problem: dict) -> str:
     """
     (summarize, resummarize) 품질 검사에 걸린 필드를 다시 요청할 때 덧붙일 지시. 직전 답과 원문은 다시 넣지 않는다.
-    금액이 틀렸으면 원문의 금액과 그 한국어 표기를 함께 준다. (1209億ドル = 1,209억 달러)
+    금액이 틀렸으면 원문의 금액과 그 한국어 표기를 함께 준다. (1209億ドル = 1,209억 달러. 어림수와 나라 이름 없는 元 은 빠지므로 전체 목록이라고 하지 않는다)
     :param value: 걸린 값
     :param problem: 그 값의 find_value_problem 결과
     """
@@ -1402,7 +1402,7 @@ def retry_instruction(value: str, source: str, problem: dict) -> str:
         instructions.append(RETRY_BROKEN_WORDS)
     if has_kana(source) and tweet_amount_check.find_wrong_amounts(value, source):
         guide = tweet_amount_check.amount_guide(source)
-        instructions.append(RETRY_WRONG_AMOUNTS + (f" In Korean, the amounts in the text are: {guide}" if guide else ""))
+        instructions.append(RETRY_WRONG_AMOUNTS + (f" In Korean, some of the amounts in the text are: {guide}" if guide else ""))
     return "\n".join(instructions)
 
 
@@ -1429,6 +1429,7 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
     """
     post_url, source = post.get("url"), post.get("text")
     accepted = {}      # 필드 이름 -> 검사를 통과한 값
+    # 점수는 사유를 가리지 않고 걸린 곳 수로 센다. 틀린 금액은 잘못된 사실이므로 일본어가 남은 곳보다 가볍게 세지 않는다
     best = {}          # 필드 이름 -> (점수, 값, 문제 또는 None, 교정 내역). 점수가 낮을수록 적게 걸린 값
     instructions = {}  # 필드 이름 -> 다시 요청할 때 덧붙일 지시
     rejections = []

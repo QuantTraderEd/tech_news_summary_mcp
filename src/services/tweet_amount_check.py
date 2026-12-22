@@ -11,7 +11,8 @@ Gemini 가 일본어 글을 옮길 때 통화를 바꾸거나(70兆円 -> 70조 
 원칙은 용어 교정(tweet_term_fix)과 같이 "확실하지 않으면 바꾸지 않는다" 이다. 읽을 수 없는 표기는 틀렸다고 보지도 않는다.
   - 번역의 "수십억 엔", "10억여 엔" 은 읽지 않는다. 원문의 数十億円·十数億円 은 범위(10억~100억, 10억~20억)로 읽어 그 안이면 맞는 것으로 본다
   - 통화 없이 쓴 원문의 수(3兆5000億→18兆8400億)는 어느 통화와도 맞는 것으로 본다
-  - "4원계", "제1원리", "100만 엔진" 처럼 통화가 아닌 말은 읽지 않는다 (_ENDING_PATTERN)
+  - 나라 이름 없는 元 은 위안·대만달러·홍콩달러 중 무엇인지 알 수 없다. 셋 다 맞는 것으로 보고, 고치거나 안내하는 근거로는 쓰지 않는다
+  - "4원계", "제1원리", "100만 엔진", "원가 절감" 처럼 통화가 아닌 말은 읽지 않는다 (_ENDING_PATTERN, _WON_WORD_PATTERN)
 """
 import re
 import unicodedata
@@ -38,7 +39,8 @@ _JA_CURRENCIES = {
     "USD": r"(?:米国?|US)? ?ドル",
     "JPY": r"(?:日本)?円",
     "KRW": r"(?:韓国)?ウォン",
-    "CNY": r"(?:中国)?(?:人民)?元(?![系素])",
+    "CNY": r"(?:中国人民|中国|人民)元",
+    "YUAN": r"元(?![系素])",      # 나라 이름 없는 元 (_YUAN_CURRENCIES 중 하나)
     "EUR": r"ユーロ",
     "GBP": r"(?:英)?ポンド",
     "INR": r"(?:インド)?ルピー",
@@ -54,6 +56,7 @@ _KO_CURRENCIES = {
     "GBP": r"(?:영국)? ?파운드",
     "INR": r"(?:인도)? ?루피",
 }
+_YUAN_CURRENCIES = ("CNY", "TWD", "HKD")
 # 고칠 때와 안내할 때 쓰는 한국어 표기
 _KO_NAMES = {"TWD": "대만달러", "HKD": "홍콩달러", "USD": "달러", "JPY": "엔", "KRW": "원", "CNY": "위안", "EUR": "유로",
              "GBP": "파운드", "INR": "루피"}
@@ -80,6 +83,8 @@ _TOKEN_PATTERN = re.compile(rf"({_NUMBER}) ?([{_UNITS}]*)")
 _ENDING_PATTERN = re.compile(
     r"(?:대|짜리|어치|규모|가량|정도|안팎|이상|이하|미만|초과|상당|수준|씩|선)?"
     rf"(?:{tweet_term_fix._WORD_ENDING_PATTERN.pattern}|(?:이었|였|입니|인데|이지|지만|이던)[가-힣]*)")
+# "원" 과 이어져 다른 낱말이 되는 말: 원가, 원로, 원인, 원형, 원하는 등. "100억 원인 반면" 처럼 통화가 맞는 것도 함께 읽지 않는다
+_WON_WORD_PATTERN = re.compile(r"가|로(?:의|는|도|부터|서|써)?|(?:인|형|용|제|화|하)[가-힣]*")
 _HANGUL_RUN_PATTERN = re.compile(r"[가-힣]*")
 # 받침이 있는 통화(엔·원·위안)와 없는 통화(달러·유로 등)를 서로 바꿔도 모양이 그대로인 말 (그 밖에는 조사 한 개만 맞출 수 있다)
 _SAME_ENDING_PATTERN = re.compile(r"(?:의|에|도|만|까지|부터|보다|대|짜리|어치|규모|가량|정도|이상|이하|상당)[가-힣]*")
@@ -103,8 +108,9 @@ class _Source:
 
     def has(self, value: Fraction, currency: str) -> bool:
         """번역의 금액이 원문의 금액 중 하나와 맞는지"""
-        return currency in self.unread or any(
-            source_currency in (None, currency) and (low <= value <= high or (low == high and _is_rounded(value, low)))
+        same = (None, currency, "YUAN") if currency in _YUAN_CURRENCIES else (None, currency)
+        return not self.unread.isdisjoint(same) or any(
+            source_currency in same and (low <= value <= high or (low == high and _is_rounded(value, low)))
             for low, high, source_currency in self.ranges)
 
 
@@ -164,7 +170,7 @@ def _read_amounts(text: str, positions: list, pattern: re.Pattern) -> tuple:
     for match in pattern.finditer(text):
         values = _parse_range(match.group("low"), match.group("high"))
         # 한 자리 원·元 은 통화가 아니라 개수일 수 있다 (4元系, 3원 촉매)
-        if not values or (match.lastgroup in ("KRW", "CNY") and values[-1] < 10):
+        if not values or (match.lastgroup in ("KRW", "YUAN") and values[-1] < 10):
             continue
         amounts.append(_Amount(values, match.lastgroup, (positions[match.start()], positions[match.end() - 1] + 1),
                                positions[match.start(match.lastgroup)]))
@@ -195,7 +201,8 @@ def _read_source(source: str) -> _Source:
 def _read_korean(value: str) -> list:
     """번역·제목·요약의 금액 목록 [_Amount]. 통화가 다른 낱말의 일부인 것은 뺀다"""
     return [amount for amount in _read_amounts(*_normalize(value), _KO_AMOUNT_PATTERN)[0]
-            if _ENDING_PATTERN.fullmatch(_following(value, amount))]
+            if _ENDING_PATTERN.fullmatch(_following(value, amount))
+            and not (amount.currency == "KRW" and _WON_WORD_PATTERN.fullmatch(_following(value, amount)))]
 
 
 def _following(value: str, amount: _Amount) -> str:
@@ -228,7 +235,8 @@ def fix_currency(value: str, source: str) -> tuple:
     """
     원문과 값은 같고 통화만 다른 금액의 통화를 고칩니다. (70兆円 -> "70조 원으로" 를 "70조 엔으로")
     그 값이 원문에서 한 통화로만 나올 때만 고친다. 받침이 달라지는 통화로 바꾸면 조사도 맞추고, 맞출 수 없는 말이 붙어 있으면
-    고치지 않는다. "대만달러"·"홍콩달러" 도 원문이 나라 이름을 줄여 쓴 것일 수 있어 "달러" 로 바꾸지 않는다.
+    고치지 않는다. "대만달러"·"홍콩달러" 도 원문이 나라 이름을 줄여 쓴 것일 수 있어 "달러" 로 바꾸지 않는다. 나라 이름 없는 元 으로도
+    고치지 않는다. (3000億元 -> "3000억 원" 은 어느 통화로 고칠지 알 수 없으므로 다시 요청한다)
     :return: (고친 값, 고친 내역 [{"before", "after"}]). 고칠 것이 없으면 (value, [])
     """
     if not isinstance(value, str) or not isinstance(source, str):
@@ -244,7 +252,7 @@ def fix_currency(value: str, source: str) -> tuple:
             continue
         found = set().union(*(currencies.get(number, {None}) for number in amount.values))
         currency = found.pop() if len(found) == 1 else None
-        if currency is None or (currency == "USD" and amount.currency in ("TWD", "HKD")):
+        if currency in (None, "YUAN") or (currency == "USD" and amount.currency in ("TWD", "HKD")):
             continue
         name, following = _KO_NAMES[currency], _following(value, amount)
         if (_has_final(name) != _has_final(_KO_NAMES[amount.currency]) and following
@@ -305,11 +313,16 @@ def _format_number(value: Fraction) -> str:
 
 
 def amount_guide(source: str) -> str:
-    """원문에서 읽은 금액마다 한국어 표기를 적은 글 ("1209億ドル = 1,209억 달러; 2〜3兆円 = 2조~3조 엔"). 없으면 "" """
+    """
+    원문에서 읽은 금액마다 한국어 표기를 적은 글 ("1209億ドル = 1,209억 달러; 2〜3兆円 = 2조~3조 엔"). 없으면 "".
+    나라 이름 없는 元 은 어느 통화인지 알 수 없으므로 넣지 않는다.
+    """
     if not isinstance(source, str):
         return ""
     pairs = {}
     for amount in _read_source(source).amounts:
+        if amount.currency == "YUAN":
+            continue
         original = _normalize(source[slice(*amount.span)])[0]
         pairs[original] = f"{'~'.join(map(_format_number, amount.values))} {_KO_NAMES[amount.currency]}"
     return "; ".join(f"{original} = {korean}" for original, korean in pairs.items())
