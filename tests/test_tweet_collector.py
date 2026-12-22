@@ -1484,3 +1484,48 @@ def test_fallback_empty_string_username_means_user_list_like_cookie_path(tmp_pat
     make_collector(tmp_path, client)[0].collect(BASE_YMD, False, "")
 
     assert client.users() == [USER, USER2]
+
+
+# ------------------------------------------------------------------ 기본 시각, 계정 이름·순서, CLI 폴더 검사
+
+def test_fallback_default_now_is_current_utc_time():
+    """now 를 주지 않으면 시간대가 UTC 인 현재 시각을 쓴다 (KST 등으로 어긋나면 수집 구간이 밀려 글을 놓침)."""
+    before = dt.datetime.now(UTC)
+    value = tc.FxProfileTweetCollector(client_factory=lambda: None).now()
+    after = dt.datetime.now(UTC)
+
+    assert value.utcoffset() == dt.timedelta(0)
+    assert before <= value <= after
+
+
+def test_fallback_keeps_user_order_and_letter_case_in_requests_and_file_names(tmp_path, isolate):
+    """계정은 받은 순서대로 처리하고, 요청·파일·업로드 이름은 받은 대소문자 그대로다 (요약기가 같은 이름의 파일을 읽음)."""
+    users = ["Zeta_User", "alpha_user", "MidUser"]
+    pages = {(user, None): page([own(T(12, 18, 3), user=user)], bottom=None) for user in users}
+    client = FakeProfileClient(pages)
+    make_collector(tmp_path, client)[0].collect(BASE_YMD, True, tweet_usernames=users)
+
+    assert client.users() == users
+    assert [c.args[0] for c in isolate.call_args_list] == [str(data_path(tmp_path, user)) for user in users]
+
+    client = FakeProfileClient(pages)
+    make_collector(tmp_path / "single", client)[0].collect(BASE_YMD, False, "Zeta_User")
+    assert client.users() == ["Zeta_User"]
+    assert os.listdir(tmp_path / "single" / "data") == ["Zeta_User_posts.json"]
+
+
+def test_cli_rejects_symlink_to_project_data_dir(tmp_path, monkeypatch):
+    """--data-dir 가 프로젝트 data/ 를 가리키는 심볼릭 링크여도 인자 오류다 (일일 배치 파일을 덮어쓰지 않게)."""
+    home = tmp_path / "home"
+    (home / "data").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(home / "data", target_is_directory=True)
+    monkeypatch.setattr(tc, "pjt_home_path", str(home))
+    client = FakeProfileClient()
+
+    with pytest.raises(SystemExit) as exc:
+        tc.main(["--base-ymd", BASE_YMD, "--usernames", USER, "--data-dir", str(link)],
+                client_factory=lambda: client, now=lambda: NOW)
+
+    assert exc.value.code == 2
+    assert client.calls == []
