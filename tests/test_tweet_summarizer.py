@@ -1792,6 +1792,21 @@ def test_process_posts_prompts_do_not_call_original_english(pp_env):
         assert prompt.endswith("\n---\n" + _KOREAN_ONLY_REMINDER)
 
 
+def test_process_posts_extra_instructions_are_appended_only_to_given_field(pp_env, tmp_path):
+    """extra_instructions 는 준 필드의 프롬프트 끝에만 붙는다. 없거나 비었거나 만들지 않는 필드의 것이면 프롬프트는 그대로다."""
+    gemini, run = pp_env
+    text = _long_text('1a')
+    run([_make_post('1a', text)], {})                       # 입력 파일을 만든다
+    path = str(tmp_path / "x_posts.json")
+    expected = _expected_long_prompts(text)
+
+    for extra in (None, {}, {"other": "x"}, {"title": "한 줄\n두 줄"}):
+        gemini.prompts.clear()
+        tweet_summarizer.process_posts(path, [], {}, Counter(), extra_instructions=extra)
+        assert gemini.prompts[0] == expected[0] and gemini.prompts[2] == expected[2]
+        assert gemini.prompts[1] == expected[1] + ("\n한 줄\n두 줄" if extra and "title" in extra else "")
+
+
 def test_process_posts_tiny_post_with_candidate_is_not_counted_as_reused(pp_env):
     """15자 미만 글은 만들 필드가 없으므로 호출도 재사용도 없다."""
     gemini, run = pp_env

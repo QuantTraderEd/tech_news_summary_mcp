@@ -421,7 +421,8 @@ def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER
     """프롬프트 끝에 붙는 원문 부분: --- 로 감싼 원문과 그 뒤의 언어 지시"""
     return f"\n\n---\n{original_text}\n---\n{reminder}"
 
-def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None):
+def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None,
+                  extra_instructions: dict = None):
     """
     JSON 파일을 읽고, 각 게시물을 처리한 후, summarized_posts 리스트에 추가
 
@@ -445,6 +446,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                            partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수,
                            korean_posts: 한국어 원문이라 번역을 생략한 게시물 수)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 실제 Gemini 호출 시점에 get_gemini_client() 로 지연 초기화합니다.
+    :param dict extra_instructions: 필드 이름 -> 그 필드의 프롬프트 맨 끝(원문 뒤의 언어 지시 다음 줄)에 덧붙일 지시. 과거 트윗 요약
+                                    보완 배치가 품질 검사에 걸린 필드를 다시 요청할 때만 쓴다. None 이면(일일 배치) 프롬프트는 그대로다
     :raises gemini_config.GeminiConfigError: Gemini 호출이 필요한 게시물 처리 중 client 가 None 이고 설정이 유효하지 않을 때 전파됩니다.
     """
     if reuse_posts is None:
@@ -548,6 +551,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 reused_fields.append(field)
             else:
                 stats['gemini_calls'] += 1
+                if extra_instructions and field in extra_instructions:
+                    prompt_text = f"{prompt_text}\n{extra_instructions[field]}"
                 if client is not None:
                     post[field] = call_gemini_api(prompt_text, client=client)
                 else:

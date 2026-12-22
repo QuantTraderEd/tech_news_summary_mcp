@@ -8,8 +8,9 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
   fix-korean   : 한국어 게시글의 translated_text 를 빈 문자열("")로 바꿉니다. (Gemini 호출 없음)
   retry-errors : 번역·제목·요약 중 API 실패 문구(Error during API call.)가 든 값만 다시 요약해 채웁니다.
   summarize    : {user}_posts.json 에 있고 같은 일자 누적 파일에 없는 게시글을 요약해 누적 파일 끝에 추가합니다.
-                 일본어가 섞여 깨진 용어는 용어 목록(tweet_term_fix, tweet_terms_ja_ko.json)으로 고치고, 그래도 품질 검사에
-                 걸린 필드만 다시 요청합니다(처음 포함 3회). 끝까지 걸리면 가장 적게 걸린 값을 저장하고 보고서에 남깁니다. (2026-12-22)
+                 일본어가 섞여 깨진 용어는 용어 목록(tweet_term_fix, tweet_terms_ja_ko.json)으로, 통화만 바뀐 금액은 원문의
+                 금액(tweet_amount_check)으로 고치고, 그래도 품질 검사에 걸린 필드만 걸린 사유에 맞는 지시를 덧붙여 다시
+                 요청합니다(처음 포함 3회). 끝까지 걸리면 가장 적게 걸린 값을 저장하고 보고서에 남깁니다. (2026-12-22)
   resummarize  : 대상 파일(한 줄에 "yyyymmdd url")로 지정한 게시글만 저장된 값을 재사용하지 않고 다시 요약해
                  그 자리의 translated_text·title·summary 를 바꿉니다. 교정·검사·다시 요청은 summarize 와 같고,
                  끝까지 걸리면(한국어가 아닌 결과 등) 쓰지 않고 기존 값을 둡니다.
@@ -27,6 +28,7 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
                  그 url 의 대상 글은 Gemini 대신 그 값을 씁니다. 같은 검사를 거치고, 걸리면 다시 시도하지 않고 실패로 남깁니다.
 
 요약은 일일 배치와 같은 tweet_summarizer.process_posts() 로 합니다. 프롬프트와 길이 기준은 이 파일에 두지 않습니다.
+(예외: 품질 검사에 걸린 필드를 다시 요청할 때 프롬프트 끝에 덧붙이는 지시. retry_instruction)
 
 안전장치
   1. 처음 덮어쓰기 전에 원본을 news_data_backup/summary_backfill/{yyyymmdd}/summarized_posts_agg.json 으로 복사합니다.
@@ -61,6 +63,7 @@ pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
+from src.services import tweet_amount_check
 from src.services import tweet_summarizer
 from src.services import tweet_term_fix
 from src.services.tweet_image_url_backfill import (
@@ -129,7 +132,8 @@ class RunSummary:
     skipped: list = field(default_factory=list)               # (restore-source) 사유가 있어 바꾸지 않은 글 {"date", "file", "url", "reason"}
     items: list = field(default_factory=list)                 # (restore-source) 글별 분류 (본문은 넣지 않음)
     report_extra: dict = field(default_factory=dict)          # (restore-source) 실행 보고서에 더 남길 값
-    auto_fixes: list = field(default_factory=list)            # (summarize, resummarize) 올린 값의 용어 자동 교정 {"date", "url", "field", "before", "after"}
+    auto_fixes: list = field(default_factory=list)            # (summarize, resummarize) 올린 값의 용어·통화 자동 교정 {"date", "url", "field", "before", "after"}
+    rejected_attempts: list = field(default_factory=list)     # (summarize, resummarize) 품질 검사에 걸린 시도 {"date", "url", "attempt", "fields"}
     quality_flagged: list = field(default_factory=list)       # (summarize) 품질 검사에 끝까지 걸린 채 저장한 글 {"date", "url", "user", "attempts", "fields"}
 
 
@@ -381,7 +385,7 @@ def is_summary_complete(post: dict) -> bool:
     return True
 
 
-def process_one_post(post: dict, stats, reuse: dict = None) -> list:
+def process_one_post(post: dict, stats, reuse: dict = None, extra_instructions: dict = None) -> list:
     """
     게시글 1건을 tweet_summarizer.process_posts 로 처리한 결과 목록(정상이면 1건)을 그대로 돌려줍니다.
     게시글 사본을 임시 폴더의 {"data": [post]} 파일로 써서 넘기므로, 넘긴 post 와 reuse 는 바뀌지 않습니다.
@@ -394,20 +398,21 @@ def process_one_post(post: dict, stats, reuse: dict = None) -> list:
         with open(input_filename, "w", encoding="utf-8") as f:
             json.dump({"data": [post]}, f)
         results = []
-        tweet_summarizer.process_posts(input_filename, results, reuse_posts, stats)
+        tweet_summarizer.process_posts(input_filename, results, reuse_posts, stats, extra_instructions=extra_instructions)
     return results
 
 
-def summarize_post(post: dict, stats, reuse: dict = None):
+def summarize_post(post: dict, stats, reuse: dict = None, extra_instructions: dict = None):
     """
     게시글 1건을 일일 배치와 같은 규칙(tweet_summarizer.process_posts)으로 번역·요약합니다.
     게시글 사본을 임시 폴더의 {"data": [post]} 파일로 써서 넘기므로, 넘긴 post 와 reuse 는 바뀌지 않습니다.
     :param stats: Gemini 호출 횟수 등을 누적할 Counter (process_posts 의 stats)
     :param reuse: 재사용 후보 게시글. 기존 항목 자신을 넘기면 실패한 필드만 다시 요청한다
+    :param extra_instructions: 필드 이름 -> 프롬프트 끝에 덧붙일 지시 (process_posts 의 extra_instructions)
     :return: 요약한 게시글. 세 필드 중 하나라도 실패했거나 결과가 없으면 None
     """
     post_url = post.get("url")
-    results = process_one_post(post, stats, reuse)
+    results = process_one_post(post, stats, reuse, extra_instructions)
 
     if len(results) != 1:
         logger.error(f"  요약 결과가 1건이 아닙니다({len(results)}건): {post_url}")
@@ -703,7 +708,7 @@ def run_summarize(store, dates: list, usernames, execute: bool = False, stop_req
     - execute=False 이면 Gemini 를 부르지 않고 일자·계정별 대상 수와 예상 호출 수만 센다. (중단 규칙 미적용)
     - 중단 규칙(StopRules)에 걸리면 그 일자에서 완성한 게시글까지 반영하고 끝낸다.
     - {user}_posts.json 형식이 잘못됐으면 그 파일만 건너뛰고 bad_files 에 남긴다.
-    - 요약 결과는 용어 목록(terms, None 이면 기본 목록)으로 고치고 품질 검사를 한다. 걸린 필드만 다시 요청하며(summarize_with_checks),
+    - 요약 결과는 용어 목록(terms, None 이면 기본 목록)과 원문의 금액으로 고치고 품질 검사를 한다. 걸린 필드만 다시 요청하며(summarize_with_checks),
       끝까지 걸리면 가장 적게 걸린 값을 저장하고 summary.quality_flagged 에 남긴다. (저장하지 않으면 글이 빠지고 patch 로 고칠 수도
       없다) 이것만으로 종료 코드를 바꾸지는 않는다.
     """
@@ -767,6 +772,7 @@ def run_summarize(store, dates: list, usernames, execute: bool = False, stop_req
                 checked = summarize_with_checks(post, stats, terms)
                 summary.gemini_calls += stats["gemini_calls"]
                 retries += checked.attempts - 1
+                summary.rejected_attempts.extend({"date": ymd, "url": post.get("url"), **item} for item in checked.rejections)
                 if checked.post is None:
                     user_failed += 1
                     summary.failed.append({"date": ymd, "url": post.get("url"), "user": username})
@@ -817,7 +823,7 @@ def run_summarize(store, dates: list, usernames, execute: bool = False, stop_req
                 f"요약 대상 {totals['targets']}건"
                 + (f", 예상 Gemini 호출 {totals['expected_calls']}회 "
                    f"(품질 검사로 다시 요청하면 최대 {totals['expected_calls'] * RESUMMARIZE_MAX_ATTEMPTS}회)" if not execute else
-                   f", 추가 {totals['added']}건, 실패 {totals['failed']}건, 용어 자동 교정 {len(summary.auto_fixes)}곳, "
+                   f", 추가 {totals['added']}건, 실패 {totals['failed']}건, 용어·통화 자동 교정 {len(summary.auto_fixes)}곳, "
                    f"품질 검사로 다시 요청 {totals['retries']}회")
                 + f", 원문이 달라 건너뜀 {totals['existing_text_differs']}건")
     if summary.quality_flagged:
@@ -851,6 +857,7 @@ REASON_MIXED_SCRIPT = "mixed_script"                  # RESUMMARIZE_MAX_ATTEMPTS
 REASON_UNTRANSLATED_QUOTE = "untranslated_quote"      # (summarize, resummarize) 위와 같고 마지막 결과의 인용·머리글 안에 일본어가 남음
 REASON_CHECK_FAILED = "check_failed"                  # 세 필드 외의 값이나 키가 바뀌는 결과
 REASON_JAPANESE_LEFTOVER = "japanese_leftover"        # (summarize, resummarize, restore-source) RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 일본어가 남음
+REASON_AMOUNT_MISMATCH = "amount_mismatch"            # (summarize, resummarize) 위와 같고 마지막 결과에 원문과 맞지 않는 금액이 있음
 
 # 가나(히라가나·가타카나·가타카나 음성 확장·반각 가타카나), 일본어 반복 부호(々〆), 한자(CJK 통합 한자·확장 A·호환 한자)
 _KANA_KANJI_PATTERN = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f\u3005\u3006\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -1318,7 +1325,8 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
 
 def fix_summary_value(value: str, source: str, terms: tweet_term_fix.TermList) -> tuple:
     """
-    요약 필드 값에서 일본어가 섞여 깨진 용어를 용어 목록으로 고칩니다. (tweet_term_fix.fix_text)
+    요약 필드 값에서 일본어가 섞여 깨진 용어를 용어 목록으로 고치고(tweet_term_fix.fix_text), 원문이 일본어이면 통화만 바뀐 금액도
+    고칩니다. (tweet_amount_check.fix_currency)
     값 전체가 한국어가 아니면(번역되지 않은 일본어 제목 등) 고친 결과에 일본어가 남지 않을 때만 고친 값을 쓴다. 용어 몇 개만
     한글로 바뀌어 비율로 보는 looks_non_korean 을 통과하면 번역되지 않은 값을 저장하게 되기 때문이다.
     :return: (고친 값, 고친 내역 [{"before", "after"}])
@@ -1326,37 +1334,76 @@ def fix_summary_value(value: str, source: str, terms: tweet_term_fix.TermList) -
     fixed, fixes = tweet_term_fix.fix_text(value, source, terms)
     if fixes and looks_non_korean(value) and find_japanese_leftover(fixed):
         return value, []
+    if has_kana(source):
+        fixed, currency_fixes = tweet_amount_check.fix_currency(fixed, source)
+        fixes = fixes + currency_fixes
     return fixed, fixes
 
 
 def _finding_word(finding: str) -> str:
-    """find_mixed_script·find_japanese_leftover 의 설명 "'グ' (블룸버グ에): 사유" 에서 낱말(블룸버グ에)"""
+    """품질 검사의 설명 "'グ' (블룸버グ에): 사유" 에서 낱말(블룸버グ에)"""
     return finding.partition("' (")[2].rpartition("): ")[0]
 
 
 def find_value_problem(value: str, source: str):
     """
     (summarize, resummarize) 요약 필드 값의 품질 검사. 사유는 앞에 있는 것을 쓴다:
-    한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음 -> (원문이 일본어일 때만) 일본어가 남음
+    한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음 -> (아래는 원문이 일본어일 때만) 일본어가 남음 -> 원문과 맞지 않는 금액
     :return: {"reason": 사유, "findings": 걸린 곳 목록}. 걸린 곳이 없으면 None
     """
     if looks_non_korean(value):
         return {"reason": REASON_NON_KOREAN, "findings": [f"한국어가 아닌 값: {_show_text(value[:40])}"]}
     mixed, quoted = find_mixed_script(value, source), find_untranslated_quote(value, source)
-    leftover = find_japanese_leftover(value) if has_kana(source) else []
+    leftover, amounts = [], []
+    if has_kana(source):
+        leftover, amounts = find_japanese_leftover(value), tweet_amount_check.find_wrong_amounts(value, source)
     # 두 검사가 잡은 같은 낱말은 한 번만 센다. 두 번 세면 가장 적게 걸린 값을 고르는 점수가 어긋난다
-    mixed_words = {_finding_word(finding) for finding in mixed}
-    leftover = [finding for finding in leftover if _finding_word(finding) not in mixed_words]
+    found_words = {_finding_word(finding) for finding in mixed}
+    leftover = [finding for finding in leftover if _finding_word(finding) not in found_words]
+    found_words.update(_finding_word(finding) for finding in leftover)
+    amounts = [finding for finding in amounts if found_words.isdisjoint(_finding_word(finding).split())]
     for reason, findings in ((REASON_MIXED_SCRIPT, mixed), (REASON_UNTRANSLATED_QUOTE, quoted),
-                             (REASON_JAPANESE_LEFTOVER, leftover)):
+                             (REASON_JAPANESE_LEFTOVER, leftover), (REASON_AMOUNT_MISMATCH, amounts)):
         if findings:
-            return {"reason": reason, "findings": mixed + quoted + leftover}
+            return {"reason": reason, "findings": mixed + quoted + leftover + amounts}
     return None
 
 
 def describe_problems(problems: dict) -> str:
     """로그에 보일 필드별 걸린 곳. problems 는 {필드 이름: find_value_problem 결과}"""
     return ", ".join(f"{name}: {'; '.join(problem['findings'])}" for name, problem in problems.items())
+
+
+# 품질 검사에 걸린 필드를 다시 요청할 때 프롬프트 끝(원문과 KOREAN_ONLY_REMINDER 다음)에 덧붙이는 지시. 같은 프롬프트를 그대로 보내면
+# 같은 답이 다시 나오기도 한다. (2026-10월분에서 3건은 세 번 모두 일본어였다)
+RETRY_JAPANESE_ANSWER = ("Your previous answer was left untranslated in Japanese. Translate every sentence into Korean (Hangul) this time, "
+                         "and do not copy Japanese sentences from the text.")
+RETRY_NON_KOREAN_ANSWER = ("Your previous answer was not written in Korean. Write every sentence in Korean (Hangul) this time, "
+                           "and do not copy sentences from the text.")
+RETRY_BROKEN_WORDS = ("Your previous answer left some words, or parts of words, in the original script. Write every word completely in Korean, "
+                      "including inside headings and quotation marks, and never leave part of a word in Japanese, Chinese characters, "
+                      "or Latin letters.")
+RETRY_WRONG_AMOUNTS = ("Your previous answer had an amount of money that does not match the text. Use only the amounts in the text, "
+                       "keep their currencies, and do not add converted amounts.")
+
+
+def retry_instruction(value: str, source: str, problem: dict) -> str:
+    """
+    (summarize, resummarize) 품질 검사에 걸린 필드를 다시 요청할 때 덧붙일 지시. 직전 답과 원문은 다시 넣지 않는다.
+    금액이 틀렸으면 원문의 금액과 그 한국어 표기를 함께 준다. (1209億ドル = 1,209억 달러)
+    :param value: 걸린 값
+    :param problem: 그 값의 find_value_problem 결과
+    """
+    if problem["reason"] == REASON_NON_KOREAN:
+        japanese = has_kana(source) and _KANA_KANJI_PATTERN.search(value)
+        return RETRY_JAPANESE_ANSWER if japanese else RETRY_NON_KOREAN_ANSWER
+    instructions = []
+    if problem["reason"] != REASON_AMOUNT_MISMATCH:
+        instructions.append(RETRY_BROKEN_WORDS)
+    if has_kana(source) and tweet_amount_check.find_wrong_amounts(value, source):
+        guide = tweet_amount_check.amount_guide(source)
+        instructions.append(RETRY_WRONG_AMOUNTS + (f" In Korean, the amounts in the text are: {guide}" if guide else ""))
+    return "\n".join(instructions)
 
 
 @dataclass
@@ -1369,23 +1416,27 @@ class CheckedSummary:
     fixes: list = field(default_factory=list)           # post 의 값에 한 자동 교정 [{"field", "before", "after"}]
     last_values: dict = None                            # (끝까지 걸림) 마지막 결과의 요약 필드 값
     last_problems: dict = field(default_factory=dict)   # (끝까지 걸림) 마지막 결과의 문제
+    rejections: list = field(default_factory=list)      # 품질 검사에 걸린 시도 [{"attempt": 몇 번째, "fields": 그때의 문제}]
 
 
 def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> CheckedSummary:
     """
-    (summarize, resummarize) 게시글 1건을 요약하고, 깨진 용어를 고친 뒤 품질 검사를 합니다. 저장된 값은 재사용하지 않습니다.
+    (summarize, resummarize) 게시글 1건을 요약하고, 깨진 용어와 바뀐 통화를 고친 뒤 품질 검사를 합니다. 저장된 값은 재사용하지 않습니다.
     걸린 필드만 다시 요청해(통과한 필드는 process_posts 의 재사용으로 그대로 둔다) 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다.
+    다시 요청할 때는 직전 답이 걸린 사유에 맞는 지시(retry_instruction)를 프롬프트에 덧붙입니다. 첫 요청은 일일 배치와 같은 프롬프트입니다.
     끝까지 걸린 필드는 그동안 나온 값 중 가장 적게 걸린 것(같으면 먼저 나온 것)을 post 에 넣습니다.
     요약 자체가 실패하면(API 오류 등) 다시 시도하지 않습니다. (call_gemini_api 가 이미 재시도한다)
     """
     post_url, source = post.get("url"), post.get("text")
     accepted = {}      # 필드 이름 -> 검사를 통과한 값
     best = {}          # 필드 이름 -> (점수, 값, 문제 또는 None, 교정 내역). 점수가 낮을수록 적게 걸린 값
+    instructions = {}  # 필드 이름 -> 다시 요청할 때 덧붙일 지시
+    rejections = []
     for attempt in range(1, RESUMMARIZE_MAX_ATTEMPTS + 1):
         reuse = {"url": post_url, "text": source, **accepted} if accepted else None
-        result = summarize_post(post, stats, reuse=reuse)
+        result = summarize_post(post, stats, reuse=reuse, extra_instructions=instructions)
         if result is None:
-            return CheckedSummary(attempts=attempt, reason=REASON_SUMMARY_FAILED)
+            return CheckedSummary(attempts=attempt, reason=REASON_SUMMARY_FAILED, rejections=rejections)
         problems = {}
         for name in SUMMARY_FIELDS:
             if name not in result:
@@ -1404,17 +1455,20 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
                 accepted[name] = result[name]
         if not problems:
             break
+        rejections.append({"attempt": attempt, "fields": problems})
+        instructions = {name: retry_instruction(result[name], source, problem) for name, problem in problems.items()}
         logger.warning(f"  품질 검사에 걸린 결과 ({describe_problems(problems)}), "
                        f"시도 {attempt}/{RESUMMARIZE_MAX_ATTEMPTS}: {post_url}")
 
     checked = CheckedSummary(
         attempts=attempt, post={**result, **{name: value for name, (_, value, _, _) in best.items()}},
         problems={name: problem for name, (_, _, problem, _) in best.items() if problem},
-        fixes=[{"field": name, **fix} for name, (_, _, _, fixes) in best.items() for fix in fixes])
+        fixes=[{"field": name, **fix} for name, (_, _, _, fixes) in best.items() for fix in fixes],
+        rejections=rejections)
     if problems:
         reasons = {problem["reason"] for problem in problems.values()}
         checked.reason = next(reason for reason in (REASON_NON_KOREAN, REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE,
-                                                    REASON_JAPANESE_LEFTOVER) if reason in reasons)
+                                                    REASON_JAPANESE_LEFTOVER, REASON_AMOUNT_MISMATCH) if reason in reasons)
         checked.last_values, checked.last_problems = summary_values(result), problems
     return checked
 
@@ -1466,7 +1520,7 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
     - 오래된 일자부터, 일자 안에서는 대상 목록 순서대로 처리한다. 바뀌는 것은 요약 필드 값뿐이고 다른 값·항목 순서·키 순서는 그대로.
     - 처리 제외 일자(UTC 오늘·어제)는 읽지 않는다. 누적 파일이 없거나 형식이 잘못됐거나, url 이 없거나 겹치거나,
       한국어 원문이거나, 요약할 필드가 없는 대상은 실패(summary.failed)로 남긴다.
-    - 요약 결과는 용어 목록(terms, None 이면 기본 목록)으로 고치고 품질 검사를 한다. 걸린 필드만 다시 요청한다(summarize_with_checks).
+    - 요약 결과는 용어 목록(terms, None 이면 기본 목록)과 원문의 금액으로 고치고 품질 검사를 한다. 걸린 필드만 다시 요청한다(summarize_with_checks).
     - 요약 실패·품질 검사에 끝까지 걸린 결과(RESUMMARIZE_MAX_ATTEMPTS 번)·게시글 단위 검사 실패는 쓰지 않고 기존 값을 둔다.
       같은 일자의 다른 대상은 그대로 반영한다.
     - execute=False 이면 Gemini 를 부르지 않고 찾은 대상과 예상 호출 수만 센다. (중단 규칙 미적용)
@@ -1531,6 +1585,7 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
             result = checked.post if reason is None else None
             summary.gemini_calls += stats["gemini_calls"]
             retries += attempts - 1
+            summary.rejected_attempts.extend({"date": ymd, "url": target_url, **item} for item in checked.rejections)
             if result is not None:
                 ok, check_reason = check_only_fields_resummarized([post], [result], {0})
                 if not ok:
@@ -1544,7 +1599,7 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
                 if rejected is not None:
                     item["rejected"] = rejected
                 # 어떤 글자가 걸렸는지 (실행 보고서)
-                for key in (REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE, REASON_JAPANESE_LEFTOVER):
+                for key in (REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE, REASON_JAPANESE_LEFTOVER, REASON_AMOUNT_MISMATCH):
                     findings = {name: problem["findings"] for name, problem in checked.last_problems.items()
                                 if problem["reason"] == key}
                     if findings:
@@ -1586,7 +1641,7 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
                 + (f", 예상 Gemini 호출 {totals['expected_calls']}회 "
                    f"(품질 검사로 다시 요청하면 최대 {totals['expected_calls'] * RESUMMARIZE_MAX_ATTEMPTS}회)"
                    if not execute else
-                   f", 교체 {totals['replaced']}건, 실패 {totals['failed']}건, 용어 자동 교정 {len(summary.auto_fixes)}곳, "
+                   f", 교체 {totals['replaced']}건, 실패 {totals['failed']}건, 용어·통화 자동 교정 {len(summary.auto_fixes)}곳, "
                    f"품질 검사로 다시 요청 {totals['retries']}회"))
     for item in summary.failed:
         logger.warning(f"  처리하지 못한 대상 [{item['date']}] {item['url']} ({item['reason']})")
@@ -3124,7 +3179,8 @@ def write_flagged_targets(quality_flagged: list, file_name: str):
 def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets: list = None) -> str:
     """
     실행 보고서를 로컬 {LOCAL_WORK_DIR}/reports/{YYYYmmdd_HHMMSS}_{command}.json 에 씁니다. (GCS 에는 쓰지 않는다)
-    summarize·resummarize 는 올린 값의 용어 자동 교정 내역(auto_fixes)과 건수, 품질 검사로 다시 요청한 횟수(retries)를 더 남긴다.
+    summarize·resummarize 는 올린 값의 용어·통화 자동 교정 내역(auto_fixes)과 건수, 품질 검사로 다시 요청한 횟수(retries), 걸린 시도마다
+    필드별 사유(rejected_attempts, 올리지 못한 글도 포함)를 더 남긴다.
     summarize 는 품질 검사에 걸린 채 저장한 글(quality_flagged)과, 있으면 그 글의 대상 파일 경로(flagged_targets_file)도 남긴다.
     resummarize 는 대상 파일 경로·대상 수·중단돼 처리하지 않은 대상(pending)을 더 남긴다.
     patch 는 수정 목록 파일 경로·수정 수·pending·이미 적용된 글(already_applied)·미리보기에서 바꿀 글(planned)을 더 남긴다.
@@ -3157,6 +3213,7 @@ def write_run_report(args, summary: RunSummary, started_at: dt.datetime, targets
         report["retries"] = report["totals"].get("retries", 0)
         report["auto_fix_count"] = len(summary.auto_fixes)
         report["auto_fixes"] = summary.auto_fixes
+        report["rejected_attempts"] = summary.rejected_attempts
     if args.command == "summarize":
         report["quality_flagged"] = summary.quality_flagged
         if summary.quality_flagged:

@@ -4896,3 +4896,123 @@ def test_resummarize_reason_order_with_japanese_leftover(gemini):
     [failed] = summary.failed
     assert failed["reason"] == "non_korean"
     assert failed["japanese_leftover"] == {"title": ["'装置' (装置): 한자 2자 이상"]}
+
+
+# ------------------------------------------------------------------ 금액 대조와 다시 요청할 때의 지시 (summarize, resummarize)
+
+JA_AMOUNT = "韓国の9月の輸出は1209億ドル（約18兆円）だった。" + JA_TERMS
+AMOUNT_GUIDE = "1209億ドル = 1,209억 달러; 18兆円 = 18조 엔"
+
+
+@pytest.mark.parametrize("value, source, reason, count", [
+    ("수출은 1209억 달러(약 18조 엔)였다", JA_AMOUNT, None, 0),
+    ("수출은 120억 달러(약 18조 엔)였다", JA_AMOUNT, "amount_mismatch", 1),
+    ("수출은 120억 달러(약 18조 엔)였다", "South Korea's exports were $120.9 billion in September.", None, 0),   # 일본어 원문만 본다
+    ("블룸버グ에 따르면 120억 달러", JA_AMOUNT, "mixed_script", 2),                       # 사유는 앞의 것, 걸린 곳은 모두
+    ("신형 装置 수출은 120억 달러", JA_DEVICE + JA_AMOUNT, "japanese_leftover", 2),
+    ("수출은 120억 달러グ", JA_AMOUNT, "mixed_script", 1),                                 # 같은 낱말은 한 번만 센다
+])
+def test_value_problem_checks_amounts_last(value, source, reason, count):
+    problem = sb.find_value_problem(value, source)
+    assert (problem["reason"], len(problem["findings"])) == (reason, count) if reason else problem is None, problem
+
+
+def test_summarize_fixes_currency_without_another_request(gemini):
+    answers(gemini, "라피ダス는 1209억 달러(약 18조 원)를 기록")
+    store = semi_store(JA_AMOUNT)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 1 and summary.quality_flagged == [] and summary.rejected_attempts == []
+    assert store.agg_posts(D1)[1]["translated_text"] == "라피더스는 1209억 달러(약 18조 엔)를 기록"
+    assert [(fix["before"], fix["after"]) for fix in summary.auto_fixes] == [
+        ("라피ダス는", "라피더스는"), ("18조 원)를", "18조 엔)를")]
+
+
+def test_currency_is_not_fixed_for_other_languages(gemini):
+    terms = sb.tweet_term_fix.load_terms()
+    assert sb.fix_summary_value("18조 원 규모", "18兆円（約1150億美元）规模", terms) == ("18조 원 규모", [])
+    assert sb.fix_summary_value("18조 원 규모", JA_AMOUNT, terms)[0] == "18조 엔 규모"
+
+
+def test_summarize_requests_wrong_amount_again_with_amounts_of_source(gemini):
+    # 제목만 금액이 틀림 -> 제목만 다시 요청하고 원문 금액의 한국어 표기를 덧붙인다
+    source = JA_AMOUNT * 5
+    answers(gemini, "번역", "수출 120억 달러", "요약", "수출 1,209억 달러")
+    store = semi_store(source)
+
+    assert sb.main(["summarize", "--execute", "--usernames", SEMI], store=store) == 0
+
+    assert gemini.count == 4
+    first, second = gemini.prompts[1], gemini.prompts[3]
+    assert first.endswith(f"\n---\n{tweet_summarizer.KOREAN_ONLY_REMINDER}")              # 첫 요청은 그대로
+    assert second == f"{first}\n{sb.RETRY_WRONG_AMOUNTS} In Korean, the amounts in the text are: {AMOUNT_GUIDE}"
+    assert "120억 달러" not in second.replace("1,209억 달러", "")                         # 직전 답은 넣지 않는다
+    assert store.agg_posts(D1)[1]["title"] == "수출 1,209억 달러"
+    # 다시 요청해 통과한 글도 시도별 사유가 보고서에 남는다
+    _, [report] = read_reports(Path(sb.LOCAL_WORK_DIR), "summarize")
+    assert report["retries"] == 1 and report["quality_flagged"] == []
+    assert report["rejected_attempts"] == [{
+        "date": D1, "url": post_url(1, SEMI), "attempt": 1,
+        "fields": {"title": {"reason": "amount_mismatch", "findings": ["'120억 달러' (120억 달러): 원문에 없는 금액"]}}}]
+
+
+@pytest.mark.parametrize("text, value, expected", [
+    (JA_AMOUNT, "韓国の輸出は1209億ドル", sb.RETRY_JAPANESE_ANSWER),
+    (JA_AMOUNT, "South Korea exports", sb.RETRY_NON_KOREAN_ANSWER),
+    (EN, "メモリ価格は上がる", sb.RETRY_NON_KOREAN_ANSWER),
+    (JA_AMOUNT, "블룸버グ에 따르면", sb.RETRY_BROKEN_WORDS),
+    (JA_AMOUNT, HEADER_LEFT_POST, sb.RETRY_BROKEN_WORDS),
+    (JA_AMOUNT, "신형 装置 도입", sb.RETRY_BROKEN_WORDS),
+    (EN, "블룸버グ에 따르면", sb.RETRY_BROKEN_WORDS),
+    (JA_AMOUNT, "블룸버グ에 따르면 54조원",
+     f"{sb.RETRY_BROKEN_WORDS}\n{sb.RETRY_WRONG_AMOUNTS} In Korean, the amounts in the text are: {AMOUNT_GUIDE}"),
+    (JA_TERMS, "라피더스는 5억 엔을 투자", sb.RETRY_WRONG_AMOUNTS),                         # 원문에 금액이 없으면 안내할 것도 없다
+])
+def test_retry_instruction_matches_reason(gemini, text, value, expected):
+    answers(gemini, value, "번역")
+    store = FakeStore({D1: []}, {(D1, SEMI): [raw_post(1, text, SEMI)]})
+    sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 2 and gemini.prompts[1] == f"{gemini.prompts[0]}\n{expected}"
+
+
+def test_retry_instruction_follows_last_answer(gemini):
+    # 지시는 직전 답의 사유를 따르고, 통과한 필드는 다시 요청하지 않는다
+    answers(gemini, "번역", "日本語のままの題名", "수출 120억 달러", "수출 120억 달러", "수출 1209억 달러", "블룸버グ에")
+    store = semi_store(JA_AMOUNT * 5)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    title, summary_prompt = gemini.prompts[1], gemini.prompts[2]
+    amounts = f"{sb.RETRY_WRONG_AMOUNTS} In Korean, the amounts in the text are: {AMOUNT_GUIDE}"
+    assert gemini.prompts[3:] == [f"{title}\n{sb.RETRY_JAPANESE_ANSWER}", f"{summary_prompt}\n{amounts}", f"{title}\n{amounts}"]
+    assert [(item["attempt"], {name: problem["reason"] for name, problem in item["fields"].items()})
+            for item in summary.rejected_attempts] == [
+        (1, {"title": "non_korean", "summary": "amount_mismatch"}), (2, {"title": "amount_mismatch"}), (3, {"title": "mixed_script"})]
+    assert summary.gemini_calls == 6 and summary.dates[D1]["retries"] == 2
+    # 끝까지 걸린 제목은 한 곳만 걸린 값 중 먼저 나온 것
+    assert store.agg_posts(D1)[1]["title"] == "수출 120억 달러" and len(summary.quality_flagged) == 1
+
+
+def test_resummarize_wrong_amount_until_limit_keeps_old_value(gemini):
+    answers(gemini, *["수출은 120억 달러"] * 3)
+    store = FakeStore({D1: [ja_post(1, JA_AMOUNT)]})
+    before = store.agg_bytes(D1)
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+    [failed] = summary.failed
+    findings = {"translated_text": ["'120억 달러' (120억 달러): 원문에 없는 금액"]}
+    assert (failed["reason"], failed["attempts"], failed["amount_mismatch"]) == ("amount_mismatch", 3, findings)
+    assert store.agg_bytes(D1) == before and gemini.count == 3
+    assert [item["attempt"] for item in summary.rejected_attempts] == [1, 2, 3]
+
+    original = [ja_post(1, JA_AMOUNT)]
+    ok, reason = sb.check_only_fields_resummarized(original, [dict(original[0], translated_text="수출은 120억 달러")], {0})
+    assert ok is False and "amount_mismatch" in reason
+
+
+def test_amount_check_and_retry_instruction_are_not_used_by_other_commands(tmp_path, gemini):
+    value = "수출은 120억 달러(약 18조 원)였다"
+    assert sb.patched_value_problem("translated_text", value, JA_AMOUNT) is None
+    # restore-source 는 금액을 고치거나 보지 않고, 다시 요청할 때도 같은 프롬프트를 쓴다
+    answers(gemini, "日本語の訳文です", value)
+    store = FakeRestoreStore({D1: [en_agg(1, "South Korea's exports reached a record.", translated_text="번역")]})
+    summary = run_restore(store, load_source(tmp_path, {(D1, SJ): [sj_raw(1, JA_AMOUNT)]}), execute=True)
+    assert summary.failed == [] and store.agg_posts(D1)[0]["translated_text"] == value
+    assert gemini.count == 2 and gemini.prompts[0] == gemini.prompts[1]
+    assert summary.rejected_attempts == [] and summary.auto_fixes == []
