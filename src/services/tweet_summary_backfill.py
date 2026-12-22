@@ -19,7 +19,7 @@ GCS 의 일자별 누적 파일(news_data/{yyyymmdd}/summarized_posts_agg.json)�
                  원문에서 다시 요약합니다. X 자동 번역문(영어)이 원문으로 저장된 글을 복구하는 데 씁니다. (2026-12-18)
                  글은 url 로 찾아 범위 안의 모든 일자 폴더에서 바꿉니다. 누적 파일은 원문이 제목·요약 대상이면
                  translated_text·title·summary 를, 아니면 translated_text 만 바꾸고 저장된 title·summary 는 그대로 둡니다.
-                 요약에 실패하거나 품질 검사(resummarize 의 검사 + 일본어가 남음)에 걸린 글은 text 도 바꾸지 않습니다.
+                 요약에 실패하거나 품질 검사(한국어가 아님, 다른 문자가 섞임, 일본어가 남음)에 걸린 글은 text 도 바꾸지 않습니다.
                  사용자별 파일({user}_posts.json)은
                  같은 일자 누적 파일에 그 글의 원문이 들어간 뒤(또는 누적 파일에 그 글이 없을 때) text 만 바꿉니다.
                  백업은 summary_backfill 이 아니라 news_data_backup/source_restore/{yyyymmdd}/ 에 둡니다.
@@ -850,12 +850,10 @@ REASON_NON_KOREAN = "non_korean"                      # RESUMMARIZE_MAX_ATTEMPTS
 REASON_MIXED_SCRIPT = "mixed_script"                  # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 다른 문자가 섞임
 REASON_UNTRANSLATED_QUOTE = "untranslated_quote"      # (summarize, resummarize) 위와 같고 마지막 결과의 인용·머리글 안에 일본어가 남음
 REASON_CHECK_FAILED = "check_failed"                  # 세 필드 외의 값이나 키가 바뀌는 결과
-REASON_JAPANESE_LEFTOVER = "japanese_leftover"        # (restore-source) RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 일본어가 남음
+REASON_JAPANESE_LEFTOVER = "japanese_leftover"        # (summarize, resummarize, restore-source) RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 일본어가 남음
 
 # 가나(히라가나·가타카나·가타카나 음성 확장·반각 가타카나), 일본어 반복 부호(々〆), 한자(CJK 통합 한자·확장 A·호환 한자)
 _KANA_KANJI_PATTERN = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f\u3005\u3006\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-# 가나 글자 (장음 부호 ー 와 가운뎃점 ・ 은 한국어 글에서 줄표·구분 기호로도 쓰이므로 뺀다)
-_KANA_LETTER_PATTERN = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u31f0-\u31ff\uff66-\uff6f\uff71-\uff9d]")
 # 한글 음절과 호환 자모 (ㅋㅋ 처럼 자모만 쓴 표현도 한글로 센다)
 _HANGUL_PATTERN = re.compile(r"[\uac00-\ud7a3\u3131-\u318e]")
 
@@ -1054,9 +1052,10 @@ def find_mixed_script(text: str, source: str) -> list:
 
 def find_japanese_leftover(text: str) -> list:
     """
-    (restore-source 전용) 한국어 결과 값에 일본어가 번역되지 않고 남은 곳을 찾습니다.
-    find_mixed_script 는 원문에 있는 낱말을 통과시키는데, restore-source 의 원문은 모두 일본어라
-    "삼성전자의 半導体 생산", "拡張합니다" 같은 결과가 통과한다. 그래서 원문과 대조하지 않고 다음을 걸린 것으로 본다.
+    (summarize·resummarize·restore-source) 한국어 결과 값에 일본어가 번역되지 않고 남은 곳을 찾습니다.
+    find_mixed_script 는 원문에 있는 낱말을 통과시키므로, 원문이 일본어이면 "삼성전자의 半導体 생산", "拡張합니다" 같은 결과가
+    통과한다. 그래서 원문과 대조하지 않고 다음을 걸린 것으로 본다. 원문이 일본어인 글에만 쓴다. (restore-source 의 원문은
+    모두 일본어이고, summarize·resummarize 는 원문에 가나가 있을 때만 본다. patch 는 쓰지 않는다)
       - 가나(히라가나·가타카나, 장음 부호 포함) 글자가 하나라도 있음
       - 한자(々〆 포함)가 2글자 이상 이어진 곳이 있음. 한 글자짜리 한자는 한국어 기사의 약칭(美, 日, 中)일 수 있어 허용한다
     링크·@계정·#태그·$티커(looks_non_korean 과 같은 제외 규칙)와 괄호·따옴표 안(find_mixed_script 와 같은 인용 규칙.
@@ -1109,7 +1108,7 @@ def find_untranslated_quote(text: str, source: str) -> list:
     """
     if not isinstance(text, str) or not text:
         return []
-    source_has_kana = isinstance(source, str) and bool(_KANA_LETTER_PATTERN.search(source))
+    source_has_kana = has_kana(source)
     findings = []
 
     def blank_quotes(value: str, top: bool) -> str:
@@ -1281,8 +1280,8 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
     """
     updated 가 original 에서 changed 항목의 요약 필드(translated_text, title, summary) 값만 바뀐 것인지 확인합니다.
     changed 에 든 항목: url 이 original 안에서 하나뿐이고, 한국어 원문이 아니며, 요약 필드가 하나 이상 있고,
-                       키와 키 순서가 같고, 요약 필드는 모두 쓸 수 있는 한국어 값이며(다른 문자가 섞이지 않고, 인용·머리글 안에
-                       번역되지 않은 일본어가 없음), 나머지 값은 그대로.
+                       키와 키 순서가 같고, 요약 필드는 모두 쓸 수 있는 한국어 값이며(find_value_problem 에 걸리지 않음),
+                       나머지 값은 그대로.
     나머지 항목: 원본과 같음
     :return: (통과 여부, 실패 사유)
     """
@@ -1307,14 +1306,9 @@ def check_only_fields_resummarized(original: list, updated: list, changed: set) 
                     value = tweet_summarizer._get_reusable_value(after, key)
                     if value is None:
                         return False, f"{index}번 게시글의 {key} 가 실패 문구이거나 비어 있음"
-                    if looks_non_korean(value):
-                        return False, f"{index}번 게시글의 {key} 가 한국어가 아님"
-                    findings = find_mixed_script(value, before.get("text"))
-                    if findings:
-                        return False, f"{index}번 게시글의 {key} 에 다른 문자가 섞임 ({'; '.join(findings)})"
-                    findings = find_untranslated_quote(value, before.get("text"))
-                    if findings:
-                        return False, f"{index}번 게시글의 {key} 에 번역되지 않은 인용·머리글이 있음 ({'; '.join(findings)})"
+                    problem = find_value_problem(value, before.get("text"))
+                    if problem:
+                        return False, f"{index}번 게시글의 {key} 가 품질 검사에 걸림 ({problem['reason']}: {'; '.join(problem['findings'])})"
                 elif after[key] != before[key]:
                     return False, f"{index}번 게시글의 {key} 가 바뀜 (요약 필드가 아님)"
         elif after != before or list(after) != list(before):
@@ -1335,17 +1329,29 @@ def fix_summary_value(value: str, source: str, terms: tweet_term_fix.TermList) -
     return fixed, fixes
 
 
+def _finding_word(finding: str) -> str:
+    """find_mixed_script·find_japanese_leftover 의 설명 "'グ' (블룸버グ에): 사유" 에서 낱말(블룸버グ에)"""
+    return finding.partition("' (")[2].rpartition("): ")[0]
+
+
 def find_value_problem(value: str, source: str):
     """
-    (summarize, resummarize) 요약 필드 값의 품질 검사: 한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음
+    (summarize, resummarize) 요약 필드 값의 품질 검사. 사유는 앞에 있는 것을 쓴다:
+    한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음 -> (원문이 일본어일 때만) 일본어가 남음
     :return: {"reason": 사유, "findings": 걸린 곳 목록}. 걸린 곳이 없으면 None
     """
     if looks_non_korean(value):
         return {"reason": REASON_NON_KOREAN, "findings": [f"한국어가 아닌 값: {_show_text(value[:40])}"]}
     mixed, quoted = find_mixed_script(value, source), find_untranslated_quote(value, source)
-    if not mixed and not quoted:
-        return None
-    return {"reason": REASON_MIXED_SCRIPT if mixed else REASON_UNTRANSLATED_QUOTE, "findings": mixed + quoted}
+    leftover = find_japanese_leftover(value) if has_kana(source) else []
+    # 두 검사가 잡은 같은 낱말은 한 번만 센다. 두 번 세면 가장 적게 걸린 값을 고르는 점수가 어긋난다
+    mixed_words = {_finding_word(finding) for finding in mixed}
+    leftover = [finding for finding in leftover if _finding_word(finding) not in mixed_words]
+    for reason, findings in ((REASON_MIXED_SCRIPT, mixed), (REASON_UNTRANSLATED_QUOTE, quoted),
+                             (REASON_JAPANESE_LEFTOVER, leftover)):
+        if findings:
+            return {"reason": reason, "findings": mixed + quoted + leftover}
+    return None
 
 
 def describe_problems(problems: dict) -> str:
@@ -1407,8 +1413,8 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
         fixes=[{"field": name, **fix} for name, (_, _, _, fixes) in best.items() for fix in fixes])
     if problems:
         reasons = {problem["reason"] for problem in problems.values()}
-        checked.reason = next(reason for reason in (REASON_NON_KOREAN, REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE)
-                              if reason in reasons)
+        checked.reason = next(reason for reason in (REASON_NON_KOREAN, REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE,
+                                                    REASON_JAPANESE_LEFTOVER) if reason in reasons)
         checked.last_values, checked.last_problems = summary_values(result), problems
     return checked
 
@@ -1537,7 +1543,8 @@ def run_resummarize(store, targets: list, execute: bool = False, stop_requested=
                         "old": summary_values(post)}
                 if rejected is not None:
                     item["rejected"] = rejected
-                for key in (REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE):      # 어떤 글자가 걸렸는지 (실행 보고서)
+                # 어떤 글자가 걸렸는지 (실행 보고서)
+                for key in (REASON_MIXED_SCRIPT, REASON_UNTRANSLATED_QUOTE, REASON_JAPANESE_LEFTOVER):
                     findings = {name: problem["findings"] for name, problem in checked.last_problems.items()
                                 if problem["reason"] == key}
                     if findings:
@@ -2432,7 +2439,7 @@ def restore_post(stored: dict, source: str, stats) -> tuple:
     """
     저장된 글(stored)의 text 를 원문(source)으로 바꾸고 원문에서 다시 요약한 새 글을 만듭니다. stored 는 바꾸지 않습니다.
     요약은 저장된 요약 필드를 뺀 사본으로 resummarize_post 와 같이 한다(재사용 없음, 품질 검사에 걸리면 처음 포함 3회까지).
-    품질 검사에는 restore-source 에만 쓰는 '일본어가 남음'(find_japanese_leftover)을 더한다. (원문이 모두 일본어라
+    품질 검사에는 '일본어가 남음'(find_japanese_leftover)을 더한다. (원문이 모두 일본어라
     원문에 있는 낱말을 통과시키는 find_mixed_script 만으로는 번역되지 않은 일본어를 거르지 못한다)
       - 결과에 title·summary 가 있으면(원문이 일일 배치의 제목·요약 대상) 세 필드를 모두 결과로 바꾼다
       - 없으면 translated_text 만 바꾸고 저장된 title·summary 는 값과 키를 그대로 둔다 (사용자 결정, 2026-12-18)

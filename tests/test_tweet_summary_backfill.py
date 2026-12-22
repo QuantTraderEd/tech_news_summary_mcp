@@ -2090,14 +2090,17 @@ def test_find_mixed_script_independent_normal_notation(value, source):
 
 def test_check_only_fields_resummarized_compares_with_original_text():
     # 섞임 검사는 원래 항목의 원문(text)과 대조한다: 원문에 있는 이름 + 조사는 통과, 원문에 가나가 없으면 실패
-    ja = ja_post(1, "情ポヨさんが引用した記事によると、工場が止まった。")
+    ja = ja_post(1, "情ポヨさんが引用したarxivの記事によると、工場が止まった。")
     en = agg_post(2, EN_LONG, translated_text="번역 2")
     original = [ja, en]
     assert sb.check_only_fields_resummarized(
-        original, [dict(ja, translated_text="情ポヨ가 인용한 기사에 따르면 공장이 멈췄다"), en], {0}) == (True, None)
-    ok, reason = sb.check_only_fields_resummarized(
-        original, [ja, dict(en, translated_text="情ポヨ가 인용한 기사")], {1})
-    assert ok is False and "translated_text" in reason
+        original, [dict(ja, translated_text="arxiv의 기사에 따르면 공장이 멈췄다"), en], {0}) == (True, None)
+    for index, value, expected in ((1, "arxiv의 기사", "mixed_script"), (1, "情ポヨ가 인용한 기사", "mixed_script"),
+                                   (0, "情ポヨ가 인용한 기사에 따르면 공장이 멈췄다", "japanese_leftover")):   # 원문이 일본어면 남은 일본어도 본다
+        updated = list(original)
+        updated[index] = dict(original[index], translated_text=value)
+        ok, reason = sb.check_only_fields_resummarized(original, updated, {index})
+        assert ok is False and "translated_text" in reason and expected in reason, reason
 
 
 def test_resummarize_report_keeps_findings_of_last_attempt(gemini):
@@ -3809,21 +3812,28 @@ def test_japanese_check_is_opt_in_and_other_commands_are_unchanged():
            {"translated_text": ["'半導体' (半導体): 한자 2자 이상"]}
 
 
-def test_resummarize_and_patch_still_accept_japanese_leftover(tmp_path, gemini):
-    # resummarize 는 원문에 있는 한자어가 남은 결과를 지금처럼 받아들인다. (용어 목록에 있는 낱말만 고친다)
+def test_resummarize_rejects_japanese_leftover_and_keeps_old_value(gemini):
+    # 원문에 있는 한자어라 find_mixed_script 는 통과하지만, 번역되지 않고 남은 일본어이므로 쓰지 않는다
     gemini.bad_when = lambda n, prompt: True
-    for value, stored in ((JP_LEFTOVERS[1], JP_LEFTOVERS[1]),
-                          (JP_LEFTOVERS[0], "삼성전자의 반도체 생산 라인이 확장됩니다")):
-        gemini.bad_value, calls = value, gemini.count
-        store = FakeStore({D1: [ja_post(1, "ラインを拡張します。" + JA_SRC_FACTORY)]})
-        summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
-        assert summary.failed == [] and gemini.count - calls == 1
-        assert store.agg_posts(D1)[0]["translated_text"] == stored
+    gemini.bad_value = JP_LEFTOVERS[1]
+    store = FakeStore({D1: [ja_post(1, "ラインを拡張します。" + JA_SRC_FACTORY)]})
+    before = store.agg_bytes(D1)
+
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+
+    assert gemini.count == 3 and store.agg_bytes(D1) == before and summary.exit_code == 1
+    [failed] = summary.failed
+    assert (failed["reason"], failed["attempts"]) == ("japanese_leftover", 3)
+    assert failed["rejected"] == {"translated_text": JP_LEFTOVERS[1]}
+    assert failed["japanese_leftover"] == {"translated_text": ["'拡張' (拡張합니다): 한자 2자 이상"]}
+    assert "mixed_script" not in failed and "untranslated_quote" not in failed
+
+
+def test_patch_and_resummarize_post_default_still_accept_japanese_leftover(gemini):
+    gemini.bad_when = lambda n, prompt: True
     gemini.bad_value = JP_LEFTOVERS[0]
-    # resummarize_post 의 기본값도 그대로
     result, attempts, reason, _, _ = sb.resummarize_post(raw_post(2, JA_SRC_FACTORY), Counter())
     assert (result["translated_text"], attempts, reason) == (JP_LEFTOVERS[0], 1, None)
-    # patch 도 같은 값을 통과시킨다
     post = agg_post(3, JA_SRC_FACTORY, translated_text="삼성전자의 반도체 생산 라인")
     plan = sb.plan_post_patches(post, [{"ymd": D1, "url": post_url(3), "field": "translated_text",
                                         "old": "반도체", "new": "半導体"}])
@@ -4808,3 +4818,71 @@ def test_resummarize_reason_prefers_non_korean_and_conflict_reports_no_fixes(gem
     store.conflict_dates.add(D1)
     summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
     assert summary.conflict_dates == [D1] and summary.auto_fixes == []
+
+
+# ------------------------------------------------------------------ 일본어가 남음 (summarize, resummarize)
+
+LEFTOVER = "신형 装置 도입으로 생산이 늘었다"
+JA_DEVICE = "新型装置の導入で生産が増えた。" + JA_TERMS
+
+
+@pytest.mark.parametrize("value, source, reason, count", [
+    (LEFTOVER, JA_DEVICE, "japanese_leftover", 1),
+    ("装置가 늘고 ブロードコム도 새로 참여한다고 밝혔다", JA_DEVICE, "japanese_leftover", 2),
+    ("블룸버グ에 따르면 늘었다", JA_DEVICE, "mixed_script", 1),                       # 두 검사가 잡아도 같은 낱말은 한 번만 센다
+    ("코일은 우巻き와 같다", "コイルは右巻きです。", "mixed_script", 1),               # 한자는 섞임, 가나는 일본어가 남음
+    ("블룸버グ에 따르면 装置 도입이 늘었다", JA_DEVICE, "mixed_script", 2),
+    ("【TDK의 협업】\n“성공한 いわば 반도체”와 装置 도입", JA_DEVICE, "untranslated_quote", 2),
+    ("日本語のままの題名", JA_DEVICE, "non_korean", 1),
+    ("美·日 정부와 中 기업의 협력", JA_DEVICE, None, 0),                               # 한 글자 한자 약칭
+    ("신형 장치(装置)와 키옥시아(キオクシア), 「装置」 표기", JA_DEVICE, None, 0),     # 병기와 인용
+    ("#新型装置 @装置 https://a.jp/装置 참고", JA_DEVICE, None, 0),
+])
+def test_value_problem_finds_japanese_leftover(value, source, reason, count):
+    problem = sb.find_value_problem(value, source)
+    assert (problem["reason"], len(problem["findings"])) == (reason, count) if reason else problem is None, problem
+
+
+@pytest.mark.parametrize("source", ["新型装置的导入使产量增加，中芯国际参与。", "The new 装置 raised output.", "신형 装置 도입", None])
+def test_japanese_leftover_is_checked_only_for_japanese_source(source):
+    problem = sb.find_value_problem(LEFTOVER, source)
+    assert problem is None or problem["reason"] == "mixed_script"           # 원문에 한자어가 없을 때의 기존 판정뿐이다
+    if source:
+        assert problem is None
+
+
+def test_summarize_requests_only_field_with_japanese_leftover(gemini):
+    answers(gemini, "번역", LEFTOVER, "요약", "신형 장치 도입")
+    store = semi_store(JA_DEVICE * 5)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 4 and "title" in gemini.prompts[3] and summary.quality_flagged == []
+    post = store.agg_posts(D1)[1]
+    assert (post["translated_text"], post["title"], post["summary"]) == ("번역", "신형 장치 도입", "요약")
+
+
+def test_summarize_japanese_leftover_until_limit_is_stored_and_flagged(gemini):
+    # 2번째 값이 가장 적게 걸렸다(1곳). 두 검사가 잡은 같은 곳을 두 번 세면 첫 값(2곳)과 같아져 첫 값을 저장하게 된다
+    answers(gemini, "装置와 導入이 크게 늘었다고 한다", "블룸버グ에 따르면", "装置와 導入이 크게 늘었다")
+    store = semi_store(JA_DEVICE)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 3 and summary.exit_code == 0
+    assert store.agg_posts(D1)[1]["translated_text"] == "블룸버グ에 따르면"
+
+    answers(gemini, *[""] * 3, *[LEFTOVER] * 3)
+    store = semi_store(JA_DEVICE)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert store.agg_posts(D1)[1]["translated_text"] == LEFTOVER and summary.exit_code == 0
+    assert summary.quality_flagged[0]["fields"] == {
+        "translated_text": {"reason": "japanese_leftover", "findings": ["'装置' (装置): 한자 2자 이상"]}}
+
+
+def test_summarize_keeps_leftover_words_of_other_languages(gemini):
+    # 중국어·영어 원문의 결과는 전과 같이 한 번에 받아들인다
+    chinese = "【快讯】中芯国际（SMIC）将在上海扩建半导体工厂，预计明年投产。"
+    values = ["中芯国际가 상하이 공장을 증설한다", "Applied Materials 株式会社가 참여한다"]
+    answers(gemini, *values)
+    store = FakeStore({D1: []}, {(D1, KAKA): [raw_post(1, chinese, KAKA),
+                                             raw_post(2, "Applied Materials 株式会社 joined the project.", KAKA)]})
+    summary = sb.run_summarize(store, [D1], [KAKA], execute=True)
+    assert gemini.count == 2 and summary.quality_flagged == []
+    assert [post["translated_text"] for post in store.agg_posts(D1)] == values
