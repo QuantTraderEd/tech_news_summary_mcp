@@ -169,6 +169,27 @@ def test_call_gemini_api_success_without_retry(gemini):
     assert fake_time.sleeps == []
 
 
+def test_call_gemini_api_model_and_thinking_level_are_optional(gemini):
+    """인자를 주지 않으면(일일 배치) 모델과 요청 설정이 고정값 그대로이고, 주면 모델과 thinking_config 만 달라진다."""
+    mock_models, _ = gemini
+    mock_models.generate_content.return_value = _ok_response("번역 결과")
+    daily_config = {
+        "http_options": {"timeout": 170_000, "retry_options": {"attempts": 1}},
+        "automatic_continuation": False,
+        "cache_control": {"mode": types.RequestCacheControlMode.OFF},
+    }
+
+    tweet_summarizer.call_gemini_api("prompt")
+    tweet_summarizer.call_gemini_api("prompt", model="gemini-helium", thinking_level="MINIMAL")
+
+    daily, chosen = [call.kwargs for call in mock_models.generate_content.call_args_list]
+    assert (daily["model"], daily["contents"]) == ("gemini-3.5-flash-lite", "prompt")
+    assert daily["config"].model_dump(exclude_unset=True) == daily_config
+    assert (chosen["model"], chosen["contents"]) == ("gemini-helium", "prompt")
+    assert chosen["config"].model_dump(exclude_unset=True) == {
+        **daily_config, "thinking_config": {"thinking_level": types.ThinkingLevel.MINIMAL}}
+
+
 def test_call_gemini_api_retries_429_with_backoff(gemini):
     """서버가 대기 시간을 알려주지 않으면 10초, 20초... 로 늘려가며 재시도한다."""
     mock_models, fake_time = gemini
@@ -1805,6 +1826,24 @@ def test_process_posts_extra_instructions_are_appended_only_to_given_field(pp_en
         tweet_summarizer.process_posts(path, [], {}, Counter(), extra_instructions=extra)
         assert gemini.prompts[0] == expected[0] and gemini.prompts[2] == expected[2]
         assert gemini.prompts[1] == expected[1] + ("\n한 줄\n두 줄" if extra and "title" in extra else "")
+
+
+def test_process_posts_passes_gemini_options_only_when_given(tmp_path, mocker):
+    """gemini_options 를 주지 않으면(일일 배치) call_gemini_api 를 프롬프트만으로 부르고, 주면 그대로 넘긴다."""
+    call = mocker.patch.object(tweet_summarizer, 'call_gemini_api', return_value="결과")
+    text = _long_text('1a')
+    path = tmp_path / "x_posts.json"
+    path.write_text(json.dumps({"data": [_make_post('1a', text)]}), encoding='utf-8')
+    options = {"model": "m", "thinking_level": "MINIMAL"}
+    client = object()
+
+    for kwargs, expected in (({}, {}), ({"gemini_options": None}, {}), ({"client": client}, {"client": client}),
+                             ({"gemini_options": options}, options),
+                             ({"gemini_options": options, "client": client}, {**options, "client": client})):
+        call.reset_mock()
+        tweet_summarizer.process_posts(str(path), [], **kwargs)
+        assert call.call_args_list == [mocker.call(prompt, **expected) for prompt in _expected_long_prompts(text)]
+    assert options == {"model": "m", "thinking_level": "MINIMAL"}
 
 
 def test_process_posts_tiny_post_with_candidate_is_not_counted_as_reused(pp_env):
