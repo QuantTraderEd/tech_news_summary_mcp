@@ -9,15 +9,15 @@ Gemini 가 일본어 글을 한국어로 옮길 때 용어의 일부가 일본�
   - 깨진 낱말  : "한국어 표기의 앞부분 + 일본어 표기의 일부 + 한국어 표기의 뒷부분" 으로 앞뒤 조각이 모두 맞는 것
   - 남은 용어  : 괄호·인용 밖에 일본어 표기가 통째로 남은 것 (키옥시아 대신 キオクシア)
   - 깨진 모양  : 원문에 없는 글자(중국어 간체 등)로 깨진 것은 목록에 적은 모양과 정확히 같을 때만 (반导体 -> 반도체)
-  - 표기 통일  : 용어에 unify 를 적은 것만 (라피다스 -> 라피더스)
-앞의 두 가지와 표기 통일은 원문에 그 용어가 있을 때만 한다. 고친 뒤 같은 말이 겹치면(브로드컴(브로드컴)) 하나로 줄이고,
+  - 표기 통일  : 용어에 unify 를 적은 것만 (라피다스·라피두스 -> 라피더스)
+앞의 두 가지와 표기 통일은 원문에 그 용어(ja 또는 en)가 있을 때만 한다. 고친 뒤 같은 말이 겹치면(브로드컴(브로드컴)) 하나로 줄이고,
 바꾼 낱말 바로 뒤의 조사를 받침에 맞춘다.
 
 용어 목록 파일의 형식 (UTF-8 JSON)
   {"terms": [{"ja": ["データセンター", ...],    일본어 표기 (같은 뜻의 표기 여러 개)
               "ko": "데이터센터",               한국어 표준 표기 (고친 결과)
               "variants": ["데이터 센터", ...],  (선택) 깨진 조각을 맞출 때만 쓰는 다른 한국어 표기. 띄어쓰기 차이는 적지 않아도 된다
-              "en": ["Rapidus"],                (선택) 원문의 영문 표기. 표기 통일(unify)의 조건으로만 쓴다
+              "en": ["Rapidus"],                (선택) 원문의 영문 표기. 원문에 ja 대신 이것만 있어도 용어가 있는 것으로 본다
               "unify": ["라피다스"]}, ...],      (선택) 깨지지 않았어도 표준 표기로 바꿀 한국어 표기
    "broken_shapes": [{"broken": "반导体", "ko": "반도체"}, ...]}
 """
@@ -70,7 +70,7 @@ class Term:
     ja: tuple                 # 일본어 표기 (NFKC)
     ko: str                   # 한국어 표준 표기
     variants: tuple = ()      # 깨진 조각을 맞출 때 쓰는 다른 한국어 표기
-    en: tuple = ()            # 원문의 영문 표기 (unify 의 조건)
+    en: tuple = ()            # 원문의 영문 표기 (ja 대신 이것만 있어도 원문에 용어가 있는 것으로 본다)
     unify: tuple = ()         # 표준 표기로 바꿀 한국어 표기
 
     @property
@@ -329,12 +329,12 @@ def _find_edits(value: str, source: str, term_list: TermList) -> list:
 
     source_ja = _normalize_ja(source)
     source_lower = source_ja.lower()
-    in_source = [term for term in term_list.terms if any(ja in source_ja for ja in term.ja)]
-    for term in term_list.terms:
-        if term.unify and (term in in_source or any(en.lower() in source_lower for en in term.en)):
-            for word in term.unify:
-                for match in re.finditer(re.escape(word), value):
-                    add(match.start(), match.end(), term.ko, term.forms)
+    in_source = [term for term in term_list.terms
+                 if any(ja in source_ja for ja in term.ja) or any(en.lower() in source_lower for en in term.en)]
+    for term in in_source:
+        for word in term.unify:
+            for match in re.finditer(re.escape(word), value):
+                add(match.start(), match.end(), term.ko, term.forms)
 
     tags = [match.span() for match in _TAG_PATTERN.finditer(value)]
     originals = _original_text_spans(value)

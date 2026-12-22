@@ -180,6 +180,31 @@ def test_rapidus_is_unified_only_when_source_has_it():
     assert fix("https://a.kr/라피다스 라피더스") == "https://a.kr/라피다스 라피더스"
 
 
+@pytest.mark.parametrize("word", ["라피다스", "라피두스", "래피더스", "래피두스", "래피다스", "랩피더스", "라피다지"])
+def test_all_rapidus_spellings_are_unified(word):
+    for source in ("Rapidus plans a 2nm fab", "ラピダスが量産"):
+        assert fix(f"{word}는 {word}의 '{word} 코어(Rapidus CORE)'", source) == "라피더스는 라피더스의 '라피더스 코어(Rapidus CORE)'"
+    assert fix(f"{word}(라피더스)와 라피더스({word})", "Rapidus") == "라피더스와 라피더스"
+    assert tf.fix_text(f"{word}는", "TSMC plans a 2nm fab", TERMS) == (f"{word}는", [])
+
+
+def test_rapidus_spelling_shared_with_another_company_is_left():
+    # 라피단은 Rapidan(에너지 컨설팅 회사)의 표기이기도 하므로 통일하지 않는다
+    assert tf.fix_text("라피단이", "Rapidus plans a 2nm fab", TERMS) == ("라피단이", [])
+
+
+def test_broken_word_is_fixed_when_source_has_only_english_name():
+    # en 을 적은 용어(Rapidus)는 원문이 영어여도 깨진 낱말을 고친다
+    source = "Lam's Kallisto supports 600mm panels. #Rapidus will use it."
+    assert fix("일본의 #라피ダス(Rapidus)가", source) == "일본의 #라피더스(Rapidus)가"
+    assert fix("* 라피ダス, 2027년 양산", source) == "* 라피더스, 2027년 양산"
+    assert fix("래피ダス은 ラピダス와 라피두ス", source) == "라피더스는 라피더스와 라피더스"
+    assert tf.fix_text("라피더스(ラピダス)는", source, TERMS) == ("라피더스(ラピダス)는", [])      # 괄호 병기는 그대로
+    # en 이 없는 용어는 원문에 일본어 표기가 있을 때만 고친다
+    assert [term.ko for term in TERMS.terms if term.en] == ["라피더스"]
+    assert tf.fix_text("키옥시ア와 세라ミック", "Kioxia and Kyocera ceramic", TERMS) == ("키옥시ア와 세라ミック", [])
+
+
 def test_only_rapidus_is_unified():
     # 표기 통일은 사용자가 정한 Rapidus 에만 켠다. 다른 용어의 이표기는 깨지지 않았으면 그대로 둔다
     assert [term.ko for term in TERMS.terms if term.unify] == ["라피더스"]
