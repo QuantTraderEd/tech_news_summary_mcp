@@ -1047,6 +1047,145 @@ def test_fallback_stops_when_page_tail_is_one_second_before_window_start(tmp_pat
     assert read_ids(tmp_path) == [id_for(T(12, 18, 3))]
 
 
+# ------------------------------------------------------------------ 1쪽 맨 위의 오래된 고정 글
+# 고정 글은 시각과 관계없이 1쪽 맨 위에 온다. 그 뒤가 모두 리포스트면 고정 글이 "쪽의 마지막 글"로 골라지므로, 그 시각으로
+# 멈추면 2쪽의 구간 안 글을 경고 없이 놓친다. 수집 구간 시작은 12-17 18:00Z (NOW - 18h).
+
+PINNED_AT = T(10, 19, 12)                                      # NOW 60일 전
+PINNED_LOG = "맨 위 고정 글일 수 있어 그 시각으로 멈추지 않습니다"
+PINNED_PAGE_NOTE = "(맨 위 고정 글일 수 있어 멈춤 판정에 쓰지 않음)"
+
+
+def old_reposts(count=19):
+    """원글 시각이 수집 구간보다 이른 리포스트들"""
+    return [repost(T(12, 15, 12) - dt.timedelta(hours=i)) for i in range(count)]
+
+
+def unknown_time_post():
+    """작성 시각을 알 수 없는 본인 글 (created_timestamp 없음, 글 id 로도 계산할 수 없음)"""
+    return own(PINNED_AT, post_id="abc") | {"created_timestamp": None}
+
+
+def pinned_logs(caplog):
+    return [r for r in collector_records(caplog) if PINNED_LOG in r.getMessage()]
+
+
+@pytest.mark.parametrize("head", [
+    [own(PINNED_AT)],                                                               # 고정 글 하나
+    [own(PINNED_AT), reply(T(10, 20, 12), to_user=USER)],                           # 고정 글과 이어 쓴 답글
+    [own(PINNED_AT), reply(PINNED_AT, to_user=USER, post_id=id_for(PINNED_AT, 1))],   # 같은 초에 이어 쓴 답글
+    [unknown_time_post(), reply(T(10, 20, 12), to_user=USER)],                      # 묶음 안에 시각을 알 수 없는 글
+], ids=["pinned", "pinned_thread", "pinned_thread_same_second", "unknown_time_in_thread"])
+def test_fallback_old_pinned_post_then_reposts_requests_next_page_and_saves_its_posts(tmp_path, caplog, head):
+    """1쪽이 오래된 고정 글(묶음)과 리포스트뿐이면 멈추지 않고 2쪽을 받아 구간 안 글을 파일에 쓴다."""
+    client = FakeProfileClient({
+        (USER, None): page(head + old_reposts(), bottom="C1"),
+        (USER, "C1"): page([own(T(12, 18, 7)), own(T(12, 18, 6)), own(T(12, 16, 20))], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 7)), id_for(T(12, 18, 6))]
+    assert not has_log(caplog, logging.WARNING, "[폴백 수집 일부]")               # 2쪽에서 구간 시작까지 받음
+    logs = pinned_logs(caplog)
+    assert [(r.levelno, r.getMessage().startswith(f"[{USER}] ")) for r in logs] == [(logging.INFO, True)]
+    assert page_log(caplog).endswith(PINNED_PAGE_NOTE)
+    assert PINNED_PAGE_NOTE not in page_log(caplog, number=2)
+    assert "テスト用の投稿" not in caplog.text and "返信の投稿" not in caplog.text    # 로그에 글 본문은 넣지 않는다
+
+
+@pytest.mark.parametrize("statuses, saved", [
+    ([own(T(12, 18, 11)), own(T(12, 17, 16)), repost(T(12, 15))], [T(12, 18, 11)]),
+    ([own(PINNED_AT), own(T(12, 18, 11)), own(T(12, 17, 16))], [T(12, 18, 11)]),
+    ([own(PINNED_AT), own(T(12, 18, 11)), own(T(12, 17, 16)), repost(T(12, 15))], [T(12, 18, 11)]),
+    ([own(PINNED_AT), repost(T(12, 15)), own(T(12, 17, 16))], []),
+    ([own(PINNED_AT), repost(T(12, 15)), own(T(12, 17, 16)), repost(T(12, 14))], []),
+], ids=["no_pinned", "pinned_then_own", "pinned_then_own_then_repost", "pinned_repost_own", "pinned_repost_own_repost"])
+def test_fallback_first_page_still_stops_when_tail_is_not_the_pinned_post(tmp_path, caplog, statuses, saved):
+    """
+    마지막 글이 고정 글일 수 없으면(앞에서 시각이 줄어드는 곳이 있음, 맨 위에서 이어지지 않음, 뒤에 리포스트가 없음)
+    1쪽에서도 지금처럼 요청 1회로 멈춘다.
+    """
+    client = FakeProfileClient({(USER, None): page(statuses, bottom="C1")})
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None)]
+    assert (read_ids(tmp_path) if data_path(tmp_path).exists() else []) == [id_for(when) for when in saved]
+    assert has_log(caplog, logging.INFO, "쪽의 마지막 글이 수집 구간 시작보다 일러 더 요청하지 않습니다")
+    assert pinned_logs(caplog) == []
+    assert PINNED_PAGE_NOTE not in page_log(caplog)
+
+
+def test_fallback_second_page_with_one_old_post_then_reposts_still_stops(tmp_path, caplog):
+    """고정 글은 1쪽에만 온다. 2쪽이 [구간 시작 전 본인 글, 리포스트…] 면 지금처럼 멈춘다."""
+    client = FakeProfileClient({
+        (USER, None): page([own(T(12, 18, 11))], bottom="C1"),
+        (USER, "C1"): page([own(T(12, 16, 20))] + old_reposts(), bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 11))]
+    assert not has_log(caplog, logging.WARNING, "[폴백 수집 일부]")
+    assert pinned_logs(caplog) == []
+
+
+def test_fallback_pinned_post_then_reposts_at_end_of_list_makes_no_extra_request(tmp_path, caplog):
+    """1쪽이 목록 끝(cursor 없음)이면 고정 글 규칙과 관계없이 더 요청하지 않고, 규칙 로그도 남기지 않는다."""
+    client = FakeProfileClient({(USER, None): page([own(PINNED_AT)] + old_reposts(3), bottom=None)})
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None)]
+    assert has_log(caplog, logging.INFO, "목록 끝(cursor 없음)에 닿았습니다")
+    assert not has_log(caplog, logging.WARNING, "[폴백 수집 일부]")
+    assert pinned_logs(caplog) == []
+
+
+def test_fallback_pinned_post_then_only_reposts_until_max_pages_warns_partial(tmp_path, caplog):
+    """고정 글 뒤로 최대 쪽 수까지 리포스트뿐이면 구간 시작까지 받았는지 알 수 없으므로 [폴백 수집 일부] 를 남긴다."""
+    pages = {(USER, None): page([own(PINNED_AT)] + old_reposts(), bottom="C1")}
+    for number in range(2, tc.FALLBACK_MAX_PAGES_PER_USER + 1):
+        pages[(USER, f"C{number - 1}")] = page(old_reposts(), bottom=f"C{number}")
+    client = FakeProfileClient(pages)
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert len(client.calls) == tc.FALLBACK_MAX_PAGES_PER_USER
+    assert has_log(caplog, logging.WARNING, "[폴백 수집 일부]")
+    assert len(pinned_logs(caplog)) == 1
+
+
+def test_fallback_pinned_rule_is_not_logged_when_first_page_tail_is_inside_window(tmp_path, caplog):
+    """1쪽이 [구간 안 본인 글, 리포스트…] 면 원래 다음 쪽을 받는 경우이므로 고정 글 규칙 로그를 남기지 않는다."""
+    client = FakeProfileClient({
+        (USER, None): page([own(T(12, 18, 11))] + old_reposts(3), bottom="C1"),
+        (USER, "C1"): page([own(T(12, 18, 7)), own(T(12, 16, 20))], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    with caplog.at_level(logging.INFO):
+        collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 11)), id_for(T(12, 18, 7))]
+    assert pinned_logs(caplog) == []
+    assert PINNED_PAGE_NOTE not in page_log(caplog)
+
+
 # ------------------------------------------------------------------ 파일 형식: 쿠키 경로의 저장 코드와 바이트 비교
 
 def _save_with_cookie_path(monkeypatch, home, user, posts):

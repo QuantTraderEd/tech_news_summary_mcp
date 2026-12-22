@@ -15,6 +15,8 @@
     요청에는 쿠키·인증 정보를 넣지 않고, 쿼리는 with_replies=1 과 (2쪽부터) cursor 만 넣습니다.
   - 계정마다 1쪽부터 최대 FALLBACK_MAX_PAGES_PER_USER 쪽까지 받습니다. 쪽의 마지막(목록 순서) 리포스트가 아닌 글의 시각이
     수집 구간 시작보다 이르면 더 요청하지 않습니다(목록은 대화 묶음의 가장 늦은 글 기준 최신순이고 cursor 는 그 정렬 위치를 가리킴).
+    고정 글은 시각과 관계없이 1쪽 맨 위에 오므로, 1쪽에서 그 글이 맨 위 고정 글(묶음)일 수 있으면(뒤가 모두 리포스트일 때.
+    first_page_tail_may_be_pinned) 그 시각으로 멈추지 않고 다음 쪽을 받습니다(INFO 로그 한 줄).
     1쪽 요청이 실패하면 그 계정은 실패입니다. 2쪽부터의 요청 실패·빈 쪽·cursor 되풀이와 최대 쪽 수 도달은 받은 데까지 쓰고
     [폴백 수집 일부] WARNING 을 남깁니다. 목록 끝(cursor 없음)은 더 받을 글이 없는 것으로 봅니다.
   - 글 고르기는 by-profile 과 같은 select_posts 에 include_self_replies=True 를 더해 부릅니다: 본인 글과 자기 글에 단 답글
@@ -352,13 +354,40 @@ def page_tail_bound(results: list):
       리포스트는 시각이 원글 시각이라 정렬 위치보다 이를 수 있어 뺀다. dict 가 아닌 항목도 건너뛴다.
     - 늦은 값을 쓰므로 created_timestamp 가 잘못 작은 값이어도 일찍 멈춰 글을 놓치지 않는다(더 받는 쪽으로만 틀린다).
     - 마지막 글의 시각을 알 수 없을 때 앞의 글로 넘어가지 않는다(앞의 글은 그 대화 묶음의 가장 늦은 글이 아닐 수 있음).
+    - 정렬 규칙의 예외인 1쪽 맨 위의 고정 글은 여기서 가리지 않는다. 1쪽이면 부르는 쪽이 first_page_tail_may_be_pinned 를 함께 본다.
     """
     fx = _load_fx()
     for status in reversed(results):
-        if not isinstance(status, dict) or fx._has_marker(status, "reposted_by"):
+        if _is_skipped_for_tail(fx, status):
             continue
         return fx.status_bound_time(status)
     return None
+
+
+def _is_skipped_for_tail(fx, status) -> bool:
+    """쪽의 마지막 글을 찾을 때 건너뛰는 항목인지 (리포스트, dict 가 아닌 항목)"""
+    return not isinstance(status, dict) or fx._has_marker(status, "reposted_by")
+
+
+def first_page_tail_may_be_pinned(results: list) -> bool:
+    """
+    1쪽에서 page_tail_bound 가 고른 글이 맨 위 고정 글(또는 고정 글과 그 이어 쓴 답글 묶음)일 수 있는지. 1쪽에만 부릅니다.
+    고정 글은 시각과 관계없이 1쪽 맨 위에 오고 응답에 고정 글 표시가 없으므로, 그 시각은 쪽의 끝(정렬 위치)이 아닐 수 있다.
+    아래를 모두 만족하면 True 입니다.
+    - 고른 글 뒤에 건너뛴 항목(리포스트 등)이 있다. 없으면 그 글이 실제로 쪽의 마지막 항목이다.
+    - 쪽의 맨 앞부터 고른 글까지 건너뛴 항목 없이 이어진다. 앞에 리포스트가 있으면 맨 위 묶음이 아니다.
+    - 그 글들의 시각이 앞에서 뒤로 갈수록 같거나 늦어진다. 대화 묶음 안은 오래된 글이 먼저, 묶음끼리는 최신순이므로 시각이
+      줄어드는 곳이 있으면 고른 글은 맨 위 묶음이 아니다. 시각을 알 수 없는 글이 있으면 판단할 수 없어 True (더 받는 쪽).
+    고정 글이 아닌 본인 글 하나(묶음)뿐이거나 고정 글 뒤에 더 늦은 본인 글 하나가 오고 나머지가 모두 리포스트인 1쪽과는
+    구별하지 못한다(그때도 다음 쪽을 받는다).
+    """
+    fx = _load_fx()
+    skipped = [_is_skipped_for_tail(fx, status) for status in results]
+    head_size = skipped.index(True) if True in skipped else len(results)
+    if head_size == 0 or head_size == len(results) or not all(skipped[head_size:]):
+        return False
+    times = [fx.status_bound_time(status) for status in results[:head_size]]
+    return None in times or all(before <= after for before, after in zip(times, times[1:]))
 
 
 def _fmt_dt(value: dt.datetime) -> str:
@@ -375,10 +404,11 @@ def _fmt_ts(timestamp, fmt: str = "%m-%d %H:%M"):
         return "?"
 
 
-def _log_page(user: str, number: int, results: list, tail):
+def _log_page(user: str, number: int, results: list, tail, tail_ignored: bool = False):
     """
     쪽 요약 한 줄. 답글 건수 뒤의 "그중 자기 답글"은 자기 글에 단 답글(is_self_reply) 수다(수집 구간·중복과 관계없는 분류 건수.
     실제로 넣은 건수는 고르기 요약에 남김)
+    :param tail_ignored: 쪽의 마지막 글이 맨 위 고정 글일 수 있어 그 시각을 멈춤 판정에 쓰지 않았는지 (시각 뒤에 적음)
     """
     fx = _load_fx()
     statuses = [status for status in results if isinstance(status, dict)]
@@ -389,9 +419,10 @@ def _log_page(user: str, number: int, results: list, tail):
     times = [timestamp for timestamp in times if timestamp is not None]
     span = f" {_fmt_ts(min(times))} ~ {_fmt_ts(max(times))}" if times else ""
     odd_text = f", 형식이 다른 항목 {odd}" if odd else ""
+    tail_note = " (맨 위 고정 글일 수 있어 멈춤 판정에 쓰지 않음)" if tail_ignored else ""
     logger.info(f"[{user}] p{number} 받음 {len(results)}건 (본인 글 {kinds[fx.KIND_OWN]}, 답글 {kinds[fx.KIND_REPLY]} "
                 f"(그중 자기 답글 {self_replies}), 다른 계정 {kinds[fx.KIND_OTHER_AUTHOR]}, "
-                f"리포스트 {kinds[fx.KIND_REPOST]}{odd_text}){span}, 쪽의 마지막 글 {_fmt_ts(tail, '%m-%d %H:%M:%SZ')}")
+                f"리포스트 {kinds[fx.KIND_REPOST]}{odd_text}){span}, 쪽의 마지막 글 {_fmt_ts(tail, '%m-%d %H:%M:%SZ')}{tail_note}")
 
 
 def _bottom_cursor(body: dict):
@@ -407,6 +438,7 @@ def collect_user_recent(client, user: str, start: dt.datetime, end: dt.datetime,
     계정 하나의 최근 글을 받아 수집 구간 [start, end] (양 끝 포함)의 본인 글(과 자기 답글)을 고릅니다. 파일은 쓰지 않습니다.
     - 1쪽부터 max_pages 까지 받는다. 1쪽이 FETCH_ERROR·FETCH_NOT_FOUND 면 실패(ok=False).
     - 쪽마다 page_tail_bound 가 start 보다 이르면 멈춘다(covered). 목록 끝(cursor 없음)도 더 받을 글이 없어 covered 로 본다.
+      1쪽에서 그 글이 맨 위 고정 글일 수 있으면(first_page_tail_may_be_pinned) 그 시각으로 멈추지 않고 INFO 로그를 남긴다.
     - 2쪽부터의 요청 실패·계정 없음, 빈 쪽, cursor 되풀이, max_pages 도달은 받은 데까지 쓰고 [폴백 수집 일부] WARNING.
     - 글 고르기는 select_posts(statuses, user, ceil(start), end + 1초, include_replies=False,
       include_self_replies=include_self_replies). select_posts 는 [시작, 끝) 이므로
@@ -445,14 +477,19 @@ def collect_user_recent(client, user: str, start: dt.datetime, end: dt.datetime,
         results = result.body["results"]
         statuses.extend(results)
         tail = page_tail_bound(results)
-        _log_page(user, pages, results, tail)
+        tail_before_start = tail is not None and tail < start_ts
+        # 고정 글은 1쪽 맨 위에만 온다. 2쪽부터는 마지막 글의 시각을 그대로 믿는다
+        tail_ignored = tail_before_start and pages == 1 and first_page_tail_may_be_pinned(results)
+        _log_page(user, pages, results, tail, tail_ignored)
         bottom = _bottom_cursor(result.body)
-        if tail is not None and tail < start_ts:
+        if tail_before_start and not tail_ignored:
             stop_reason = STOP_COVERED
             break
         if bottom is None:
             stop_reason = STOP_END_OF_LIST
             break
+        if tail_ignored:
+            logger.info(f"[{user}] 1쪽의 마지막 글이 맨 위 고정 글일 수 있어 그 시각으로 멈추지 않습니다. (뒤가 모두 리포스트)")
         if not results:
             stop_reason = STOP_EMPTY_PAGE
             detail = f"{pages}쪽이 빈 쪽입니다"
