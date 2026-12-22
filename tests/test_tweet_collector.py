@@ -1186,6 +1186,48 @@ def test_fallback_pinned_rule_is_not_logged_when_first_page_tail_is_inside_windo
     assert PINNED_PAGE_NOTE not in page_log(caplog)
 
 
+# ------------------------------------------------------------------ 고정 글 규칙의 경계 (추가 검사)
+@pytest.mark.parametrize("statuses", [
+    [own(T(10, 19, 12)), repost(T(9, 1))],
+    [own(T(10, 19, 12)), reply(T(10, 20, 12), to_user=USER), reply(T(10, 21, 12), to_user=USER), repost(T(12, 15))],
+    [own(T(10, 25)), own(T(10, 19), post_id="abc") | {"created_timestamp": None}, own(T(10, 19)), repost(T(12, 15))],
+    [own(T(10, 19, 12)), reply(T(10, 20, 12), to_user=USER, ts=123), repost(T(12, 15))],
+], ids=["one_repost_older_than_pinned", "pinned_thread_of_three", "unknown_time_beats_decrease", "small_created_timestamp"])
+def test_fallback_pinned_rule_edges_request_next_page(tmp_path, statuses):
+    """
+    리포스트 1건(원글이 고정 글보다 오래됨), 3건 묶음, 시각을 알 수 없는 글과 줄어드는 시각, created_timestamp 가 작게 어긋난 글:
+    모두 다음 쪽을 받는다.
+    """
+    client = FakeProfileClient({
+        (USER, None): page(statuses, bottom="C1"),
+        (USER, "C1"): page([own(T(12, 18, 7)), own(T(12, 16, 20))], bottom="C2"),
+    })
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None), (USER, "C1")]
+    assert id_for(T(12, 18, 7)) in read_ids(tmp_path)
+
+
+def test_fallback_first_page_stops_when_times_decrease_before_the_last_pair(tmp_path):
+    """앞쪽에서 시각이 줄어들면 마지막 두 글이 늘어나도 맨 위 묶음이 아니므로 1쪽에서 멈춘다."""
+    client = FakeProfileClient({(USER, None): page(
+        [own(T(12, 18, 11)), own(T(10, 1)), own(T(10, 2)), repost(T(12, 15))], bottom="C1")})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, False, USER)
+
+    assert client.calls == [(USER, None)]
+
+
+def test_page_tail_bound_treats_empty_reposted_by_as_not_a_repost():
+    """reposted_by 가 빈 dict 면 리포스트가 아니다 (classify_status 와 같은 기준)."""
+    tail = own(T(12, 16)) | {"reposted_by": {}}
+
+    assert tc.page_tail_bound([own(T(12, 18)), tail]) == int(T(12, 16).timestamp())
+
+
 # ------------------------------------------------------------------ 파일 형식: 쿠키 경로의 저장 코드와 바이트 비교
 
 def _save_with_cookie_path(monkeypatch, home, user, posts):
