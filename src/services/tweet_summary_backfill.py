@@ -1365,6 +1365,9 @@ def _finding_word(finding: str) -> str:
     return finding.partition("' (")[2].rpartition("): ")[0]
 
 
+_MISSING_LINK_FINDING = ": 번역에 없는 원문의 링크"      # 빠진 링크 설명의 끝. _problem_score 가 이것으로 링크를 가려 센다
+
+
 def find_value_problem(value: str, source: str, name: str = None):
     """
     (summarize, resummarize) 요약 필드 값의 품질 검사. 사유는 앞에 있는 것을 쓴다:
@@ -1388,12 +1391,26 @@ def find_value_problem(value: str, source: str, name: str = None):
     amounts = [finding for finding in amounts if found_words.isdisjoint(_finding_word(finding).split())]
     # 한국어 원문의 번역은 비워 두므로("") 링크를 보지 않는다
     missing = tweet_verbatim_check.find_missing_links(value, source) if name == "translated_text" and value else []
-    links = [f"'{link}': 번역에 없는 원문의 링크" for link in missing]
+    links = [f"'{link}'{_MISSING_LINK_FINDING}" for link in missing]
     for reason, findings in ((REASON_MIXED_SCRIPT, mixed), (REASON_UNTRANSLATED_QUOTE, quoted),
                              (REASON_JAPANESE_LEFTOVER, leftover), (REASON_AMOUNT_MISMATCH, amounts), (REASON_LINK_CHANGED, links)):
         if findings:
             return {"reason": reason, "findings": mixed + quoted + leftover + amounts + links}
     return None
+
+
+def _problem_score(problem) -> tuple:
+    """
+    (summarize, resummarize) 끝까지 걸린 필드에서 저장할 값을 고르는 점수. 낮을수록 낫다.
+    한국어가 아닌 값이 가장 나쁘고, 다음은 링크를 뺀 걸린 곳 수, 그다음이 빠진 링크 수다. 틀린 금액은 잘못된 사실이므로 일본어가 남은 곳보다
+    가볍게 세지 않는다. 링크는 원문에서 찾을 수 있으므로 링크만 빠진 값은 금액이 틀리거나 낱말이 깨진 값보다 항상 낫다.
+    :param problem: find_value_problem 결과 (통과했으면 None)
+    :return: (한국어가 아님, 링크를 뺀 걸린 곳 수, 빠진 링크 수)
+    """
+    if problem is None:
+        return False, 0, 0
+    links = sum(finding.endswith(_MISSING_LINK_FINDING) for finding in problem["findings"])
+    return problem["reason"] == REASON_NON_KOREAN, len(problem["findings"]) - links, links
 
 
 def describe_problems(problems: dict) -> str:
@@ -1403,14 +1420,20 @@ def describe_problems(problems: dict) -> str:
 
 # 첫 요청부터 프롬프트 끝(원문과 KOREAN_ONLY_REMINDER 다음)에 덧붙이는 지시. SUMMARIZE_MODEL 은 한국어로만 쓰라는 지시를 글자 그대로
 # 따라 링크를 빼거나 한글로 적고 영문 약어도 한글로 적으므로(시험에서 링크 15개 중 8개), 그 지시의 예외를 분명히 적는다.
+# 약어만 예외이고 이름은 아님을 함께 적는다. "한국 언론이 영문으로 쓰는 이름"까지 예외로 두었더니 원문이 영문으로 쓴 이름이
+# 그대로 남아(시험에서 "Samsung Electronics와", "Reuters를 비롯한") 한국어로 검색할 수 없었다.
 # 제목·요약에는 링크를 넣으라는 뜻으로 읽히지 않게 웹 주소를 말하지 않는다. 한국어 원문의 제목·요약에도 같은 지시를 쓴다.
-_KEEP_LATIN_NAMES = ("abbreviations and names that Korean news usually writes in Latin letters (such as AI, HBM, DRAM, HDD, SK, TSMC) "
-                     "in Latin letters, as in the text")
+_ABBREVIATIONS_IN_LATIN = ("abbreviations (such as AI, HBM, DRAM, HDD, SK, TSMC, XTECH) in Latin letters as in the text, "
+                           "and never spell out their letters in Hangul")
+_NAMES_IN_HANGUL = (
+    "Write everything else in Korean (Hangul). This includes the names of companies, products, and people that Korean news writes in Hangul, "
+    "even if the text has them in Latin letters (Samsung → 삼성, NVIDIA → 엔비디아, Reuters → 로이터). "
+    "If such a name contains an abbreviation, keep only the abbreviation in Latin letters (SK hynix → SK하이닉스).")
 _FIRST_TRANSLATION_INSTRUCTION = (
-    "There are two exceptions to writing only in Korean. Copy every web address and every @account exactly as it appears in the text, "
-    f"character for character, and never leave one out. Keep {_KEEP_LATIN_NAMES}. Write everything else in Korean (Hangul).")
+    "There are two exceptions to writing only in Korean. First, copy every web address and every @account exactly as it appears in the text, "
+    f"character for character, and never leave one out. Second, keep {_ABBREVIATIONS_IN_LATIN}. {_NAMES_IN_HANGUL}")
 _FIRST_TITLE_INSTRUCTION = (
-    f"There is one exception to writing only in Korean. Keep @accounts, {_KEEP_LATIN_NAMES}. Write everything else in Korean (Hangul).")
+    f"There is one exception to writing only in Korean. Keep @accounts and {_ABBREVIATIONS_IN_LATIN}. {_NAMES_IN_HANGUL}")
 FIRST_REQUEST_INSTRUCTIONS = {"translated_text": _FIRST_TRANSLATION_INSTRUCTION, "title": _FIRST_TITLE_INSTRUCTION,
                               "summary": _FIRST_TITLE_INSTRUCTION}
 
@@ -1473,13 +1496,12 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
     걸린 필드만 다시 요청해(통과한 필드는 process_posts 의 재사용으로 그대로 둔다) 처음 포함 RESUMMARIZE_MAX_ATTEMPTS 번까지 합니다.
     첫 요청은 일일 배치의 프롬프트에 FIRST_REQUEST_INSTRUCTIONS 를 덧붙이고, 다시 요청할 때는 그 뒤에 직전 답이 걸린 사유에 맞는 지시
     (retry_instruction)를 더 덧붙입니다.
-    끝까지 걸린 필드는 그동안 나온 값 중 가장 적게 걸린 것(같으면 먼저 나온 것)을 post 에 넣습니다.
+    끝까지 걸린 필드는 그동안 나온 값 중 가장 적게 걸린 것(_problem_score, 같으면 먼저 나온 것)을 post 에 넣습니다.
     요약 자체가 실패하면(API 오류 등) 다시 시도하지 않습니다. (call_gemini_api 가 이미 재시도한다)
     """
     post_url, source = post.get("url"), post.get("text")
     accepted = {}      # 필드 이름 -> 검사를 통과한 값
-    # 점수는 사유를 가리지 않고 걸린 곳 수로 센다. 틀린 금액은 잘못된 사실이므로 일본어가 남은 곳보다 가볍게 세지 않는다
-    best = {}          # 필드 이름 -> (점수, 값, 문제 또는 None, 교정 내역). 점수가 낮을수록 적게 걸린 값
+    best = {}          # 필드 이름 -> (점수(_problem_score), 값, 문제 또는 None, 교정 내역). 점수가 낮을수록 적게 걸린 값
     instructions = FIRST_REQUEST_INSTRUCTIONS      # 필드 이름 -> 프롬프트에 덧붙일 지시
     gemini_options = {"model": SUMMARIZE_MODEL, "thinking_level": SUMMARIZE_THINKING_LEVEL}
     rejections = []
@@ -1497,7 +1519,7 @@ def summarize_with_checks(post: dict, stats, terms: tweet_term_fix.TermList) -> 
                 continue
             result[name], fixes = fix_summary_value(result[name], source, terms, name)
             problem = find_value_problem(result[name], source, name)
-            score = (problem["reason"] == REASON_NON_KOREAN, len(problem["findings"])) if problem else (False, 0)
+            score = _problem_score(problem)
             if name not in best or score < best[name][0]:
                 best[name] = (score, result[name], problem, fixes)
             if problem:

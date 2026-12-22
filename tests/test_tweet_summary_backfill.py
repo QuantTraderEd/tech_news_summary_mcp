@@ -5113,6 +5113,16 @@ def test_first_instruction_mentions_web_address_only_for_translation():
     assert list(sb.FIRST_REQUEST_INSTRUCTIONS) == list(sb.SUMMARY_FIELDS)
 
 
+@pytest.mark.parametrize("name", ["translated_text", "title", "summary"])
+def test_first_instruction_keeps_abbreviations_but_not_names(name):
+    keep, names = sb.FIRST_REQUEST_INSTRUCTIONS[name].split(" Write everything else in Korean (Hangul). ")
+    for word in ("@account", "AI", "HBM", "DRAM", "HDD", "SK", "TSMC", "XTECH"):
+        assert re.search(rf"(?<!\w){word}(?![A-Z])", keep), word
+    assert "names" not in keep                                           # 이름은 영문으로 두는 예외가 아니다
+    for pair in ("Samsung → 삼성", "NVIDIA → 엔비디아", "Reuters → 로이터", "SK hynix → SK하이닉스"):
+        assert pair in names
+
+
 @pytest.mark.parametrize("command", ["summarize", "resummarize"])
 def test_run_report_and_log_have_model(tmp_path, gemini, caplog, command):
     argv = [command] + (["--targets", write_targets(tmp_path, f"{D1} {post_url(900, 'other')}\n")] if command == "resummarize" else [])
@@ -5231,6 +5241,39 @@ def test_changed_link_until_limit(gemini):
     assert sb.check_only_fields_resummarized(original, [dict(original[0], translated_text=KO_LINK)], {0}) == (True, None)
     ok, reason = sb.check_only_fields_resummarized(original, [dict(original[0], translated_text=KO_NO_LINK)], {0})
     assert ok is False and "link_changed" in reason
+
+
+# 끝까지 걸린 번역에서 저장할 값 고르기. 링크 두 개가 글 중간에 있어 되살릴 수 없고, 금액은 1209억 달러 하나다
+JA_LINKS_AMOUNT = f"詳しくは {LINK} と news.jp/i/222 を参照。韓国の9月の輸出は1209億ドルだった。"
+KO_GOOD = f"자세한 것은 {LINK} 와 news.jp/i/222 를 참조. 수출은 1209억 달러였다."
+KO_NO_LINKS = "자세한 것은 기사를 참조. 수출은 1209억 달러였다."                      # 링크 2개가 빠짐
+KO_ONE_LINK = KO_GOOD.replace(LINK, "기사")                                           # 링크 1개가 빠짐
+KO_WRONG_AMOUNT = KO_GOOD.replace("1209", "120")                                      # 금액 1곳
+KO_BROKEN_WORD = f"{KO_GOOD} 블룸버グ"                                                # 낱말 1곳
+
+
+@pytest.mark.parametrize("values, stored, reason", [
+    ([KO_NO_LINKS, KO_WRONG_AMOUNT, KO_WRONG_AMOUNT], KO_NO_LINKS, "link_changed"),   # 빠진 링크가 더 많아도 틀린 금액보다 낫다
+    ([KO_WRONG_AMOUNT, KO_WRONG_AMOUNT, KO_NO_LINKS], KO_NO_LINKS, "link_changed"),
+    ([KO_WRONG_AMOUNT, KO_ONE_LINK, KO_WRONG_AMOUNT], KO_ONE_LINK, "link_changed"),   # 한 곳씩이면 먼저 나온 것이 아니라 링크만 빠진 것
+    ([KO_BROKEN_WORD, KO_NO_LINKS, KO_BROKEN_WORD], KO_NO_LINKS, "link_changed"),
+    (["輸出は1209億ドルだった", KO_NO_LINKS, "輸出は1209億ドルだった"], KO_NO_LINKS, "link_changed"),
+    ([KO_NO_LINKS, KO_ONE_LINK, KO_NO_LINKS], KO_ONE_LINK, "link_changed"),           # 링크끼리는 적게 빠진 것
+    # 다른 것도 걸렸으면 그 수를 먼저 보고, 같을 때만 링크 수를 본다
+    ([f"{KO_WRONG_AMOUNT} 블룸버グ", KO_NO_LINKS.replace("1209", "120")] * 2, KO_NO_LINKS.replace("1209", "120"), "amount_mismatch"),
+    ([KO_NO_LINKS.replace("1209", "120"), KO_WRONG_AMOUNT, KO_WRONG_AMOUNT], KO_WRONG_AMOUNT, "amount_mismatch"),
+    ([KO_WRONG_AMOUNT, KO_BROKEN_WORD, KO_BROKEN_WORD], KO_WRONG_AMOUNT, "amount_mismatch"),   # 금액과 깨진 낱말은 같은 무게
+    ([KO_BROKEN_WORD, KO_WRONG_AMOUNT, KO_WRONG_AMOUNT], KO_BROKEN_WORD, "mixed_script"),
+])
+def test_missing_link_never_loses_to_wrong_amount_or_broken_word(gemini, values, stored, reason):
+    answers(gemini, *values)
+    store = semi_store(JA_LINKS_AMOUNT)
+    summary = sb.run_summarize(store, [D1], [SEMI], execute=True)
+    assert gemini.count == 3
+    assert store.agg_posts(D1)[1]["translated_text"] == stored
+    [flagged] = summary.quality_flagged
+    assert flagged["fields"] == {"translated_text": sb.find_value_problem(stored, JA_LINKS_AMOUNT, "translated_text")}
+    assert flagged["fields"]["translated_text"]["reason"] == reason
 
 
 def test_link_check_is_not_used_by_patch_and_restore_source(tmp_path, gemini):
