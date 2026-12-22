@@ -63,7 +63,7 @@
 | 전환 비용 | Cloud Run 환경 변수를 바꾸면 새 리비전이 생긴다. 배치가 도는 중에 바꾸면 그 배치가 끊길 수 있다(배치 시간대를 피해 바꾼다) |
 
 - **검증 범위**: 2026-12-19 에 저장한 목록 응답(`semi_journal_jp` 6쪽, `mems6934` 2쪽)을 가짜 조회기로 재생해, 기준 일자 20261218(지금 12-18 12:00Z)에 `semi_journal_jp` 1쪽만 요청하고 구간 안 본인 글 4건을 고르며 그중 12-17 글 3건이 정답과 다섯 필드가 같음을 확인했습니다. 실제 FxTwitter 요청으로는 아직 돌려 보지 않았습니다.
-- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_collector.py tests/test_main.py -q` (실제로 요청하지 않습니다. `test_main.py` 는 `config.json` 이 없으면 건너뜁니다)
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_collector.py tests/test_main.py -q` (실제로 요청하지 않습니다. `config.json` 이 없어도 실행됩니다)
 
 ## 과거 트윗 image_urls 보완 (1회성 배치)
 GCS 일자별 누적 파일 `news_data/{yyyymmdd}/summarized_posts_agg.json` 에서 `image_urls` 키가 없는 게시글을 X 의 공개 임베드 응답으로 조회해 채웁니다. Cloud Run 이 아니라 별도 GCP 리눅스 VM 에서 실행합니다(Chrome·X 쿠키·`config.json` 불필요, VM 서비스 계정에 버킷 읽기·쓰기 권한 필요). 개발 계획서: `doc/plans/DEV_PLAN_TWEET_IMAGE_URL_BACKFILL_20261206.md`

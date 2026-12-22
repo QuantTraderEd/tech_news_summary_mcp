@@ -596,8 +596,6 @@ def test_writing_outside_project_data_dir_is_allowed(guard, data_env, tmp_path):
 
 @pytest.fixture
 def app_main():
-    if not os.path.exists(os.path.join(pjt_home_path, "config.json")):
-        pytest.skip("config.json 이 없어 src.main 을 import 할 수 없습니다.")
     from src import main as module
     return module
 
