@@ -981,9 +981,11 @@ def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scri
     before_hangul = k + 1 < len(runs) and runs[k + 1][1] == end and runs[k + 1][0] == "hangul"
     in_quote = any(quoted[start:end])
     if after_hangul and text[start - 1] in _MIXED_SCRIPT_NUMBER_WORDS and script in ("latin", "greek"):
-        # 단위 뒤의 지수와 조사는 빼고 본다 ("47만m²의", "수십nm의")
-        unit = re.match(r"[A-Za-zμ]*", unicodedata.normalize("NFKC", text[start:])).group(0)
-        if unit in _MIXED_SCRIPT_UNITS:
+        # 이어진 로마자·그리스 문자 전체가 단위일 때만 정상이다. 뒤의 지수와 조사는 빼고 본다 ("47만m²의", "수십nm의")
+        last = k
+        while last + 1 < len(runs) and runs[last + 1][1] == runs[last][2] and runs[last + 1][0] in ("latin", "greek"):
+            last += 1
+        if unicodedata.normalize("NFKC", text[start:runs[last][2]]) in _MIXED_SCRIPT_UNITS:
             return None
     if script == "latin":
         if after_hangul and frag[0].islower():
@@ -1451,10 +1453,13 @@ FIRST_REQUEST_INSTRUCTIONS = {"translated_text": _FIRST_TRANSLATION_INSTRUCTION,
 
 # 일본어 원문에 그 표현이 있을 때만 모든 필드의 지시에 덧붙이는 지시 (first_request_instructions). 표현은 NFKC 로 바꾼 원문에서 찾는다.
 # 1. 일본을 가리키는 国内·国産·全国. "국내"·"국산"·"전국"으로 옮기면 한국으로 읽힌다. (国産CPU -> "국산 CPU")
-#    나라 이름의 끝 글자인 것(米国内, 中国産)과 国内総生産(GDP), 安全国家 같은 다른 낱말은 뺀다
+#    나라 이름의 끝 글자인 것(米国内, 中国産)과 国内総生産(GDP), 安全国家 같은 다른 낱말은 뺀다.
+#    셋 중 하나는 다른 나라의 국내이고 그 문장에 나라가 없기도 해서(제목만 中国半導体, 본문은 国内自給率80%) 글 전체를 보게 한다.
+#    글의 주제인 회사의 나라로 정해도 틀린다. (韓国SK 가 일본에 지을 공장의 国内で…打診 은 일본 내)
 _DOMESTIC_PATTERN = re.compile(r"(?<![米中韓英独仏四他外自同各両諸])国(?:内(?!総生産)|産)|(?<!安)全国")
 DOMESTIC_WORDS_INSTRUCTION = (
-    "In this Japanese text, 国内, 国産, and 全国 mean Japan, or another country if the sentence is about that country. Korean readers would "
+    "In this Japanese text, 国内, 国産, and 全国 mean Japan unless they describe something inside another country. Decide each one from the "
+    "whole text, not only from its sentence, and by where it happens, not by which country the company comes from. Korean readers would "
     "take 국내, 국산, and 전국 alone to mean Korea, so always name the country: 일본 내, 일본산, 일본 전국 (国産CPU → 일본산 CPU), "
     "or 중국 내 and so on for another country (中国の国産化 → 중국의 국산화).")
 # 2. 시기 바로 뒤의 にも (2027年度にも, 2027年3月期中にも, 年内にも, 来春にも, 8月下旬にも). "~에도"로 옮기면 뜻이 달라진다.
