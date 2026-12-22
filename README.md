@@ -336,6 +336,49 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
 - **확인 범위**: 화면 읽기 규칙은 저장 HTML 7건(일본어 두 계정, 영어·한국어 화면)으로만 확인했고, 실행부는 가짜 브라우저로만 시험했습니다(실제 브라우저로는 아직 실행하지 않음). 동영상 글·이모지 표시·삭제된 글·로그인 벽·캡차 화면의 실제 모양은 확인 전입니다.
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_screen_verify.py tests/test_tweet_source_fetch.py -q` (브라우저를 띄우지 않고 x.com 에 접속하지 않습니다)
 
+## 트위터 단건 URL 일회성 수집·번역·요약 및 GCS 반영 (수동 실행)
+특정 트위터(X) 게시글 URL 을 입력받아 로그인·쿠키·브라우저 없이 FxTwitter 공개 API 로 원문·메타데이터·사진 URL 을 수집하고, 일일 배치(`tweet_summarizer.py`)와 동일한 길이·언어 기준으로 한국어 번역 및 제목·3줄 요약을 수행한 뒤 **1차 데이터(`{계정명}_posts.json`)** 와 **2차 누적 데이터(`summarized_posts_agg.json`)** 를 로컬과 운영 GCS(`gs://gcs-private-pjt-data/news_data/{yyyymmdd}/`)에 안전하게 반영합니다. (`summarized_posts.json` 메일용 파일은 수정하지 않습니다. 마크다운 저장 없음.) 개발 계획서: `doc/plans/DEV_PLAN_TWEET_URL_SUMMARIZER_20261222.md`
+
+```bash
+# 1) 드라이 런 (명시적 --dry-run 또는 플래그 생략 모두 동일: 읽기 전용 계획 확인, 쓰기·FxTwitter·Gemini 0회)
+./scripts/run_tweet_url_summarizer.sh --dry-run "https://x.com/semi_journal_jp/status/2128601723086491815"
+
+# 2) 로컬에서만 수집·번역·요약 확인 (GCS 미접근, 로컬 {user}_posts.json·summarized_posts_agg.json 저장)
+./scripts/run_tweet_url_summarizer.sh --local-only "https://x.com/semi_journal_jp/status/2128601723086491815"
+
+# 3) 운영 GCS 반영 실행 (1차 {user}_posts.json + 2차 summarized_posts_agg.json 안전 반영)
+./scripts/run_tweet_url_summarizer.sh --execute "https://x.com/semi_journal_jp/status/2128601723086491815"
+
+# 4) 이미 GCS 에 있는 글을 다시 수집·요약해 제자리 교체
+./scripts/run_tweet_url_summarizer.sh --execute --on-exists replace --refetch "https://x.com/user/status/1234567890"
+
+# 5) 여러 URL 파일 입력 + JSON 표준 출력 (진행 로그는 stderr 로 분리)
+./scripts/run_tweet_url_summarizer.sh --urls-file data/tweet_one_shot/urls.txt --dry-run --format json
+```
+
+| 옵션 | 기본값 | 내용 |
+|---|---|---|
+| `urls` / `--urls-file` | 둘 중 하나 필수 | 처리할 트위터(X) 글 URL (`x.com`·`twitter.com`·`/photo/N`·`/video/N`·`/i/web/status/<id>` 허용). 같은 글 id 는 첫 등장 순서를 유지해 중복 제거하고, 서로 다른 계정 충돌은 종료 코드 2 로 거부합니다. |
+| `--dry-run` / `--local-only` / `--execute` | `--dry-run` | 상호 배타 실행 모드. `--dry-run`(기본)은 GCS 읽기 전용 상태 확인만 수행(FxTwitter·Gemini·쓰기 0회), `--local-only` 는 GCS 에 접근하지 않고 로컬 1차/2차 저장·출력만 수행, `--execute` 는 운영 GCS 1차·2차 반영 및 보고서 저장을 수행합니다. |
+| `--on-exists` | `skip` | GCS 에 같은 글(`url` 또는 `post_id`)이 이미 있을 때 건너뛰기(`skip`, 1차·2차 모두 있으면 Gemini 0회) 또는 제자리 교체(`replace`, 중복 2건 이상이면 거부). |
+| `--mode` | `quality` | `quality`(기본: `gemini-helium`·`MINIMAL` + 용어·금액·링크·약어 자동 교정·품질 검사·최대 3회 재요청) 또는 `daily`(`gemini-3.5-flash-lite`, 일일 배치 동일). |
+| `--allow-flagged` | 꺼짐 | `quality` 모드 3회 시도 후에도 품질 경고가 남은 결과를 GCS 에 반영 허용합니다(기본은 로컬에만 저장하고 GCS 차단). |
+| `--refetch` | 꺼짐 | `raw/{post_id}.json` 캐시를 무시하고 FxTwitter 에 다시 요청합니다. |
+| `--work-dir` | `data/tweet_one_shot` | 로컬 1차/2차 JSON·`raw/`·`reports/` 저장 폴더. 프로젝트 루트 `data/` 자체와 `data/tweet_history`·`data/backfill_summary`·`data/backfill_image_urls`(및 하위)는 종료 코드 2 로 거부합니다. |
+| `--format` | `text` | 표준 출력(`stdout`) 형식 (`text` 또는 `json`). 모든 진행 로그와 래퍼 안내는 `stderr` 로 분리됩니다. |
+| `--max-requests` / `--delay-min` / `--delay-max` / `--timeout` | `20` / `3.0` / `5.0` / `15` | FxTwitter 요청 상한, 다건 요청 간 무작위 대기(하한 3초), 요청 타임아웃(초). |
+| `--quiet` | 꺼짐 | 진행 INFO 로그를 생략하고 경고·오류만 `stderr` 로 출력합니다. |
+
+- **요약 길이·언어 기준**: 일일 배치(`tweet_summarizer.py`)와 동일합니다(`>=250자` 비한국어는 번역·제목·3줄요약 / 한국어는 `translated_text=""`·제목·3줄요약, `15~249자` 비한국어는 번역만 / 한국어는 `translated_text=""`, `<15자` 생략).
+- **GCS 안전장치 6종**: `--execute` 필수, 최초 원본 서버 측 백업(`news_data_backup/url_summarizer/{yyyymmdd}/`, 이미 있으면 보존), `if_generation_match` 조건부 쓰기(신규 `0` / 기존 `generation`), 반영 전 불변 검사·직렬화 왕복 검증·대소문자 충돌 파일(`case_conflict`) 및 파손 JSON 차단, UTC 오늘·어제 일자의 KST 일일 배치 시간대(`batch_window_at`) `--execute` 차단(과거 일자는 허용), 요약 완료 검증 후 1차→2차 순차 반영(2차 실패 뒤 재실행 시 1차 `already_exists` 멱등성).
+- **백업과 되돌리기**:
+  - 기존 파일에 추가·교체한 경우: `gs://gcs-private-pjt-data/news_data_backup/url_summarizer/{yyyymmdd}/` 의 원본(`{user}_posts.json`, `summarized_posts_agg.json`)을 `news_data/{yyyymmdd}/` 로 복사해 복원합니다.
+  - 신규 생성한 파일인 경우: 실행 보고서(`data/tweet_one_shot/reports/{UTC 시각}_url_summarizer.json`)의 `primary_action`/`agg_action: "created"` 기록을 보고 해당 객체만 삭제합니다.
+- **일일 배치 및 `tech_news_search` 주의 사항**:
+  - 일일 배치 대상 계정(30개)의 UTC 오늘·어제 일자 `{user}_posts.json` 은 다음 일일 배치 실행 시 덮어쓰일 수 있으나, `summarized_posts_agg.json` 은 일일 요약기가 기존 누적 파일과 병합·재사용하므로 유지됩니다.
+  - 일일 배치 대상 밖 계정(일회성 외부 계정)은 일일 배치가 건드리지 않으며, 추후 `tech_news_search` 동기화 시 `extra` 그룹으로 자동 색인됩니다(12개월 롤링 하한일 이전 과거 글은 검색 DB 동기화 시 롤링 정책 대상일 수 있음).
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_url_summarizer.py -q` (FxTwitter·Gemini·GCS 에 실제로 접속하지 않으며 `config.json` 이 없어도 실행됩니다)
+
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
 
@@ -388,6 +431,7 @@ tech_news_summary_mcp/
 │   ├── run_tweet_summary_backfill.sh    # (1회성, GCP VM) 과거 트윗 요약 보완 배치 실행 스크립트
 │   ├── run_tweet_scrapper_history.sh    # (수동 실행용) 트위터 유저별 과거 일자 범위 수집 배치 실행 스크립트
 │   ├── run_tweet_source_fetch.sh        # (수동 실행용) X 글 원문을 로그인 없이 받기 실행 스크립트
+│   ├── run_tweet_url_summarizer.sh      # (수동 실행용) 트위터 단건 URL 일회성 수집·번역·요약·GCS 반영 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
 ├── src
@@ -410,7 +454,8 @@ tech_news_summary_mcp/
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
 │       ├── tweet_source_fetch.py      # (수동 실행용) X 글 원문을 로그인 없이 받아 restore-source 입력 형식으로 저장 (FxTwitter 공개 API)
 │       ├── tweet_summarizer.py        # Tweet 번역/요약 (Gemini)
-│       └── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정, 재수집 원문으로 본문 교체)
+│       ├── tweet_summary_backfill.py  # (1회성) 과거 트윗 누적 파일 요약 보완 (한국어 정리, 실패분 재요약, 과거분 요약, 지정 게시글 재요약, 깨진 부분 수정, 재수집 원문으로 본문 교체)
+│       └── tweet_url_summarizer.py    # (수동 실행용) 트위터 단건 URL 일회성 비로그인 수집·번역·요약 및 운영 GCS 반영 CLI
 ├── tests                          # 단위테스트 
 ├── requirements-dev.txt           # 개발·테스트 전용 의존성 (pytest, pytest-mock, httpx)
 └── requirements.txt    
