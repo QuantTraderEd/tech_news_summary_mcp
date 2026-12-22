@@ -4886,3 +4886,13 @@ def test_summarize_keeps_leftover_words_of_other_languages(gemini):
     summary = sb.run_summarize(store, [D1], [KAKA], execute=True)
     assert gemini.count == 2 and summary.quality_flagged == []
     assert [post["translated_text"] for post in store.agg_posts(D1)] == values
+
+
+def test_resummarize_reason_order_with_japanese_leftover(gemini):
+    # 필드마다 사유가 다르면 일본어가 남음은 가장 나중이다
+    answers(gemini, "번역", *[LEFTOVER, "日本語の要約です"] * 3)
+    store = FakeStore({D1: [ja_post(1, JA_DEVICE * 5)]})
+    summary = sb.run_resummarize(store, [(D1, post_url(1))], execute=True)
+    [failed] = summary.failed
+    assert failed["reason"] == "non_korean"
+    assert failed["japanese_leftover"] == {"title": ["'装置' (装置): 한자 2자 이상"]}

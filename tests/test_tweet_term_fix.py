@@ -362,6 +362,11 @@ def test_broken_shape_is_used_only_where_terms_do_not_apply():
     assert tf.fix_text("반도体 기업", "Chip makers", TERMS)[0] == "반도체 기업"
 
 
+def test_paren_repeat_needs_whole_left_word():
+    # 괄호 앞의 말이 다른 낱말의 끝이면 같은 말의 겹침이 아니다
+    assert fix("신키옥시아(키옥シア)가") == "신키옥시아(키옥시아)가"
+
+
 def test_unify_does_not_touch_part_of_another_word():
     assert tf.fix_text("산을 올라피다지만", "Rapidus", TERMS) == ("산을 올라피다지만", [])
     assert tf.fix_text("산을 라피다지만", "Rapidus", TERMS)[0] == "산을 라피더스만"
