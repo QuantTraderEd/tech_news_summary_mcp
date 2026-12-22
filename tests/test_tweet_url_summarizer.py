@@ -2075,4 +2075,226 @@ def test_execute_stop_requested_marks_all_pending(tmp_path):
     assert bucket.write_calls == []
 
 
+# ============================================================
+# 8. 회귀 테스트 (손상 캐시 max-requests, 부분 중복 경고, 비ASCII 숫자, 동기화 OSError)
+# ============================================================
+
+def test_corrupted_raw_cache_cannot_bypass_max_requests_in_local_and_execute(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+
+    # 1) --local-only: ID1 이 max-requests=1 소진 후, ID2 의 손상된 raw 캐시가 있어도 요청하지 않고 중단
+    local_dir = tmp_path / "local_case"
+    corrupt_path = tsf.raw_path(str(local_dir), ID2)
+    os.makedirs(os.path.dirname(corrupt_path), exist_ok=True)
+    with open(corrupt_path, "w", encoding="utf-8") as f:
+        f.write("{corrupted json")
+
+    client1 = FakeFxClient({ID1: [ok_fetch(make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT))]})
+    code1 = tus.main(
+        [
+            "--local-only",
+            "--max-requests",
+            "1",
+            "--work-dir",
+            str(local_dir),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+            f"https://x.com/{USER_KNOWN}/status/{ID2}",
+        ],
+        client=client1,
+    )
+    assert code1 == 1
+    assert client1.calls == [ID1]
+    payload1 = json.loads(capsys.readouterr().out)
+    assert payload1["stop_reason"] == "max_requests"
+    assert payload1["totals"]["fx_requests"] == 1
+    assert [it["status"] for it in payload1["items"]] == [tus.ITEM_OK, tus.ITEM_PENDING]
+
+    # 2) --execute: status 키가 없는 손상 캐시도 max-requests=1 을 우회하지 못함
+    exec_dir = tmp_path / "exec_case"
+    corrupt_path2 = tsf.raw_path(str(exec_dir), ID2)
+    os.makedirs(os.path.dirname(corrupt_path2), exist_ok=True)
+    with open(corrupt_path2, "w", encoding="utf-8") as f:
+        json.dump({"post_id": ID2, "body": {}}, f)
+
+    store, bucket = make_store()
+    client2 = FakeFxClient({ID1: [ok_fetch(make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT))]})
+    code2 = tus.main(
+        [
+            "--execute",
+            "--max-requests",
+            "1",
+            "--work-dir",
+            str(exec_dir),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+            f"https://x.com/{USER_KNOWN}/status/{ID2}",
+        ],
+        client=client2,
+        store=store,
+        now_fn=lambda: dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    assert code2 == 1
+    assert client2.calls == [ID1]
+    payload2 = json.loads(capsys.readouterr().out)
+    assert payload2["stop_reason"] == "max_requests"
+    assert [it["status"] for it in payload2["items"]] == [tus.ITEM_OK, tus.ITEM_PENDING]
+
+    # 3) 유효 캐시가 있는 ID2 는 max-requests=1 도달 뒤에도 네트워크 요청 없이 캐시로 정상 처리됨
+    valid_dir = tmp_path / "valid_cache_case"
+    status2 = make_status(post_id=ID2, user=USER_KNOWN, text=EN_SHORT)
+    tsh.write_json_atomic(
+        tsf.raw_path(str(valid_dir), ID2),
+        {"post_id": ID2, "url": status2["url"], "body": {"code": 200, "status": status2}},
+    )
+    client3 = FakeFxClient({ID1: [ok_fetch(make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT))]})
+    code3 = tus.main(
+        [
+            "--local-only",
+            "--max-requests",
+            "1",
+            "--work-dir",
+            str(valid_dir),
+            "--format",
+            "json",
+            f"https://x.com/{USER_KNOWN}/status/{ID1}",
+            f"https://x.com/{USER_KNOWN}/status/{ID2}",
+        ],
+        client=client3,
+    )
+    assert code3 == 0
+    assert client3.calls == [ID1]
+    payload3 = json.loads(capsys.readouterr().out)
+    assert payload3["totals"]["fx_requests"] == 1
+    assert payload3["totals"]["cache_hits"] == 1
+    assert [it["status"] for it in payload3["items"]] == [tus.ITEM_OK, tus.ITEM_OK]
+
+
+def test_corrupted_cache_within_budget_reads_once_without_duplicate_warning(tmp_path, monkeypatch, caplog):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    corrupt_path = tsf.raw_path(str(tmp_path), ID1)
+    os.makedirs(os.path.dirname(corrupt_path), exist_ok=True)
+    with open(corrupt_path, "w", encoding="utf-8") as f:
+        f.write("{broken")
+
+    client = FakeFxClient({ID1: [ok_fetch(make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT))]})
+    with caplog.at_level(logging.WARNING):
+        res = tus.run_local_only(
+            [tus.parse_tweet_url(f"https://x.com/{USER_KNOWN}/status/{ID1}")],
+            str(tmp_path),
+            client,
+            max_requests=1,
+        )
+    assert res.exit_code == 0
+    assert client.calls == [ID1]
+    warn_msgs = [r.message for r in caplog.records if "응답 원본을 읽지 못해" in r.message]
+    assert len(warn_msgs) == 1
+
+
+def test_execute_partial_exists_skip_records_duplicate_warnings_in_item(tmp_path, monkeypatch, capsys):
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+
+    # 1) 1차에만 동일 글 2건 존재, 2차 없음 -> 1차 중복 경고가 item["warnings"] 에 기록되고 2차 생성
+    gemini1 = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini1)
+    store1, bucket1 = make_store()
+    dup_p = sample_existing_post(ID1, USER_KNOWN, text=EN_SHORT)
+    bucket1.put_json(store1.user_posts_name(YMD1, USER_KNOWN), {"data": [dup_p, dup_p]})
+
+    code1 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path / "p1"), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store1,
+        now_fn=lambda: now,
+    )
+    assert code1 == 0
+    item1 = json.loads(capsys.readouterr().out)["items"][0]
+    assert item1["gcs"]["primary_action"] == "already_exists"
+    assert item1["gcs"]["agg_action"] == "created"
+    assert any("GCS 1차 파일에 같은 글이 2건 중복" in w for w in item1["warnings"])
+
+    # 2) 2차에만 동일 글 2건 존재, 1차 없음 -> Gemini 0회, 2차 중복 경고가 item["warnings"] 에 기록되고 1차 생성
+    def fail_gemini(*args, **kwargs):
+        raise AssertionError("2차 skip 시 Gemini 호출 금지")
+
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", fail_gemini)
+    store2, bucket2 = make_store()
+    dup_a = {**dup_p, "translated_text": "기존 번역"}
+    bucket2.put_json(store2.agg_name(YMD1), [dup_a, dup_a])
+
+    code2 = tus.main(
+        ["--execute", "--work-dir", str(tmp_path / "p2"), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store2,
+        now_fn=lambda: now,
+    )
+    assert code2 == 0
+    item2 = json.loads(capsys.readouterr().out)["items"][0]
+    assert item2["gcs"]["primary_action"] == "created"
+    assert item2["gcs"]["agg_action"] == "already_exists"
+    assert any("GCS 2차 파일에 같은 글이 2건 중복" in w for w in item2["warnings"])
+
+
+@pytest.mark.parametrize(
+    "bad_unicode_url",
+    [
+        "https://x.com/alice/status/\u0661\u0662\u0663",           # 아랍-인도 숫자 ١٢٣
+        "https://x.com/i/web/status/\u0661\u0662\u0663",
+        "https://x.com/alice/status/\uff11\uff12\uff13",           # 전각 숫자 １２３
+        f"https://x.com/alice/status/{ID1}/photo/\u0661",          # 비ASCII photo 번호
+    ],
+)
+def test_parse_tweet_url_rejects_non_ascii_digits(bad_unicode_url, tmp_path):
+    with pytest.raises(ValueError):
+        tus.parse_tweet_url(bad_unicode_url)
+    with pytest.raises(SystemExit) as exc:
+        tus.main(["--local-only", "--work-dir", str(tmp_path), bad_unicode_url])
+    assert exc.value.code == 2
+    assert tus.post_identifier({"id": "\u0661\u0662\u0663"}) is None
+
+
+def test_execute_local_sync_oserror_after_gcs_upload_still_records_item_and_report(tmp_path, monkeypatch, capsys):
+    gemini = FakeGemini()
+    monkeypatch.setattr(tweet_summarizer, "call_gemini_api", gemini)
+    store, bucket = make_store()
+    status = make_status(post_id=ID1, user=USER_KNOWN, text=EN_SHORT)
+    client = FakeFxClient({ID1: [ok_fetch(status)]})
+    now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    def fail_sync_bytes(path, content):
+        raise OSError("disk full during sync")
+
+    monkeypatch.setattr(tus, "write_bytes_atomic", fail_sync_bytes)
+
+    code = tus.main(
+        ["--execute", "--work-dir", str(tmp_path), "--format", "json", f"https://x.com/{USER_KNOWN}/status/{ID1}"],
+        client=client,
+        store=store,
+        now_fn=lambda: now,
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["items"]) == 1
+    item = payload["items"][0]
+    assert item["status"] == tus.ITEM_OK
+    assert item["gcs"]["primary_action"] == "created"
+    assert item["gcs"]["agg_action"] == "created"
+    assert item["local_files"]["user_posts_action"] == "sync_failed"
+    assert item["local_files"]["agg_posts_action"] == "sync_failed"
+    assert any("로컬 1차 사본 동기화에 실패" in w for w in item["warnings"])
+    assert any("로컬 2차 사본 동기화에 실패" in w for w in item["warnings"])
+    # 실행 보고서에도 GCS 반영 내역이 정확히 기록됨
+    assert payload["report_path"] and os.path.exists(payload["report_path"])
+    report = json.loads(open(payload["report_path"], encoding="utf-8").read())
+    assert report["items"][0]["gcs"]["primary_action"] == "created"
+    assert report["items"][0]["gcs"]["agg_action"] == "created"
+
+
+
 

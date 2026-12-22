@@ -166,13 +166,13 @@ KNOWN_DAILY_USERS_LOWER = frozenset(
 # /i/web/status/<id>, /i/status/<id> (+ 선택적 /photo/N, /video/N, 쿼리, 프래그먼트)
 _WEB_STATUS_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/i/(?:web/)?status/([^/?#]+)"
-    r"(?:/(?:photo|video)/\d+)?/?(?:[?#].*)?$",
+    r"(?:/(?:photo|video)/[0-9]+)?/?(?:[?#].*)?$",
     re.IGNORECASE,
 )
 # 일반 URL 끝의 /photo/N 또는 /video/N 뷰어 경로 제거용
 _MEDIA_SUFFIX_PATTERN = re.compile(
     r"^(https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/?#]+/status/[^/?#]+)"
-    r"/(?:photo|video)/\d+(/?(?:[?#].*)?)$",
+    r"/(?:photo|video)/[0-9]+(/?(?:[?#].*)?)$",
     re.IGNORECASE,
 )
 _SCHEME_HOST_PATTERN = re.compile(
@@ -302,7 +302,7 @@ def parse_tweet_url(raw_url: str) -> ParsedTweetUrl:
     web_match = _WEB_STATUS_URL_PATTERN.match(cleaned)
     if web_match:
         post_id = web_match.group(1)
-        if not POST_ID_PATTERN.match(post_id):
+        if not post_id.isascii() or not POST_ID_PATTERN.match(post_id):
             raise ValueError(f"글 id 형식이 아님: {post_id}")
         return ParsedTweetUrl(
             raw_url=cleaned,
@@ -323,6 +323,8 @@ def parse_tweet_url(raw_url: str) -> ParsedTweetUrl:
         candidate = sh_match.group(1).lower() + sh_match.group(2) + "/status/" + sh_match.group(4)
 
     user, post_id = parse_status_url(candidate)
+    if not post_id.isascii():
+        raise ValueError(f"글 id 형식이 아님: {post_id}")
     return ParsedTweetUrl(
         raw_url=cleaned,
         expected_user=user,
@@ -468,12 +470,24 @@ def evaluate_cached_status(parsed: ParsedTweetUrl, work_dir: str) -> tuple:
     return post, user, post_ymd(post), meta
 
 
-def fetch_tweet(parsed: ParsedTweetUrl, work_dir: str, client, refetch: bool = False) -> FetchOutcome:
+def fetch_tweet(
+    parsed: ParsedTweetUrl,
+    work_dir: str,
+    client,
+    refetch: bool = False,
+    *,
+    cached_status=None,
+    cache_checked: bool = False,
+) -> FetchOutcome:
     """
     비로그인 경로(로컬 캐시 우선 -> FxStatusClient)로 글 1건을 수집하고 표준 5키로 검증·변환합니다.
+    호출부가 이미 유효 캐시 여부를 확인한 경우 cache_checked=True 와 cached_status 를 넘겨 중복 읽기·경고를 방지합니다.
     """
     cache_file = raw_path(work_dir, parsed.post_id)
-    status = None if refetch else load_raw_status(cache_file)
+    if cache_checked:
+        status = cached_status
+    else:
+        status = None if refetch else load_raw_status(cache_file)
     source = SOURCE_CACHE
     http_status = None
     requested_network = False
@@ -629,7 +643,7 @@ def post_identifier(post: dict) -> str | None:
     raw_id = post.get("id")
     if isinstance(raw_id, int) and not isinstance(raw_id, bool):
         raw_id = str(raw_id)
-    if isinstance(raw_id, str) and POST_ID_PATTERN.match(raw_id):
+    if isinstance(raw_id, str) and raw_id.isascii() and POST_ID_PATTERN.match(raw_id):
         return raw_id
     return extract_post_id(post.get("url"))
 
@@ -1127,8 +1141,8 @@ def run_local_only(
             break
 
         item = _make_base_item(parsed)
-        cache_exists = (not refetch) and os.path.exists(raw_path(work_dir, parsed.post_id))
-        if not cache_exists and run_res.fx_requests >= max_requests:
+        cached_status = None if refetch else load_raw_status(raw_path(work_dir, parsed.post_id))
+        if cached_status is None and run_res.fx_requests >= max_requests:
             run_res.stop_reason = "max_requests"
             run_res.exit_code = 1
             for rem in targets[idx - 1:]:
@@ -1138,7 +1152,14 @@ def run_local_only(
             break
 
         logger.info(f"[{idx}/{len(targets)}] 수집 시작: {parsed.normalized_url}")
-        fetched = fetch_tweet(parsed, work_dir, client, refetch=refetch)
+        fetched = fetch_tweet(
+            parsed,
+            work_dir,
+            client,
+            refetch=refetch,
+            cached_status=cached_status,
+            cache_checked=True,
+        )
         if fetched.requested_network:
             run_res.fx_requests += 1
         elif fetched.source == SOURCE_CACHE:
@@ -1537,8 +1558,8 @@ def run_execute(
                 logger.error(f"[{idx}/{len(targets)}] {item['detail']}")
                 continue
 
-            cache_exists = (not refetch) and os.path.exists(raw_path(work_dir, parsed.post_id))
-            if not cache_exists and run_res.fx_requests >= max_requests:
+            cached_status = None if refetch else load_raw_status(raw_path(work_dir, parsed.post_id))
+            if cached_status is None and run_res.fx_requests >= max_requests:
                 run_res.stop_reason = "max_requests"
                 run_res.exit_code = 1
                 for rem in targets[idx - 1:]:
@@ -1548,7 +1569,14 @@ def run_execute(
                 break
 
             logger.info(f"[{idx}/{len(targets)}] 수집 시작: {parsed.normalized_url}")
-            fetched = fetch_tweet(parsed, work_dir, client, refetch=refetch)
+            fetched = fetch_tweet(
+                parsed,
+                work_dir,
+                client,
+                refetch=refetch,
+                cached_status=cached_status,
+                cache_checked=True,
+            )
             if fetched.requested_network:
                 run_res.fx_requests += 1
             elif fetched.source == SOURCE_CACHE:
@@ -1683,12 +1711,15 @@ def run_execute(
                 logger.error(f"[{idx}/{len(targets)}] {item['detail']}")
                 continue
 
-            # --on-exists skip 에서 1차·2차 모두 이미 존재 -> Gemini 0회, GCS 쓰기 0회
-            if on_exists == ON_EXISTS_SKIP and len(u_matches) >= 1 and len(a_matches) >= 1:
+            # --on-exists skip 시 2건 이상 중복 경고를 전체/부분 존재 경로 모두 일관 기록
+            if on_exists == ON_EXISTS_SKIP:
                 if len(u_matches) >= 2:
                     item["warnings"].append(f"GCS 1차 파일에 같은 글이 {len(u_matches)}건 중복되어 있습니다.")
                 if len(a_matches) >= 2:
                     item["warnings"].append(f"GCS 2차 파일에 같은 글이 {len(a_matches)}건 중복되어 있습니다.")
+
+            # --on-exists skip 에서 1차·2차 모두 이미 존재 -> Gemini 0회, GCS 쓰기 0회
+            if on_exists == ON_EXISTS_SKIP and len(u_matches) >= 1 and len(a_matches) >= 1:
                 gcs_info["primary_action"] = "already_exists"
                 gcs_info["agg_action"] = "already_exists"
                 item["post"] = gcs_agg_file.posts[a_matches[0]]
@@ -1815,9 +1846,16 @@ def run_execute(
             gcs_info["primary_backup"] = p_res["backup_uri"]
             if p_res.get("content") is not None:
                 primary_local = local_posts_path(user, ymd, work_dir)
-                write_bytes_atomic(primary_local, p_res["content"])
-                item["local_files"]["user_posts"] = primary_local
-                item["local_files"]["user_posts_action"] = f"synced_{p_res['action']}"
+                try:
+                    write_bytes_atomic(primary_local, p_res["content"])
+                except OSError as e:
+                    warn_msg = f"GCS 1차 반영은 완료되었으나 로컬 1차 사본 동기화에 실패했습니다 ({primary_local}): {e}"
+                    item["warnings"].append(warn_msg)
+                    item["local_files"]["user_posts_action"] = "sync_failed"
+                    logger.warning(f"[{idx}/{len(targets)}] {warn_msg}")
+                else:
+                    item["local_files"]["user_posts"] = primary_local
+                    item["local_files"]["user_posts_action"] = f"synced_{p_res['action']}"
 
             # 2차 GCS 반영: summarized_posts_agg.json
             try:
@@ -1836,9 +1874,16 @@ def run_execute(
             gcs_info["agg_backup"] = a_res["backup_uri"]
             if a_res.get("content") is not None:
                 agg_local = local_agg_path(work_dir, ymd)
-                write_bytes_atomic(agg_local, a_res["content"])
-                item["local_files"]["agg_posts"] = agg_local
-                item["local_files"]["agg_posts_action"] = f"synced_{a_res['action']}"
+                try:
+                    write_bytes_atomic(agg_local, a_res["content"])
+                except OSError as e:
+                    warn_msg = f"GCS 2차 반영은 완료되었으나 로컬 2차 사본 동기화에 실패했습니다 ({agg_local}): {e}"
+                    item["warnings"].append(warn_msg)
+                    item["local_files"]["agg_posts_action"] = "sync_failed"
+                    logger.warning(f"[{idx}/{len(targets)}] {warn_msg}")
+                else:
+                    item["local_files"]["agg_posts"] = agg_local
+                    item["local_files"]["agg_posts_action"] = f"synced_{a_res['action']}"
 
             item["status"] = ITEM_OK
             run_res.items.append(item)
