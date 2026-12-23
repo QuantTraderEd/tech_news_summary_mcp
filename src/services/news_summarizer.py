@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import site
 import logging
@@ -6,6 +7,7 @@ import traceback
 import json
 import threading
 import datetime as dt
+from collections import Counter
 
 import pytz
 from google import genai
@@ -142,6 +144,29 @@ LOG_TITLE_MAX_LENGTH = 30
 # summarize_news() 가 실패 시 돌려주는 문구의 접두어. 요약이 성공했는지 판별할 때 쓰므로 summarize_news() 의 실패 문구와 같아야 한다.
 SUMMARY_FAILURE_PREFIX = "요약 실패:"
 
+# 요약 대상 섹션({섹션}_articles.json). run_news_batch() 가 수집하는 10개 섹션이고 순서도 수집 순서와 같다.
+# 순서는 섹션끼리 URL 이 겹칠 때 어느 항목을 남길지(먼저 나온 것)만 정한다. 결과 파일은 정렬해서 저장한다.
+NEWS_SOURCE_LIST = [
+    'zdnet_semiconductor', 'zdnet_automotive', 'zdnet_battery', 'zdnet_computing',
+    'thelec_semiconductor', 'thelec_automotive', 'thelec_battery',
+    'etnews_electronics', 'etnews_software', 'etnews_it',
+]
+
+# 크롤러(news_crawler_*.py)의 fetch_article_content() 가 본문을 받지 못했을 때 본문 대신 돌려주는 문구.
+# 크롤러의 반환값과 같아야 한다. 접두어 뒤에는 예외 메시지가 붙는다.
+CONTENT_FAILURE_TEXTS = (
+    "타임아웃으로 기사 내용을 찾을 수 없습니다.",
+    "요청 오류로 기사 내용을 찾을 수 없습니다.",
+    "기사 내용을 찾을 수 없습니다.",
+    "Content not found.",
+    "Content not found. (request fail!!)",
+)
+CONTENT_FAILURE_PREFIXES = ("네트워크 오류:", "파싱 오류:")
+
+# 재사용할 수 있는 요약의 시작 형식(불렛 기호 + 공백 + 글자). 본문 없이 요청했을 때 Gemini 가 돌려주는
+# 거절 문구나 "가상의 요약" 은 이 형식으로 시작하지 않으므로 다음 날까지 재사용되지 않는다.
+REUSABLE_SUMMARY_PATTERN = re.compile(r'[-*•]\s+\S')
+
 def _shorten_title_for_log(title) -> str:
     """
     로그에 쓸 뉴스 타이틀을 LOG_TITLE_MAX_LENGTH 글자로 줄입니다. 더 길면 앞부분 뒤에 "..." 를 붙입니다.
@@ -228,6 +253,115 @@ def summarize_news(news_item, num_sentences=3, client=None):
         logger.error(f"뉴스 ID {news_item.get('id', 'N/A')} 요약 중 오류 발생: {error_text}")
         return f"요약 실패: {error_text}"
 
+def has_usable_content(content) -> bool:
+    """
+    기사 본문을 요약할 수 있으면 True 를 돌려줍니다.
+    문자열이 아니거나, 비어 있거나, 크롤러의 수집 실패 문구이면 False 입니다.
+    CONTENT_FAILURE_TEXTS 는 전체가 같을 때만 실패로 봅니다(본문 중간에 같은 문장이 있는 기사는 정상).
+    """
+    if not isinstance(content, str):
+        return False
+    text = content.strip()
+    if not text or text in CONTENT_FAILURE_TEXTS:
+        return False
+    return not text.startswith(CONTENT_FAILURE_PREFIXES)
+
+def is_reusable_summary(summary) -> bool:
+    """저장된 요약을 다시 써도 되면 True 를 돌려줍니다. 실패 문구이거나 불렛으로 시작하지 않으면 False 입니다."""
+    if not isinstance(summary, str):
+        return False
+    text = summary.strip()
+    if not text or text.startswith(SUMMARY_FAILURE_PREFIX):
+        return False
+    return REUSABLE_SUMMARY_PATTERN.match(text) is not None
+
+def build_reuse_summaries(*entry_lists) -> dict:
+    """
+    요약 항목 목록 여러 개에서 재사용할 요약을 골라 {url: summary} 로 만듭니다.
+    앞 목록이 우선이고, 한 목록 안에서는 앞 항목이 우선입니다. 재사용할 수 없는 요약은 건너뛰므로
+    앞 목록의 요약이 실패 문구이면 뒤 목록의 정상 요약이 들어갑니다. 요약은 원본 글자 그대로 넣습니다.
+    """
+    reuse_summaries = {}
+    for entries in entry_lists:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            url = entry.get('url')
+            if not isinstance(url, str) or not url or url in reuse_summaries:
+                continue
+            summary = entry.get('summary')
+            if is_reusable_summary(summary):
+                reuse_summaries[url] = summary
+    return reuse_summaries
+
+def summarize_articles(news_items, reuse_summaries=None, client=None):
+    """
+    기사 목록을 순서대로 처리해 요약 결과 목록(정렬 전)과 집계를 돌려줍니다. 파일과 GCS 는 다루지 않습니다.
+
+    기사마다 아래 순서로 판단하고 처음 맞는 규칙 하나만 적용합니다. (괄호 안은 집계 키)
+      1. 이번 결과에 이미 넣은 URL 이면 건너뜁니다 (duplicates)
+      2. reuse_summaries 에 있는 URL 이면 그 요약을 씁니다. 본문이 비어 있어도 씁니다 (reused)
+      3. 본문이 없으면 결과에 넣지 않고 건너뜁니다. 같은 URL 이 뒤에 본문과 함께 나오면 그 항목을 요약합니다 (no_content)
+      4. 그 밖에는 summarize_news() 로 요약합니다. 실패 문구도 결과에 넣습니다 (summarized 또는 failed)
+    URL 이 없는 기사에는 1, 2 를 적용하지 않습니다.
+
+    :param list news_items: 뉴스 아이템 딕셔너리 목록
+    :param dict reuse_summaries: 재사용할 요약 {url: summary}
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 요약 시점에 지연 초기화합니다.
+    :return: (결과 항목 목록, 집계 Counter). 집계의 read 는 처리한 기사 수로, 나머지 키의 합과 같습니다.
+    """
+    if reuse_summaries is None:
+        reuse_summaries = {}
+    results = []
+    counts = Counter()
+    added_urls = set()
+
+    for news_item in news_items:
+        counts['read'] += 1
+        news_title = news_item.get('title', 'N/A')
+        news_url = news_item.get('url', 'N/A')
+        # url 키가 없을 때의 표시값 'N/A' 를 실제 URL 로 다루지 않도록 원래 값으로 판단한다.
+        has_url = isinstance(news_item.get('url'), str) and news_item['url'] != ''
+        log_label = f"{_shorten_title_for_log(news_title)} ({news_url})"
+        logger.debug(f"--- 뉴스 타이틀: {news_title} ---")
+
+        if has_url and news_url in added_urls:
+            counts['duplicates'] += 1
+            logger.debug(f"{log_label} 이미 처리한 URL 이라 건너뜁니다.")
+            continue
+
+        if has_url and news_url in reuse_summaries:
+            summary = reuse_summaries[news_url]
+            counts['reused'] += 1
+            logger.info(f"{log_label} 기존 요약을 재사용합니다.")
+        elif not has_usable_content(news_item.get('content')):
+            counts['no_content'] += 1
+            logger.warning(f"{log_label} 본문이 없어 요약을 건너뜁니다.")
+            continue
+        else:
+            if client is not None:
+                summary = summarize_news(news_item, num_sentences=3, client=client)
+            else:
+                summary = summarize_news(news_item, num_sentences=3)
+            logger.debug(f"요약:\n{summary}\n")
+            # 요약에 실패하면 summarize_news() 안에서 이미 오류 로그를 남기므로 성공했을 때만 요약 완료 로그를 남긴다.
+            if str(summary).startswith(SUMMARY_FAILURE_PREFIX):
+                counts['failed'] += 1
+            else:
+                counts['summarized'] += 1
+                logger.info(f"{log_label} 요약 되었습니다.")
+
+        if has_url:
+            added_urls.add(news_url)
+        results.append({
+            "title": news_title,
+            "date": news_item.get('published_date', 'N/A'),
+            "url":  news_url,
+            "summary": summary
+        })
+
+    return results, counts
+
 def main(base_ymd: str, client=None):
     """
     수집된 뉴스 기사 JSON 파일들을 요약해 로컬 저장 및 GCS 업로드를 수행합니다.
@@ -237,44 +371,20 @@ def main(base_ymd: str, client=None):
                    config.json 설정 오류(GeminiConfigError) 등 예외 발생 시 저장·업로드 없이 sys.exit(1) 로 종료합니다.
     """
     
-    news_source_list = ['zdnet_semiconductor',
-                        'zdnet_computing',
-                        'thelec_semiconductor',
-                        'etnews_electronics',
-                        'etnews_software',
-                        'etnews_it']
-    summarized_results = []
-    
     try:
-        for news_source in news_source_list:
-            logger.info(f"뉴스사이트: {news_source}")
+        news_items = []
+        for news_source in NEWS_SOURCE_LIST:
             json_file_path = f'{pjt_home_path}/data/{news_source}_articles.json' # 뉴스 데이터 JSON 파일 경로
             
             with open(json_file_path, 'r', encoding='utf-8') as f:
-                news_data_list = json.load(f)        
+                news_data_list = json.load(f)
 
-            logger.info(f"총 {len(news_data_list)}개의 뉴스 기사를 요약합니다.\n")
-            
-            for news_item in news_data_list:
-                news_title = news_item.get('title', 'N/A')
-                news_url = news_item.get('url', 'N/A')
-                logger.debug(f"--- 뉴스 타이틀: {news_title} ---")
-                if client is not None:
-                    summary = summarize_news(news_item, num_sentences=3, client=client)
-                else:
-                    summary = summarize_news(news_item, num_sentences=3)
-                logger.debug(f"요약:\n{summary}\n")
-                # 요약에 실패하면 summarize_news() 안에서 이미 오류 로그를 남기므로 성공했을 때만 요약 완료 로그를 남긴다.
-                if not str(summary).startswith(SUMMARY_FAILURE_PREFIX):
-                    logger.info(f"{_shorten_title_for_log(news_title)} ({news_url}) 요약 되었습니다.")
+            logger.info(f"뉴스사이트: {news_source} ({len(news_data_list)}건)")
+            news_items.extend(news_data_list)
 
-                summarized_results.append({
-                    "title": news_title,
-                    "date": news_item.get('published_date', 'N/A'),
-                    "url":  news_url,     
-                    "summary": summary
-                })
-         
+        # 기존 요약을 읽어 오는 기능이 아직 없어 재사용 맵은 비어 있다.
+        summarized_results, counts = summarize_articles(news_items, {}, client)
+
         # 요약 결과를 'date'를 1차 기준으로, 'url'을 2차 기준으로 정렬
         sorted_results = sorted(summarized_results, key=lambda x: (x['date'], x['url']), reverse=True)
         
@@ -287,6 +397,11 @@ def main(base_ymd: str, client=None):
         # json 파일 GCS 에 업로드
         gcs_upload_json.upload_local_file_to_gcs(local_file_path=output_json_path,
                                                 date_str=base_ymd)
+
+        logger.info(f"뉴스 요약 집계 - 읽은 기사: {counts['read']}건, 중복 URL 제외: {counts['duplicates']}건, "
+                    f"기존 요약 재사용: {counts['reused']}건, 새로 요약: {counts['summarized']}건, "
+                    f"요약 실패: {counts['failed']}건, 본문 없어 건너뜀: {counts['no_content']}건, "
+                    f"Gemini 호출: {counts['summarized'] + counts['failed']}회")
     except Exception:
         msg = traceback.format_exc()
         logger.error(msg)
