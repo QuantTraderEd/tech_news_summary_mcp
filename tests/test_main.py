@@ -148,11 +148,15 @@ def test_rerun_skips_summary_with_warning_when_nothing_downloaded(caplog):
 
 
 class _RerunGcs:
-    """(날짜, 파일명) -> JSON 문자열을 보관하는 메모리 기반 가짜 GCS. 다운로드하면 로컬 data 디렉토리에 쓴다."""
+    """
+    (날짜, 파일명) -> JSON 문자열을 보관하는 메모리 기반 가짜 GCS. 다운로드하면 로컬 data 디렉토리에 쓴다.
+    요약기의 누적 파일은 메모리로 읽고(download_bytes) generation 이 같을 때만 쓴다(upload_bytes. 파일이 없으면 generation 0).
+    """
 
     def __init__(self, data_dir):
         self.data_dir = data_dir
         self.store = {}
+        self.generations = {}   # 조건부로 쓴 파일의 generation. 테스트가 store 에 직접 넣은 파일은 1 로 본다
         self.downloads = []
 
     def download(self, file_name, date_str=None, **kwargs):
@@ -166,6 +170,22 @@ class _RerunGcs:
         with open(local_file_path, 'r', encoding='utf-8') as f:
             self.store[(date_str, os.path.basename(local_file_path))] = f.read()
         return 0
+
+    def _generation(self, key):
+        return self.generations.get(key, 1) if key in self.store else 0
+
+    def download_bytes(self, file_name, date_str=None, **kwargs):
+        key = (date_str, file_name)
+        self.downloads.append(key)
+        return (self.store[key].encode('utf-8') if key in self.store else None), self._generation(key)
+
+    def upload_bytes(self, content, file_name, generation, date_str=None, **kwargs):
+        key = (date_str, file_name)
+        if generation != self._generation(key):
+            raise app_main.gcs_upload_json.GcsGenerationConflict(f"{date_str}/{file_name}")
+        self.store[key] = content.decode('utf-8')
+        self.generations[key] = generation + 1
+        return self.generations[key]
 
 
 def _collected(user, tag, text):
@@ -195,6 +215,8 @@ def rerun_env(tmp_path, mocker):
     # download_gcs_to_local 은 기본 인자(local_file_path)가 정의 시점의 실제 data/ 경로로 고정되므로 통째로 대체한다.
     mocker.patch.object(app_main.gcs_download_json, 'download_gcs_to_local', side_effect=gcs.download)
     mocker.patch.object(app_main.gcs_upload_json, 'upload_local_file_to_gcs', side_effect=gcs.upload)
+    mocker.patch.object(app_main.gcs_download_json, 'download_bytes_with_generation', side_effect=gcs.download_bytes)
+    mocker.patch.object(app_main.gcs_upload_json, 'upload_bytes_if_generation_match', side_effect=gcs.upload_bytes)
     mocker.patch.object(app_main.tweet_summarizer, 'call_gemini_api', side_effect=fake_gemini)
     return data_dir, gcs, gemini_calls
 
@@ -546,7 +568,8 @@ def fallback_env(monkeypatch, tmp_path):
     """
     TWEET_COLLECTOR=fxtwitter 로 run_tweet_batch 를 실제 select_collector·FxProfileTweetCollector·tweet_summarizer.main 으로 돌린다.
     - 수집기·요약기·건수 집계의 프로젝트 폴더를 tmp_path 로 바꿈 (data/ 에 쓰지 않음)
-    - 기본 조회기 팩토리는 가짜 조회기, GCS 업로드·누적 파일 다운로드·Gemini 는 가짜
+    - 기본 조회기 팩토리는 가짜 조회기, GCS 업로드(누적 파일의 조건부 쓰기 포함)·누적 파일 읽기·Gemini 는 가짜.
+      두 가지 업로드는 모두 state["upload"] 에 기록된다 (누적 파일은 로컬 경로가 아니라 파일 이름으로)
     """
     users = ["fake_user_a", "fake_user_b"]
     (tmp_path / "data").mkdir()
@@ -564,13 +587,23 @@ def fallback_env(monkeypatch, tmp_path):
         return f"가짜 번역 {len(prompts)}"
 
     monkeypatch.setattr(app_main.tweet_summarizer, "call_gemini_api", fake_gemini)
-    state = {"users": users, "tmp": tmp_path, "upload": upload, "prompts": prompts, "today_agg": []}
+    state = {"users": users, "tmp": tmp_path, "upload": upload, "prompts": prompts, "today_agg": [], "agg_generation": 1}
 
     def fake_load_agg(date_str):
         today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
-        return (0, [dict(p) for p in state["today_agg"]]) if date_str == today else (1, [])
+        if date_str != today:
+            return app_main.tweet_summarizer.AggSnapshot([], 0)
+        return app_main.tweet_summarizer.AggSnapshot([dict(p) for p in state["today_agg"]], state["agg_generation"])
+
+    def fake_upload_bytes(content, file_name, generation, date_str=None, **kwargs):
+        if generation != state["agg_generation"]:
+            raise app_main.gcs_upload_json.GcsGenerationConflict(f"{date_str}/{file_name}")
+        upload(file_name, date_str=date_str)
+        state["agg_generation"] += 1
+        return state["agg_generation"]
 
     monkeypatch.setattr(app_main.tweet_summarizer, "load_summarized_posts_agg", fake_load_agg)
+    monkeypatch.setattr(app_main.gcs_upload_json, "upload_bytes_if_generation_match", fake_upload_bytes)
 
     def install_client(pages):
         client = _FakeFxClient(pages)

@@ -4,6 +4,8 @@ import pytest
 
 from unittest.mock import MagicMock
 
+from google.api_core.exceptions import Forbidden, PreconditionFailed
+
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
@@ -98,3 +100,51 @@ def test_download_reraises_when_download_fails(mock_storage, tmp_path):
 
     with pytest.raises(OSError):
         gcs_download_json.download_gcs_to_local('u_posts.json', date_str='20261115', local_file_path=str(tmp_path))
+
+
+# --- download_bytes_with_generation (로컬 파일 없이 내용과 generation 을 함께 읽기) ---
+
+def test_download_bytes_with_generation_returns_bytes_and_generation(mock_storage):
+    """조회한 generation 을 조건으로 내려받아, 내용과 generation 이 같은 시점의 것이 되게 한다."""
+    bucket = mock_storage.bucket.return_value
+    blob = bucket.get_blob.return_value
+    blob.generation = 7
+    blob.download_as_bytes.return_value = "[\"한글 🚀\"]".encode("utf-8")
+
+    result = gcs_download_json.download_bytes_with_generation('summarized_posts_agg.json', date_str='20261115')
+
+    assert result == ("[\"한글 🚀\"]".encode("utf-8"), 7)
+    mock_storage.bucket.assert_called_once_with('gcs-private-pjt-data')
+    bucket.get_blob.assert_called_once_with('news_data/20261115/summarized_posts_agg.json')
+    blob.download_as_bytes.assert_called_once_with(if_generation_match=7)
+    blob.download_to_filename.assert_not_called()
+
+
+def test_download_bytes_with_generation_missing_returns_none_and_zero(mock_storage):
+    mock_storage.bucket.return_value.get_blob.return_value = None
+
+    assert gcs_download_json.download_bytes_with_generation(
+        'x.json', bucket_name='b', gcs_base_path='base', date_str='20261115') == (None, 0)
+    mock_storage.bucket.assert_called_once_with('b')
+    mock_storage.bucket.return_value.get_blob.assert_called_once_with('base/20261115/x.json')
+
+
+@pytest.mark.parametrize("failing_step", ["bucket", "get_blob", "download"])
+def test_download_bytes_with_generation_propagates_gcs_errors(mock_storage, failing_step):
+    """GCS 예외는 반환 코드나 '파일 없음'으로 바꾸지 않고 그대로 올린다 (읽는 사이 파일이 바뀐 412 도 마찬가지)."""
+    bucket = mock_storage.bucket.return_value
+    blob = bucket.get_blob.return_value
+    blob.generation = 7
+    error = Forbidden("no access")
+    if failing_step == "bucket":
+        mock_storage.bucket.side_effect = error
+    elif failing_step == "get_blob":
+        bucket.get_blob.side_effect = error
+    else:
+        error = PreconditionFailed("changed while reading")
+        blob.download_as_bytes.side_effect = error
+
+    with pytest.raises(type(error)) as exc_info:
+        gcs_download_json.download_bytes_with_generation('x.json', date_str='20261115')
+
+    assert exc_info.value is error
