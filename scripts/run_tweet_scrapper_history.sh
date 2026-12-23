@@ -5,6 +5,11 @@
 #       nohup ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261101 --end-ymd 20261130 --execute > /dev/null 2>&1 &   (반영)
 #       ./scripts/run_tweet_scrapper_history.sh --user-list 2nd --start-ymd 20261205 --end-ymd 20261207 --execute
 #       ./scripts/run_tweet_scrapper_history.sh --usernames kakashiii111 --start-ymd 20261201 --end-ymd 20261203 --no-gcs   (GCS 없이 미리보기)
+#   업로드만 (--upload-only: 쿠키 다운로드·브라우저·검색 없이, 상태 ok·로컬 파일 있음·GCS none 인 건만 GCS 에 올림.
+#            tweet_source_fetch.py by-profile 출력 폴더를 --work-dir 로 줌. 수집이 필요한 건은 받지 못함으로 세고 넘어감)
+#       ./scripts/run_tweet_scrapper_history.sh --usernames semi_journal_jp --start-ymd 20260101 --end-ymd 20261128 --upload-only --work-dir data/tweet_source_fetch/profile_semi_journal_jp_2026             (업로드 미리보기, GCS 를 쓰지 않음)
+#       ./scripts/run_tweet_scrapper_history.sh --usernames semi_journal_jp --start-ymd 20260101 --end-ymd 20261128 --upload-only --work-dir data/tweet_source_fetch/profile_semi_journal_jp_2026 --execute   (업로드)
+#   --work-dir 의 상대 경로는 프로젝트 루트 기준이다(아래에서 cd 함). 잠금 파일과 로그는 --work-dir 와 관계없이 data/tweet_history 에 남는다.
 
 PJT_HOME="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PJT_HOME" || exit 1

@@ -197,7 +197,7 @@ def _remaining_timeout_ms(deadline: float) -> int:
     """
     return max(int((deadline - time.monotonic()) * 1000), 0)
 
-def _gemini_request_config(timeout_ms: int):
+def _gemini_request_config(timeout_ms: int, thinking_level: str = None):
     """
     generate_content 한 번에 쓸 요청 설정을 만듭니다.
       - timeout: 응답 대기 시간(밀리초). SDK 는 이 값이 0 이나 None 이면 시간 제한 없이 기다리므로 1 이상만 넘긴다.
@@ -205,7 +205,9 @@ def _gemini_request_config(timeout_ms: int):
       - automatic_continuation=False: 응답이 CONTINUATION 으로 끝나도 SDK 가 후속 요청을 보내지 않게 한다.
         (후속 요청마다 timeout 이 새로 적용되어 호출당 시간 한도를 넘길 수 있으므로)
       - cache_control(mode=OFF): 게시물마다 프롬프트가 달라 프리픽스 캐시 쓰기가 불필요하므로 요청 단위 캐시 쓰기를 끈다.
+      - thinking_config: thinking_level(생각 수준)을 줄 때만 넣는다.
     """
+    thinking = {} if thinking_level is None else {"thinking_config": types.ThinkingConfig(thinking_level=thinking_level)}
     return types.GenerateContentConfig(
         http_options=types.HttpOptions(
             timeout=timeout_ms,
@@ -213,6 +215,7 @@ def _gemini_request_config(timeout_ms: int):
         ),
         automatic_continuation=False,
         cache_control=types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF),
+        **thinking,
     )
 
 def _describe_empty_response(response) -> str:
@@ -262,7 +265,7 @@ def _block_gemini_calls(reason: str):
     _gemini_blocked_until = time.monotonic() + GEMINI_COOLDOWN
     logger.error(f"{reason} -> 이후 {GEMINI_COOLDOWN:.0f}초 동안 Gemini API 호출을 건너뜁니다.")
 
-def call_gemini_api(prompt_text, client=None):
+def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level: str = None):
     """
     주어진 프롬프트로 Gemini API를 호출하고 결과를 반환합니다. 실패하면 API_ERROR_TEXT 를 반환합니다.
 
@@ -284,6 +287,8 @@ def call_gemini_api(prompt_text, client=None):
 
     :param str prompt_text: Gemini API 에 전달할 프롬프트 텍스트
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
+    :param str model: 사용할 모델. None 이면(일일 배치) GEMINI_MODEL
+    :param str thinking_level: 생각 수준 (예: "MINIMAL"). None 이면(일일 배치) 요청에 넣지 않는다
     :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
                                              API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
     """
@@ -306,9 +311,9 @@ def call_gemini_api(prompt_text, client=None):
 
         try:
             response = active_client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=model or GEMINI_MODEL,
                 contents=prompt_text,
-                config=_gemini_request_config(timeout_ms),
+                config=_gemini_request_config(timeout_ms, thinking_level),
             )
             text = response.text
             if text is None:
@@ -421,7 +426,8 @@ def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER
     """프롬프트 끝에 붙는 원문 부분: --- 로 감싼 원문과 그 뒤의 언어 지시"""
     return f"\n\n---\n{original_text}\n---\n{reminder}"
 
-def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None):
+def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None,
+                  extra_instructions: dict = None, gemini_options: dict = None):
     """
     JSON 파일을 읽고, 각 게시물을 처리한 후, summarized_posts 리스트에 추가
 
@@ -445,6 +451,10 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                            partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수,
                            korean_posts: 한국어 원문이라 번역을 생략한 게시물 수)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 실제 Gemini 호출 시점에 get_gemini_client() 로 지연 초기화합니다.
+    :param dict extra_instructions: 필드 이름 -> 그 필드의 프롬프트 맨 끝(원문 뒤의 언어 지시 다음 줄)에 덧붙일 지시. 과거 트윗 요약
+                                    보완 배치(summarize·resummarize)만 쓴다. None 이면(일일 배치) 프롬프트는 그대로다
+    :param dict gemini_options: call_gemini_api 에 그대로 넘길 선택 인자 (model, thinking_level). 위와 같은 배치만 쓴다.
+                                None 이면(일일 배치) 기본 모델과 기본 요청 설정을 쓴다
     :raises gemini_config.GeminiConfigError: Gemini 호출이 필요한 게시물 처리 중 client 가 None 이고 설정이 유효하지 않을 때 전파됩니다.
     """
     if reuse_posts is None:
@@ -548,10 +558,12 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 reused_fields.append(field)
             else:
                 stats['gemini_calls'] += 1
+                if extra_instructions and field in extra_instructions:
+                    prompt_text = f"{prompt_text}\n{extra_instructions[field]}"
+                options = dict(gemini_options or {})
                 if client is not None:
-                    post[field] = call_gemini_api(prompt_text, client=client)
-                else:
-                    post[field] = call_gemini_api(prompt_text)
+                    options['client'] = client
+                post[field] = call_gemini_api(prompt_text, **options)
 
         if reused_fields:
             if len(reused_fields) == len(field_prompts):
