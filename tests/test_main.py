@@ -257,8 +257,10 @@ def test_rerun_end_to_end_summarizes_only_users_present_in_gcs_from_both_lists(r
 
     app_main.run_tweet_rerun_batch(RERUN_YMD)
 
-    summarized = json.loads(gcs.store[(RERUN_YMD, 'summarized_posts.json')])
+    # 메일용 파일은 작업 폴더에만 있고 GCS 에는 올라가지 않는다
+    summarized = json.loads((data_dir / 'summarized_posts.json').read_text(encoding='utf-8'))
     assert [p['id'] for p in summarized] == ['1', '2']
+    assert (RERUN_YMD, 'summarized_posts.json') not in gcs.store
     assert len(gemini_calls) == 2
     assert not any("STALE" in prompt for prompt in gemini_calls)
     agg = json.loads(gcs.store[(RERUN_YMD, 'summarized_posts_agg.json')])

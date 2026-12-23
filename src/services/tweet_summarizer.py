@@ -688,6 +688,9 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
       3. 모든 사용자를 처리한 뒤 summarized_posts.json 에서 전일 누적 파일에 url 이 있는 게시물에 [중복] 태그를 붙인다.
     gcs_mode=False 이면 GCS 에 접근하지 않고 summarized_posts.json 만 로컬에 씁니다.
 
+    summarized_posts.json 은 이번 실행에서 처리한 게시물만 담는 메일용 산출물이라 gcs_mode 와 관계없이 작업 폴더(data_dir)에만
+    쓰고 GCS 에는 올리지 않습니다. 이 함수가 GCS 에 쓰는 것은 당일 누적 파일뿐입니다.
+
     :param str base_ymd: post 수집 기준 일자 (yyyymmdd)
     :param bool gcs_mode: GCS 사용 여부
     :param list tweet_usernames: 변역&요약 할 tweet 유저이름 list (default: None)
@@ -761,13 +764,9 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
 
         output_filename = os.path.join(data_dir, 'summarized_posts.json')
 
+        # 메일용 산출물이라 작업 폴더에만 쓰고 GCS 에는 올리지 않는다. (GCS 의 글은 당일 누적 파일에 있다)
         with open(output_filename, 'w', encoding='utf-8') as f:
             json.dump(summarized_posts, f, ensure_ascii=False, indent=4)
-
-        # json 파일 GCS 에 업로드
-        if gcs_mode:
-            gcs_upload_json.upload_local_file_to_gcs(local_file_path=output_filename,
-                                                     date_str=base_ymd)
 
         logger.info(f"✅ 신규 Tweet 처리가 완료되었습니다. 결과가 '{output_filename}' 파일에 저장되었습니다.")
         
@@ -807,14 +806,11 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
                         
             logger.info(f"summarized_posts dup_url_cnt => {dup_url_cnt}")
             
-            # 중복 url에 태그 처리된 summarized_posts 저장 및 업로드
+            # 중복 url에 태그 처리된 summarized_posts 를 작업 폴더에 저장 (메일 발송이 이 파일을 읽는다)
             output_filename = os.path.join(data_dir, 'summarized_posts.json')
 
             with open(output_filename, 'w', encoding='utf-8') as f:
                 json.dump(summarized_posts, f, ensure_ascii=False, indent=4)
-                
-            gcs_upload_json.upload_local_file_to_gcs(local_file_path=output_filename,
-                                                     date_str=base_ymd)
 
             logger.info(f"✅ 중복 처리가 완료되었습니다. 결과가 '{output_filename}' 파일에 저장되었습니다.")
             logger.info("="*50)
