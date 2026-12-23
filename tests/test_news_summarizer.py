@@ -1145,6 +1145,8 @@ def test_has_usable_content_false(content):
     "* 부품이 누락되어 리콜을 실시합니다.",
     "* 고객이 요청해 주시면 지원한다는 방침입니다.",
     "* 회사는 세부 내용을 공개하지 않았습니다.",
+    "* 금리를 올려주면 좋겠다고 밝혔습니다.",
+    "* 신제품을 무대에 올려 주목받았습니다.",
     # 짝이 맞는 서로게이트 쌍으로 저장되는 이모지는 정상 글자다
     "* 출시 🎉 예정",
 ])
@@ -1195,9 +1197,12 @@ def test_is_reusable_summary_false(summary):
     "* 텍스트를 입력해 주시면 정리하겠습니다.",
     "* 전문을 제공해주시면 정리하겠습니다.",
     "* 전문을 공유해 주시면 정리하겠습니다.",
+    "* 원문을 올려주시면 정리하겠습니다.",
+    "* 원문을 올려 주시면 정리하겠습니다.",
 ], ids=["content_input", "body_provided", "original_provided", "article_provided",
         "summary_proceed", "summary_write", "summary_offer", "summary_perform", "summary_subject_particle",
-        "body_missing", "original_missing", "please_input", "please_provide", "please_share"])
+        "body_missing", "original_missing", "please_input", "please_provide", "please_share",
+        "please_upload", "please_upload_spaced"])
 def test_is_reusable_summary_false_for_each_refusal_alternative(summary):
     """안내 문구 정규식의 선택지 하나가 빠지면 실패한다."""
     assert news_summarizer.is_reusable_summary(summary) is False

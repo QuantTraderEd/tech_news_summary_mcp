@@ -176,7 +176,7 @@ REFUSAL_SUMMARY_PATTERN = re.compile(
     r'|Content not found'
     r'|요약[을이]?\s?(?:진행|작성|제공|수행)?\s?할 수 없'
     r'|(?:내용|본문|원문)\S{0,5}\s?누락'
-    r'|(?:입력|제공|올려|첨부|공유)해\s?주시면')
+    r'|(?:(?:입력|제공|첨부|공유)해|올려)\s?주시면')
 
 def _shorten_title_for_log(title) -> str:
     """
