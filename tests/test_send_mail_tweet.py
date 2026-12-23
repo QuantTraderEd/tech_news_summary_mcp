@@ -356,3 +356,16 @@ def test_main_default_data_dir_follows_pjt_home_path_at_call_time(mail_env):
     send_mail_tweet.main('fake-pwd', '20261115')
 
     _assert_mailed_from(mail_env, mail_env['project_data'], mail_env['work'], '프로젝트 폴더 글', '작업 폴더 글')
+
+
+def test_main_missing_mail_file_in_data_dir_exits_1_without_using_project_data(mail_env):
+    """작업 폴더에 메일용 파일이 없으면 프로젝트 data 폴더의 (예전) 파일로 대신하지 않고 종료 코드 1 로 끝난다."""
+    (mail_env['work'] / 'summarized_posts.json').unlink()
+
+    with pytest.raises(SystemExit) as exc:
+        send_mail_tweet.main('fake-pwd', '20261115', data_dir=str(mail_env['work']))
+
+    assert exc.value.code == 1
+    mail_env['send'].assert_not_called()
+    mail_env['upload'].assert_not_called()
+    assert os.listdir(mail_env['work']) == []

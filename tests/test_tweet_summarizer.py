@@ -1420,6 +1420,7 @@ def test_dup_tag_only_in_summarized_posts_not_in_agg_and_not_nested_on_reruns(re
 
     for run in range(3):
         env.gemini.calls.clear()
+        (env.data_dir / 'summarized_posts.json').unlink(missing_ok=True)   # 앞 실행의 파일로 통과하지 않게
         tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
         # 재사용한 게시물은 Gemini 를 부르지 않고, 새 게시물 1건(번역 1회)만 첫 실행에서 처리한다 (이후엔 당일 누적에서 재사용)
@@ -1478,6 +1479,37 @@ def test_gcs_mode_does_not_upload_mail_file(resume_env):
     assert env.gcs.store[(BASE_YMD, 'summarized_posts.json')] == old_mail
     assert env.local_json('summarized_posts.json') == [
         dict(prev_post, title=f"[중복] {prev_post['title']}"), _expected_mid(new_post)]
+
+
+@pytest.mark.parametrize("has_posts", [True, False], ids=["posts", "no_posts"])
+@pytest.mark.parametrize("has_prev_agg", [True, False], ids=["prev_agg", "no_prev_agg"])
+def test_mail_file_is_written_before_and_after_tagging_and_never_uploaded(resume_env, monkeypatch, has_posts, has_prev_agg):
+    """
+    메일용 파일은 태그를 붙이기 전과 뒤에 한 번씩 작업 폴더에 쓴다. 처리한 글이 0건이거나 전일 누적이 없어도 마찬가지이고,
+    어느 경우에도 GCS 업로드 함수로 넘어가지 않는다 (파일 업로드·내용 업로드 모두).
+    """
+    env = resume_env
+    prev_post = _summarized_long('1a')
+    if has_prev_agg:
+        env.gcs.put(PREV_YMD, AGG_FILE, [prev_post])
+    env.write_user('u1', [_make_post('1a', _long_text('1a'))] if has_posts else [])
+    written = []   # 메일용 파일에 쓴 내용 (쓴 순서대로)
+    real_dump = json.dump
+
+    def spy_dump(obj, f, **kwargs):
+        if f.name == str(env.data_dir / 'summarized_posts.json'):
+            written.append(json.loads(json.dumps(obj)))
+        return real_dump(obj, f, **kwargs)
+
+    monkeypatch.setattr(tweet_summarizer.json, 'dump', spy_dump)
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    before_tag = [prev_post] if has_posts else []
+    tagged = [dict(prev_post, title=f"[중복] {prev_post['title']}")] if has_posts and has_prev_agg else before_tag
+    assert written == [before_tag, tagged]
+    assert env.local_json('summarized_posts.json') == tagged
+    assert [name for _, name, _ in env.gcs.uploads] == ([AGG_FILE] if has_posts else [])
 
 
 def test_gcs_mode_false_still_writes_mail_file_locally(resume_env):

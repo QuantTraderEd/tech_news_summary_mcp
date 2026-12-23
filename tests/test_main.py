@@ -1058,3 +1058,270 @@ def test_count_tweet_posts_uses_given_data_dir_and_defaults_to_project_data(tmp_
     assert app_main.count_tweet_posts(data_dir=str(given))["cnt"].to_dict() == {"a": 3, "b": 0}
     assert app_main.count_tweet_posts(["a"], str(given))["cnt"].to_dict() == {"a": 3}
     assert app_main.count_tweet_posts()["cnt"].to_dict() == {"a": 1, "b": 0}
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증에서 더한 테스트 (I1-2 단계 3·4): 프로젝트 data/ 격리, 겹쳐 도는 실행, 중복 체크 실패와 메일, 셸의 BATCH_WORK_DIR
+# 배치를 기본(임시) 작업 폴더로 끝까지 돌린다. 조회기·GCS·Gemini·메일 발송은 가짜이고 글은 지어낸 글이다.
+# ---------------------------------------------------------------------------
+import builtins  # noqa: E402
+import threading  # noqa: E402
+
+MAIL_FILE = "summarized_posts.json"
+AGG_FILE = "summarized_posts_agg.json"
+
+
+def _today_and_yesterday():
+    today = dt.datetime.now(dt.timezone.utc)
+    return today.strftime("%Y%m%d"), (today - dt.timedelta(days=1)).strftime("%Y%m%d")
+
+
+def _record_access(monkeypatch, folder):
+    """folder(폴더 자체 포함)에 닿는 파일 함수 호출을 (함수 이름, 경로) 로 기록한다. 읽기와 있는지 확인도 포함하고, 막지는 않는다"""
+    touched = []
+    root = str(folder)
+
+    def watch(owner, name):
+        real = getattr(owner, name)
+
+        def watched(*args, **kwargs):
+            for arg in list(args[:2]) + list(kwargs.values()):
+                if isinstance(arg, (str, os.PathLike)):
+                    path = os.path.abspath(os.fspath(arg))
+                    if path == root or path.startswith(root + os.sep):
+                        touched.append((name, path))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, watched)
+
+    watch(builtins, "open")
+    for name in ("open", "listdir", "scandir", "mkdir", "makedirs", "remove", "unlink", "rename", "replace", "rmdir", "stat"):
+        watch(os, name)
+    for name in ("exists", "isfile", "isdir", "getsize", "getmtime"):
+        watch(os.path, name)
+    return touched
+
+
+@pytest.fixture
+def isolated_env(monkeypatch, tmp_path, temp_root, mocker):
+    """
+    배치 5종을 기본(임시) 작업 폴더로 실제 폴백 수집기·요약기·중복 체크·메일 만들기까지 돌리는 환경.
+    - 모든 모듈의 프로젝트 폴더는 tmp_path 이고, 그 data/ 에는 예전 실행의 파일(STALE)이 종류별로 있다
+    - state["touched"]: 그 data/ 에 닿은 파일 함수 호출, state["clients"]: 스레드 이름 -> 가짜 조회기 (없으면 "" 의 것)
+    """
+    users, users_2nd = ["fake_user_a", "fake_user_b"], ["fake_user_c", "fake_user_d"]
+    project_data = tmp_path / "data"
+    project_data.mkdir()
+    for user in users + users_2nd:
+        (project_data / f"{user}_posts.json").write_text(_collected(user, "1", f"STALE post of {user} over fifteen chars"),
+                                                         encoding="utf-8")
+    for name in (MAIL_FILE, AGG_FILE):
+        (project_data / name).write_text(json.dumps([{
+            "url": "https://x.com/stale/status/9", "id": "9", "created_at": "2026-11-15T00:00:00Z",
+            "text": f"STALE content of {name}", "title": "STALE 제목", "summary": "STALE 요약"}]), encoding="utf-8")
+    stale = {path.name: path.read_bytes() for path in project_data.iterdir()}
+
+    for module in (app_main, app_main.tweet_collector, app_main.tweet_scrapper_post, app_main.tweet_summarizer,
+                   app_main.tweet_daily_dup_check, app_main.send_mail_tweet):
+        monkeypatch.setattr(module, "pjt_home_path", str(tmp_path))
+    monkeypatch.setenv("TWEET_COLLECTOR", "fxtwitter")
+    monkeypatch.setenv("NVR_MAIL_PWD", "fake-pwd")
+    monkeypatch.setattr(app_main.tweet_scrapper_post, "TARGET_USERNAMES", users)
+    monkeypatch.setattr(app_main.tweet_scrapper_post, "TARGET_USERNAMES_2ND", users_2nd)
+
+    gcs = _RerunGcs(project_data)
+    monkeypatch.setattr(app_main.gcs_download_json, "download_gcs_to_local", gcs.download)
+    monkeypatch.setattr(app_main.gcs_download_json, "download_bytes_with_generation", gcs.download_bytes)
+    monkeypatch.setattr(app_main.gcs_upload_json, "upload_local_file_to_gcs", gcs.upload)
+    monkeypatch.setattr(app_main.gcs_upload_json, "upload_bytes_if_generation_match", gcs.upload_bytes)
+    prompts = []
+    monkeypatch.setattr(app_main.tweet_summarizer, "call_gemini_api",
+                        lambda prompt: prompts.append(prompt) or f"가짜 번역 {len(prompts)}")
+    clients = {}
+    monkeypatch.setattr(tweet_collector, "_default_client_factory",
+                        lambda: clients.get(threading.current_thread().name) or clients[""])
+    monkeypatch.setattr(app_main.send_mail_tweet.send_mail, "load_recv_emails_from_config", lambda: ["a@example.com"])
+    send = mocker.patch.object(app_main.send_mail_tweet, "send_email_with_tweet")
+    return {"gcs": gcs, "prompts": prompts, "clients": clients, "send": send, "stale": stale, "temp_root": temp_root,
+            "project_data": project_data, "touched": _record_access(monkeypatch, project_data)}
+
+
+def test_access_recorder_sees_reads_and_existence_checks(isolated_env):
+    """아래 테스트의 "닿지 않았다"가 뜻을 가지려면, 기록 함수가 읽기·있는지 확인·지우기 시도를 실제로 잡아야 한다."""
+    path = isolated_env["project_data"] / "fake_user_a_posts.json"
+    with open(path, encoding="utf-8"):
+        pass
+    os.path.isfile(str(path))
+    app_main.tweet_scrapper_post.remove_stale_posts_file(str(isolated_env["project_data"]), "no_such_user")
+
+    names = [name for name, _ in isolated_env["touched"]]
+    assert "open" in names and names.count("isfile") >= 2
+
+
+@pytest.mark.parametrize("batch_name, args, collected_user, expected_changed", [
+    ("run_tweet_batch", (), "fake_user_b", {"fake_user_b_posts.json", AGG_FILE}),
+    ("run_tweet_2nd_batch", (), "fake_user_d", {"fake_user_d_posts.json", AGG_FILE}),
+    ("run_tweet_single_user_batch", (None, "fake_user_b"), "fake_user_b", {"fake_user_b_posts.json"}),
+    ("run_tweet_rerun_batch", (), "fake_user_b", {AGG_FILE}),
+    ("run_tweet_daily_dup_batch", ("today", "default"), None, {"<mail>.html"}),
+    ("run_tweet_daily_dup_batch", ("today", "mix"), None, {"<mail>.html"}),
+], ids=["tweet", "tweet_2nd", "tweet_single_user", "tweet_rerun", "daily_dup_default", "daily_dup_mix"])
+def test_batch_end_to_end_never_touches_project_data_nor_existing_mail_file_in_gcs(
+        isolated_env, batch_name, args, collected_user, expected_changed):
+    """
+    배치 5종을 끝까지 돌려도 프로젝트 data/ 를 읽지도 쓰지도(있는지 보지도) 않고, 거기 있던 예전 수집·누적·메일 파일의 내용이
+    업로드·Gemini 요청·메일에 섞이지 않는다. GCS 의 기존 summarized_posts.json 은 그대로이고, 임시 폴더는 남지 않는다.
+    """
+    env, gcs = isolated_env, isolated_env["gcs"]
+    today, yesterday = _today_and_yesterday()
+    now = dt.datetime.now(dt.timezone.utc)
+    for ymd in (yesterday, today):
+        gcs.store[(ymd, MAIL_FILE)] = f'[{{"url": "existing mail file {ymd}"}}]'
+    fresh = _fx_status(collected_user or "fake_user_b", now - dt.timedelta(minutes=1), "Fresh invented post about wafer supply.")
+    if batch_name == "run_tweet_rerun_batch":
+        gcs.store[(today, f"{collected_user}_posts.json")] = json.dumps({"data": [
+            {"url": fresh["url"], "id": fresh["id"], "created_at": "x", "text": fresh["text"]}]})
+    elif batch_name == "run_tweet_daily_dup_batch":
+        args = (today, args[1])
+        gcs.store[(today, AGG_FILE)] = json.dumps([{
+            "url": fresh["url"], "id": fresh["id"], "created_at": f"{today}T00:00:00Z", "text": fresh["text"],
+            "title": "새 제목", "summary": "요약"}])
+    else:
+        # 목록의 다른 계정은 수집 구간 안의 글이 0건이다
+        all_users = app_main.tweet_scrapper_post.TARGET_USERNAMES + app_main.tweet_scrapper_post.TARGET_USERNAMES_2ND
+        env["clients"][""] = _FakeFxClient({
+            (user, None): ([fresh] if user == collected_user else [])
+            + [_fx_status(user, now - dt.timedelta(hours=30), "Too old invented post.")] for user in all_users})
+    before = dict(gcs.store)
+
+    getattr(app_main, batch_name)(*args)
+
+    assert env["touched"] == []
+    changed = {name if not name.endswith(".html") else "<mail>.html"
+               for (ymd, name), content in gcs.store.items() if before.get((ymd, name)) != content}
+    assert changed == expected_changed
+    assert not any("STALE" in content for content in gcs.store.values())
+    assert not any("STALE" in prompt for prompt in env["prompts"])
+    if batch_name == "run_tweet_daily_dup_batch":
+        env["send"].assert_called_once()
+        body = env["send"].call_args.args[-1]
+        assert "새 제목" in body and "STALE" not in body
+    else:
+        env["send"].assert_not_called()
+    assert os.listdir(env["temp_root"]) == []
+    assert {path.name: path.read_bytes() for path in env["project_data"].iterdir()} == env["stale"]
+
+
+def test_overlapping_batches_in_threads_do_not_see_each_others_files(isolated_env, monkeypatch):
+    """
+    같은 배치가 스레드 두 개에서 겹쳐 돈다: 둘 다 같은 계정을 (서로 다른 글로) 수집한 뒤, 먼저 실행이 끝까지 돌아 폴더를
+    지우고 나서 나중 실행이 요약을 시작한다. 각 실행의 메일용 파일과 건수에는 자기 글만 있고, 누적에는 두 실행의 글이 다 있다.
+    """
+    env, gcs = isolated_env, isolated_env["gcs"]
+    now = dt.datetime.now(dt.timezone.utc)
+    user_a, user_b = app_main.tweet_scrapper_post.TARGET_USERNAMES
+    fresh = {}
+    for minutes, run in ((1, "run_first"), (2, "run_second")):
+        fresh[run] = _fx_status(user_b, now - dt.timedelta(minutes=minutes), f"Fresh invented post seen by {run}.")
+        env["clients"][run] = _FakeFxClient({
+            (user_a, None): [_fx_status(user_a, now - dt.timedelta(hours=30), "Too old invented post.")],
+            (user_b, None): [fresh[run], _fx_status(user_b, now - dt.timedelta(hours=30), "Too old invented post.")]})
+    both_collected, first_done = threading.Barrier(2, timeout=30), threading.Event()
+    seen, errors = {}, {}
+    real_summarize, real_count = app_main.tweet_summarizer.main, app_main.count_tweet_posts
+
+    def summarize(base_ymd, **kwargs):
+        run, folder = threading.current_thread().name, kwargs["data_dir"]
+        both_collected.wait()
+        if run == "run_second":
+            assert first_done.wait(30)
+        files_before = sorted(os.listdir(folder))
+        real_summarize(base_ymd, **kwargs)
+        with open(os.path.join(folder, MAIL_FILE), encoding="utf-8") as f:
+            seen[run] = {"folder": folder, "files": files_before, "mail_urls": [p["url"] for p in json.load(f)]}
+
+    def count(**kwargs):
+        seen[threading.current_thread().name]["count"] = real_count(**kwargs)["cnt"].to_dict()
+
+    def run_batch():
+        name = threading.current_thread().name
+        try:
+            app_main.run_tweet_batch()
+        except BaseException as e:   # noqa: BLE001 - 스레드의 예외(SystemExit 포함)를 본 스레드에서 확인한다
+            errors[name] = e
+        finally:
+            if name == "run_first":
+                first_done.set()
+
+    monkeypatch.setattr(app_main.tweet_summarizer, "main", summarize)
+    monkeypatch.setattr(app_main, "count_tweet_posts", count)
+    threads = [threading.Thread(target=run_batch, name=name, daemon=True) for name in ("run_first", "run_second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+
+    assert errors == {} and not any(thread.is_alive() for thread in threads)
+    assert seen["run_first"]["folder"] != seen["run_second"]["folder"]
+    for run in ("run_first", "run_second"):
+        assert seen[run]["files"] == [f"{user_b}_posts.json"]
+        assert seen[run]["mail_urls"] == [fresh[run]["url"]]
+        assert seen[run]["count"] == {user_a: 0, user_b: 1}
+    aggs = [json.loads(content) for (_, name), content in gcs.store.items() if name == AGG_FILE]
+    assert sorted(p["url"] for agg in aggs for p in agg) == sorted(post["url"] for post in fresh.values())
+    assert env["touched"] == [] and os.listdir(env["temp_root"]) == []
+
+
+@pytest.mark.parametrize("mode, failing_offset", [("default", 0), ("default", -1), ("mix", 0), ("mix", 1)],
+                         ids=["default_base", "default_prev", "mix_base", "mix_next"])
+@pytest.mark.parametrize("failure", ["gcs_error", "missing"])
+def test_daily_dup_batch_sends_no_mail_when_dup_check_fails(isolated_env, monkeypatch, failure, mode, failing_offset):
+    """
+    중복 체크가 누적 파일을 GCS 예외로 읽지 못하면(어느 일자든) exit 1 이고 메일·HTML 업로드가 없다. 프로젝트 data/ 에 예전 메일용
+    파일이 있어도 그것으로 보내지 않는다. 파일이 없는 것은 기준 일자일 때만 중단이고, 비교할 일자면 태그 없이 보낸다.
+    """
+    env, gcs = isolated_env, isolated_env["gcs"]
+    base = dt.datetime.strptime(RERUN_YMD, "%Y%m%d")
+    failing_ymd = (base + dt.timedelta(days=failing_offset)).strftime("%Y%m%d")
+    for offset in (-1, 0, 1):
+        ymd = (base + dt.timedelta(days=offset)).strftime("%Y%m%d")
+        if failure == "gcs_error" or ymd != failing_ymd:
+            gcs.store[(ymd, AGG_FILE)] = json.dumps([{
+                "url": "https://x.com/u/status/1", "id": "1", "created_at": "2026-11-15T01:00:00Z",
+                "text": "invented post number one text", "title": f"제목 {ymd}", "summary": "요약"}])
+
+    def read(file_name, date_str=None, **kwargs):
+        if failure == "gcs_error" and date_str == failing_ymd:
+            raise OSError("no access")
+        return gcs.download_bytes(file_name, date_str=date_str)
+
+    monkeypatch.setattr(app_main.gcs_download_json, "download_bytes_with_generation", read)
+    before = dict(gcs.store)
+
+    if failure == "missing" and failing_offset != 0:
+        app_main.run_tweet_daily_dup_batch(RERUN_YMD, mode)
+        env["send"].assert_called_once()
+        assert f"제목 {RERUN_YMD}" in env["send"].call_args.args[-1] and "[중복]" not in env["send"].call_args.args[-1]
+    else:
+        with pytest.raises(SystemExit) as exc:
+            app_main.run_tweet_daily_dup_batch(RERUN_YMD, mode)
+        assert exc.value.code == 1
+        env["send"].assert_not_called()
+        assert gcs.store == before
+    assert env["touched"] == [] and os.listdir(env["temp_root"]) == []
+
+
+def test_shell_batch_work_dir_does_not_reach_other_test_files(tmp_path):
+    """
+    셸에 BATCH_WORK_DIR 가 있어도 tests/conftest.py 가 지우므로, 이 파일 밖에서 run_tweet_batch 를 부르는 테스트
+    (tests/test_network_guard.py 의 사고 재현)도 그 폴더를 만들거나 쓰지 않는다. (별도 pytest 프로세스로 확인)
+    """
+    shell_dir = tmp_path / "shell_work_dir"
+    target = ("tests/test_network_guard.py::"
+              "test_incident_reproduction_real_fallback_collector_cannot_reach_outside")
+    proc = subprocess.run([sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider"], cwd=pjt_home_path,
+                          env=dict(os.environ, BATCH_WORK_DIR=str(shell_dir)), capture_output=True, text=True)
+
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "1 passed" in proc.stdout
+    assert not shell_dir.exists()
