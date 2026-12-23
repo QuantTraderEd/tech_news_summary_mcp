@@ -7,6 +7,7 @@ import json
 import logging
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx2
@@ -14,6 +15,8 @@ import pytest
 import requests
 import tenacity
 from google import genai
+from google.api_core import exceptions as api_exceptions
+from google.auth import exceptions as auth_exceptions
 from google.genai import errors, types
 
 # Add project root to the Python path
@@ -1127,7 +1130,7 @@ def test_has_usable_content_false(content):
     assert news_summarizer.has_usable_content(content) is False
 
 
-@pytest.mark.parametrize("summary", ["* a\n* b\n* c", "- a\n- b", "• a", "  * a"])
+@pytest.mark.parametrize("summary", ["* a\n* b\n* c", "- a\n- b", "• a", "  * a", "*   a", "-\ta"])
 def test_is_reusable_summary_true(summary):
     """불렛 기호 + 공백 + 글자로 시작하는 요약은 재사용할 수 있다."""
     assert news_summarizer.is_reusable_summary(summary) is True
@@ -1166,6 +1169,13 @@ def test_build_reuse_summaries_prefers_earlier_entry_in_same_list():
     """한 목록에 같은 URL 이 두 번 있으면 앞 항목을 쓴다."""
     assert news_summarizer.build_reuse_summaries(
         [{"url": "u1", "summary": "* 앞"}, {"url": "u1", "summary": "* 뒤"}]) == {"u1": "* 앞"}
+
+
+@pytest.mark.parametrize("unusable", ["요약 실패: x", REFUSAL_SUMMARY, "", None])
+def test_build_reuse_summaries_skips_unusable_duplicate_in_same_list(unusable):
+    """옛 코드가 만든 전일 파일처럼 한 목록에 같은 URL 이 두 번 있고 앞 항목을 쓸 수 없으면 뒤의 정상 요약을 쓴다."""
+    assert news_summarizer.build_reuse_summaries(
+        [{"url": "u1", "summary": unusable}, {"url": "u1", "summary": "* 뒤"}]) == {"u1": "* 뒤"}
 
 
 def test_build_reuse_summaries_ignores_invalid_entries():
@@ -1537,6 +1547,7 @@ def test_load_reuse_summaries_ignores_invalid_elements(reuse_source, caplog):
 
 BASE_YMD = "20261223"
 PREV_YMD = "20261222"
+REAL_DOWNLOAD_GCS_TO_LOCAL = news_summarizer.gcs_download_json.download_gcs_to_local  # 대역으로 바꾸기 전의 함수
 
 
 def _saved(output_path):
@@ -1639,6 +1650,107 @@ def test_main_rerun_on_same_day_keeps_result(main_env, reuse_source, mock_models
 
     mock_models.generate_content.assert_not_called()
     assert output_path.read_bytes() == first_result
+
+
+def test_main_rerun_on_same_day_retries_only_failed_article(main_env, reuse_source, mock_models):
+    """첫 실행에서 요약에 실패한 기사는 같은 날 다시 실행하면 그 기사만 다시 요약하고, 나머지 요약은 그대로 둔다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1"), _article("기사 2", "u-2")])
+    mock_models.generate_content.side_effect = [RuntimeError("boom"), _ok_response("* 요약 2")]
+    news_summarizer.main(BASE_YMD)
+    first_result = output_path.read_bytes()
+    assert _saved(output_path) == [_result("기사 2", "u-2", "* 요약 2"), _result("기사 1", "u-1", "요약 실패: boom")]
+
+    reuse_source.sources = {BASE_YMD: first_result}
+    mock_models.generate_content.reset_mock(side_effect=True)
+    mock_models.generate_content.return_value = _ok_response("* 다시 요약 1")
+    news_summarizer.main(BASE_YMD)
+
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사 2", "u-2", "* 요약 2"), _result("기사 1", "u-1", "* 다시 요약 1")]
+
+
+def test_main_finishes_when_temp_dir_cannot_be_created(main_env, reuse_source, mock_models, mocker, caplog):
+    """임시 폴더를 만들지 못해도(디스크 부족 등) 배치는 재사용 없이 끝까지 간다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    mocker.patch.object(news_summarizer.tempfile, "TemporaryDirectory",
+                        side_effect=OSError(28, "No space left on device"))
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main(BASE_YMD)
+
+    assert reuse_source.calls == []
+    assert len(_warnings(caplog)) == 2
+    assert _saved(output_path) == [_result("기사 1", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+# 위 테스트들은 download_gcs_to_local 을 통째로 대역으로 바꾼다. 아래는 진짜 download_gcs_to_local 을 쓰고 그 아래의
+# storage.Client 만 대역으로 바꿔, 두 모듈이 실제로 맞물리는지(인자 이름, 버킷·경로, try 밖에서 나는 예외)를 본다.
+
+@pytest.fixture
+def gcs_client(main_env, mocker):
+    """진짜 download_gcs_to_local 을 되돌리고 storage.Client 생성자를 대역으로 바꾼다. 반환값은 생성자 대역"""
+    mocker.patch.object(news_summarizer.gcs_download_json, "download_gcs_to_local", REAL_DOWNLOAD_GCS_TO_LOCAL)
+    return mocker.patch.object(news_summarizer.gcs_download_json.storage, "Client")
+
+
+def test_main_reuses_summary_through_real_download_function(main_env, gcs_client, mock_models):
+    """당일 파일은 없고 전일 파일만 있을 때, 운영 버킷의 news_data/{일자}/summarized_news.json 을 읽어 재사용한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    stored = {f"news_data/{PREV_YMD}/summarized_news.json": [_entry("u-1", "* 전일")]}
+    requested = []
+
+    def blob(path):
+        requested.append(path)
+        fake = MagicMock()
+        fake.exists.return_value = path in stored
+        fake.download_to_filename.side_effect = lambda file_path: Path(file_path).write_text(
+            json.dumps(stored[path], ensure_ascii=False), encoding="utf-8")
+        return fake
+
+    gcs_client.return_value.bucket.return_value.blob.side_effect = blob
+
+    news_summarizer.main(BASE_YMD)
+
+    mock_models.generate_content.assert_not_called()
+    assert _saved(output_path) == [_result("기사 1", "u-1", "* 전일")]
+    assert requested == [f"news_data/{ymd}/summarized_news.json" for ymd in (BASE_YMD, PREV_YMD)]
+    assert {call.args for call in gcs_client.return_value.bucket.call_args_list} == {("gcs-private-pjt-data",)}
+
+
+@pytest.mark.parametrize("stage", ["client", "bucket", "exists", "partial_download"])
+def test_main_finishes_when_gcs_fails_inside_real_download_function(main_env, gcs_client, mock_models, stage):
+    """
+    GCS 의 어느 단계에서 실패해도(인증 없음, 버킷, 조회, 일부만 받다 끊김) 배치는 재사용 없이 저장·업로드까지 간다.
+    인증·API 예외는 OSError·RuntimeError 의 하위 클래스가 아니므로 실제 라이브러리의 예외 종류로 확인한다.
+    """
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    fake_blob = gcs_client.return_value.bucket.return_value.blob.return_value
+
+    def partial_download(file_path):
+        Path(file_path).write_text(json.dumps([_entry("u-1", "* 받다 만 파일")]), encoding="utf-8")
+        raise requests.exceptions.ChunkedEncodingError("connection broken")
+
+    if stage == "client":
+        gcs_client.side_effect = auth_exceptions.DefaultCredentialsError("no credentials")
+    elif stage == "bucket":
+        gcs_client.return_value.bucket.side_effect = ValueError("bad bucket")
+    elif stage == "exists":
+        fake_blob.exists.side_effect = api_exceptions.Forbidden("no permission")
+    else:
+        fake_blob.download_to_filename.side_effect = partial_download
+
+    news_summarizer.main(BASE_YMD)
+
+    assert gcs_client.call_count == 2  # 당일이 실패해도 전일을 시도한다
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사 1", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
 
 
 def test_main_does_not_need_gemini_client_when_all_reused(main_env, reuse_source, monkeypatch, mocker):
