@@ -1956,3 +1956,103 @@ def test_select_collector_fallback_removes_stale_files_by_default(tmp_path, isol
 def test_fallback_constructor_rejects_non_bool_remove_stale_files(value):
     with pytest.raises(ValueError, match="remove_stale_files"):
         tc.FxProfileTweetCollector(remove_stale_files=value)
+
+
+def test_cli_keeps_existing_file_of_account_with_unexpected_error(tmp_path, isolate):
+    """로컬 확인 CLI: 처리 중 예상 밖 예외가 난 계정의 기존 파일도 내용까지 그대로 남고, 다음 계정은 이번 내용으로 덮인다."""
+    out = tmp_path / "out"
+    broken = put_stale_file(out / f"{USER}_posts.json")
+    updated = put_stale_file(out / f"{USER2}_posts.json")
+    before = broken.read_bytes()
+    client = FakeProfileClient({(USER, None): RuntimeError("unexpected"),
+                                (USER2, None): page([own(T(12, 18, 4), user=USER2), own(T(12, 10), user=USER2)])})
+
+    code = tc.main(["--base-ymd", BASE_YMD, "--usernames", f"{USER},{USER2}", "--data-dir", str(out)],
+                   client_factory=lambda: client, now=lambda: NOW)
+
+    assert code == 0
+    assert client.users() == [USER, USER2]
+    assert broken.read_bytes() == before
+    assert [post["id"] for post in json.loads(updated.read_text(encoding="utf-8"))["data"]] == [id_for(T(12, 18, 4))]
+    assert sorted(os.listdir(out)) == sorted([broken.name, updated.name])
+    isolate.assert_not_called()
+
+
+def test_cli_keeps_existing_files_when_consecutive_failures_abort(tmp_path, isolate):
+    """로컬 확인 CLI: 연속 실패로 중단돼도 시도한 계정과 시도하지 않은 계정의 기존 파일이 모두 그대로 남는다."""
+    out = tmp_path / "out"
+    users = [f"fake_user_{n}" for n in range(tsp.MAX_CONSECUTIVE_SCRAPE_FAILURES + 1)]
+    files = [put_stale_file(out / f"{user}_posts.json") for user in users]
+    before = [path.read_bytes() for path in files]
+    client = FakeProfileClient({(user, None): failed() for user in users[:-1]})
+
+    code = tc.main(["--base-ymd", BASE_YMD, "--usernames", ",".join(users), "--data-dir", str(out)],
+                   client_factory=lambda: client, now=lambda: NOW)
+
+    assert code == 1
+    assert client.users() == users[:-1]
+    assert [path.read_bytes() for path in files] == before
+
+
+def test_cli_keeps_existing_file_when_overwrite_fails(tmp_path, isolate, monkeypatch):
+    """로컬 확인 CLI: 글이 있어도 덮어쓰기(임시 파일 교체)가 실패하면 기존 파일이 그대로 남고 임시 파일도 남지 않는다."""
+    out = tmp_path / "out"
+    stale = put_stale_file(out / f"{USER}_posts.json")
+    before = stale.read_bytes()
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))])})
+    replace = MagicMock(side_effect=OSError("disk full"))
+    monkeypatch.setattr(os, "replace", replace)
+
+    code = tc.main(["--base-ymd", BASE_YMD, "--usernames", USER, "--data-dir", str(out)],
+                   client_factory=lambda: client, now=lambda: NOW)
+
+    assert code == 1
+    replace.assert_called_once()
+    assert stale.read_bytes() == before
+    assert os.listdir(out) == [stale.name]
+
+
+@pytest.mark.parametrize("batch", ["run_tweet_batch", "run_tweet_2nd_batch", "run_tweet_single_user_batch"])
+def test_daily_batch_fallback_collector_still_removes_stale_files(tmp_path, isolate, monkeypatch, batch):
+    """
+    src/main.py 의 배치 함수가 쓰는 폴백 수집기는 작업 폴더의 0건·실패 계정 예전 파일을 지우고 올리지 않는다.
+    (로컬 확인 CLI 만 지우지 않는다. 요약·건수 집계는 가짜)
+    """
+    from src import main as app_main
+
+    work_dir = tmp_path / "work"
+    now = dt.datetime.now(dt.timezone.utc)
+    recent, old = now - dt.timedelta(hours=1), now - dt.timedelta(hours=30)
+    monkeypatch.setenv(tc.TWEET_COLLECTOR_ENV, "fxtwitter")
+    monkeypatch.setenv(app_main.BATCH_WORK_DIR_ENV, str(work_dir))
+    monkeypatch.setattr(tsp, "TARGET_USERNAMES", [USER, USER2, USER3])
+    monkeypatch.setattr(tsp, "TARGET_USERNAMES_2ND", [USER, USER2, USER3])
+    monkeypatch.setattr(app_main.tweet_summarizer, "main", MagicMock())
+    monkeypatch.setattr(app_main, "count_tweet_posts", MagicMock())
+
+    if batch == "run_tweet_single_user_batch":
+        stale = [put_stale_file(work_dir / f"{USER2}_posts.json")]
+        client = FakeProfileClient({(USER2, None): page([own(old, user=USER2)])})
+        monkeypatch.setattr(sf, "FxProfileClient", lambda: client)
+
+        app_main.run_tweet_single_user_batch(None, USER2)
+
+        assert not stale[0].exists()
+        assert os.listdir(work_dir) == []
+        isolate.assert_not_called()
+        return
+
+    for user in (USER, USER2, USER3):
+        put_stale_file(work_dir / f"{user}_posts.json")
+    client = FakeProfileClient({(USER, None): page([own(recent), own(old)]),
+                                (USER2, None): page([own(old, user=USER2)]),
+                                (USER3, None): failed()})
+    monkeypatch.setattr(sf, "FxProfileClient", lambda: client)
+
+    getattr(app_main, batch)()
+
+    assert os.listdir(work_dir) == [f"{USER}_posts.json"]
+    saved = json.loads((work_dir / f"{USER}_posts.json").read_text(encoding="utf-8"))["data"]
+    assert [post["id"] for post in saved] == [id_for(recent)]
+    assert isolate.call_count == 1
+    assert isolate.call_args.args == (str(work_dir / f"{USER}_posts.json"),)
