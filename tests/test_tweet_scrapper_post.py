@@ -2846,3 +2846,186 @@ def test_warn_if_no_translation_button_evaluated_on_real_like_html(scraper, capl
     else:
         assert warnings == []
     assert len(messages(caplog, logging.WARNING)) == len(warnings)
+
+
+# ---------------------------------------------------------------------------
+# 작업 폴더·예전 파일 삭제: 실패 지점별 · main() 연동 · 파일 형식 (독립 검증)
+# ---------------------------------------------------------------------------
+
+def arrange_driver(driver, articles_by_user, fail_user=None, fail_at=None):
+    """
+    가짜 드라이버를 준비한다. fail_user 의 프로필에서만 fail_at 단계가 예외를 낸다.
+    fail_at: "open"(driver.get) / "list"(게시글 목록 받기) / "scroll"(글을 읽은 뒤 스크롤)
+    """
+    opened = []
+
+    def current_user():
+        return opened[-1].rsplit("/", 1)[-1] if opened else None
+
+    def fail_if(step):
+        if fail_at == step and current_user() == fail_user:
+            raise TimeoutException(f"{step} failed")
+
+    def get(url):
+        opened.append(url)
+        fail_if("open")
+
+    def find_elements(by, xpath):
+        if xpath != "//article[@data-testid='tweet']":
+            return []
+        fail_if("list")
+        return articles_by_user.get(current_user(), [])
+
+    driver.get.side_effect = get
+    driver.find_elements.side_effect = find_elements
+    driver.execute_script.side_effect = lambda *args: fail_if("scroll")
+
+
+def recording_upload(uploaded: list):
+    """업로드 대역: 부른 시점의 파일 경로와 내용을 기록한다"""
+    def fake_upload(path, date_str):
+        with open(path, "r", encoding="utf-8") as f:
+            uploaded.append((path, f.read()))
+        return 0
+    return fake_upload
+
+
+def recent_article(user, status_id, text="new post"):
+    """main() 의 수집 구간(지금 - 18시간 이후) 안에 드는 가짜 article"""
+    created_at = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return make_scrape_article(user, status_id, created_at, text)
+
+
+@pytest.mark.parametrize("fail_at", ["open", "list", "scroll"])
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_user_failing_at_each_step_leaves_no_stale_file_and_is_not_uploaded(mock_sleep, scraper, tmp_path, fail_at):
+    """화면 열기·목록 받기·스크롤 중 어디서 실패해도 그 계정의 예전 파일은 남지도 올라가지도 않고, 다른 계정은 정상 처리한다."""
+    data_dir = tmp_path / "data"
+    stale = put_stale_file(data_dir, "faileduser")
+    bystander = put_stale_file(data_dir, "bystander")          # 이번 대상이 아닌 계정의 파일
+    scraper.set_target_date_range(*IN_RANGE)
+    arrange_driver(scraper.driver, {
+        user: [make_scrape_article(user, 1, "2025-06-28T12:00:00.000Z", "new post")] for user in ("faileduser", "testuser")},
+        fail_user="faileduser", fail_at=fail_at)
+    uploaded = []
+
+    with patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs',
+               side_effect=recording_upload(uploaded)):
+        assert scraper.scrape_target_users(["faileduser", "testuser"], "20250628", posts_json_upload=True) == 1
+
+    assert not stale.exists()
+    assert [path for path, _ in uploaded] == [str(data_dir / "testuser_posts.json")]
+    assert bystander.read_text(encoding="utf-8") == STALE_TEXT
+
+
+@pytest.mark.parametrize("fail_target", ["open", "json.dump"])
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_save_failure_never_uploads_stale_content(mock_sleep, scraper, tmp_path, fail_target):
+    """저장(파일 열기·직렬화)에 실패해도 예전 파일의 내용이 남거나 올라가지 않는다."""
+    stale = put_stale_file(tmp_path / "data", "testuser")
+    scraper.set_target_date_range(*IN_RANGE)
+    arrange_driver(scraper.driver, {
+        "testuser": [make_scrape_article("testuser", 1, "2025-06-28T12:00:00.000Z", "new post")]})
+    uploaded = []
+    if fail_target == "open":
+        failure = patch('src.services.tweet_scrapper_post.open', create=True, side_effect=OSError("disk full"))
+    else:
+        failure = patch('src.services.tweet_scrapper_post.json.dump', side_effect=OSError("disk full"))
+
+    with patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs',
+               side_effect=recording_upload(uploaded)):
+        with failure:
+            scraper.scrape_target_users(["testuser"], "20250628", posts_json_upload=True)
+
+    assert not stale.exists() or stale.read_text(encoding="utf-8") != STALE_TEXT
+    assert all(content != STALE_TEXT for _, content in uploaded)
+    if fail_target == "open":
+        assert not stale.exists() and uploaded == []
+
+
+@pytest.mark.parametrize("use_data_dir", [False, True])
+@pytest.mark.parametrize("fail_at", [None, "open", "list"])
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_main_single_user_mode_never_uploads_stale_file(mock_sleep, main_env, tmp_path, monkeypatch, use_data_dir, fail_at):
+    """단일 계정 모드(main): 0건(fail_at=None)은 정상 종료, 실패는 SystemExit(1). 어느 쪽도 예전 파일이 남거나 올라가지 않는다."""
+    monkeypatch.setattr(tsp, "pjt_home_path", str(tmp_path))
+    data_dir = tmp_path / ("work" if use_data_dir else "data")
+    stale = put_stale_file(data_dir, "u1")
+    other = put_stale_file(data_dir, "u2")
+    arrange_driver(main_env, {}, fail_user="u1", fail_at=fail_at)
+    kwargs = {"data_dir": str(data_dir)} if use_data_dir else {}
+
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=True), \
+         patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs') as mock_upload:
+        if fail_at is None:
+            tsp.main(TODAY_YMD, posts_json_upload=True, tweet_username="u1", **kwargs)
+        else:
+            with pytest.raises(SystemExit) as exc_info:
+                tsp.main(TODAY_YMD, posts_json_upload=True, tweet_username="u1", **kwargs)
+            assert exc_info.value.code == 1
+
+    assert not stale.exists()
+    assert other.read_text(encoding="utf-8") == STALE_TEXT
+    mock_upload.assert_not_called()
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_cookie_collector_data_dir_reaches_delete_write_and_upload(mock_sleep, main_env, tmp_path, monkeypatch):
+    """CookieTweetCollector.collect(data_dir=) 가 실제 main·TweetScraper 를 거쳐 삭제·저장·업로드까지 같은 폴더를 쓴다."""
+    from src.services.tweet_collector import CookieTweetCollector
+    monkeypatch.setattr(tsp, "pjt_home_path", str(tmp_path))
+    default_files = [put_stale_file(tmp_path / "data", user) for user in ("zerouser", "testuser")]
+    work_dir = tmp_path / "work"
+    stale = put_stale_file(work_dir, "zerouser")
+    arrange_driver(main_env, {"testuser": [recent_article("testuser", 7)]})
+    uploaded = []
+
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=True), \
+         patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs',
+               side_effect=recording_upload(uploaded)):
+        CookieTweetCollector().collect(TODAY_YMD, True, tweet_usernames=["zerouser", "testuser"],
+                                       data_dir=str(work_dir))
+
+    assert not stale.exists()
+    assert os.listdir(work_dir) == ["testuser_posts.json"]
+    assert [path for path, _ in uploaded] == [str(work_dir / "testuser_posts.json")]
+    assert [post["id"] for post in json.loads(uploaded[0][1])["data"]] == ["7"]
+    assert all(path.read_text(encoding="utf-8") == STALE_TEXT for path in default_files)
+
+
+def test_main_saves_and_uploads_login_error_page_from_data_dir(main_env, tmp_path, monkeypatch):
+    """main(data_dir=) 에서 로그인에 실패하면 화면 소스를 그 폴더에 저장하고 그 파일을 올린다."""
+    monkeypatch.setattr(tsp, "pjt_home_path", str(tmp_path))
+    work_dir = tmp_path / "work"
+    main_env.page_source = "<html>logged out</html>"
+
+    def failing_login(self):
+        self.save_login_error_page()
+        return False
+
+    with patch.object(tsp.TweetScraper, "login_with_cookies", autospec=True, side_effect=failing_login), \
+         patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs') as mock_upload:
+        with pytest.raises(SystemExit):
+            tsp.main(TODAY_YMD, posts_json_upload=True, tweet_username="u1", data_dir=str(work_dir))
+
+    pages = os.listdir(work_dir)
+    assert len(pages) == 1 and pages[0].startswith("login_error_page_")
+    assert mock_upload.call_args.args[0] == str(work_dir / pages[0])
+    assert not (tmp_path / "data").exists()
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_cookie_posts_file_bytes_keep_legacy_format(mock_sleep, scraper, tmp_path):
+    """쿠키 경로의 파일 바이트: {"data": [...]}, ensure_ascii=False, indent=4, 끝 줄바꿈 없음 (하류가 MD5 로 변경을 감지)."""
+    text = "半導体の新工場 \U0001F680\n라피더스"
+    scraper.set_target_date_range(*IN_RANGE)
+    arrange_driver(scraper.driver, {
+        "testuser": [make_scrape_article("testuser", 1, "2025-06-28T12:00:00.000Z", text)]})
+    (tmp_path / "data").mkdir()
+
+    assert scraper.scrape_user_post("testuser") == 1
+
+    expected = {"data": [{"url": "https://x.com/testuser/status/1", "id": "1",
+                          "created_at": "2025-06-28T12:00:00.000Z", "text": text, "image_urls": []}]}
+    assert (tmp_path / "data" / "testuser_posts.json").read_bytes() == \
+        json.dumps(expected, ensure_ascii=False, indent=4).encode("utf-8")

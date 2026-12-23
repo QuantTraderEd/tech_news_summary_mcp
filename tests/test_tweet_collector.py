@@ -1783,3 +1783,85 @@ def test_cli_rejects_symlink_to_project_data_dir(tmp_path, monkeypatch):
 
     assert exc.value.code == 2
     assert client.calls == []
+
+
+# ================================================================== 작업 폴더·예전 파일 삭제 (독립 검증)
+
+def test_fallback_stale_file_is_gone_before_first_request_of_each_user(tmp_path):
+    """계정마다 첫 요청을 보내는 시점에 그 계정의 예전 파일은 이미 없고, 아직 차례가 아닌 계정의 파일은 남아 있다."""
+    first, second = put_stale_file(data_path(tmp_path)), put_stale_file(data_path(tmp_path, USER2))
+    seen = []
+
+    class CheckingClient(FakeProfileClient):
+        def fetch_page(self, handle, cursor=None):
+            seen.append((handle, first.exists(), second.exists()))
+            return super().fetch_page(handle, cursor)
+
+    client = CheckingClient({(USER, None): page([own(T(12, 16))]),
+                             (USER2, None): page([own(T(12, 16), user=USER2)])})
+    collector, _ = make_collector(tmp_path, client)
+
+    with pytest.raises(SystemExit):                          # 2명 이상인데 합계 0건
+        collector.collect(BASE_YMD, False, tweet_usernames=[USER, USER2])
+
+    assert seen == [(USER, False, True), (USER2, False, False)]
+
+
+def test_fallback_single_user_zero_posts_removes_stale_file_without_error(tmp_path, isolate):
+    """단일 계정 모드의 0건은 정상 종료이고, 예전 파일은 지워지며 올리지 않는다."""
+    stale = put_stale_file(data_path(tmp_path))
+    collector, _ = make_collector(tmp_path, FakeProfileClient({(USER, None): page([own(T(12, 16))])}))
+
+    collector.collect(BASE_YMD, True, USER)
+
+    assert not stale.exists()
+    isolate.assert_not_called()
+
+
+def test_fallback_save_failure_removes_stale_file_and_does_not_upload(tmp_path, isolate, monkeypatch):
+    """저장(교체)에 실패한 계정은 예전 파일도 임시 파일도 남지 않고 올라가지 않는다. 다음 계정은 저장하고 올린다."""
+    stale = put_stale_file(data_path(tmp_path))
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if str(dst) == str(stale):
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]),
+                                (USER2, None): page([own(T(12, 18, 4), user=USER2)], bottom=None)})
+    collector, _ = make_collector(tmp_path, client)
+
+    collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])
+
+    assert os.listdir(tmp_path / "data") == [f"{USER2}_posts.json"]
+    isolate.assert_called_once_with(str(data_path(tmp_path, USER2)), date_str=BASE_YMD)
+
+
+def test_fallback_keeps_files_of_accounts_outside_the_run(tmp_path, isolate):
+    """이번 대상이 아닌 계정의 파일(이름이 앞부분만 같은 것 포함)과 다른 산출물은 건드리지 않는다."""
+    kept = [put_stale_file(data_path(tmp_path, name)) for name in (USER2, f"{USER}2", f"x_{USER}")]
+    kept.append(put_stale_file(tmp_path / "data" / "summarized_posts.json"))
+    before = [path.read_bytes() for path in kept]
+    collector, _ = make_collector(tmp_path, FakeProfileClient({(USER, None): page([own(T(12, 16))])}))
+
+    collector.collect(BASE_YMD, True, USER)
+
+    assert [path.read_bytes() for path in kept] == before
+
+
+def test_fallback_default_data_dir_is_module_project_data(tmp_path, monkeypatch, isolate):
+    """data_dir 를 생성자와 collect 어디에도 주지 않으면 {tweet_collector.pjt_home_path}/data 를 쓴다."""
+    monkeypatch.setattr(tc, "pjt_home_path", str(tmp_path))
+    monkeypatch.setattr(tsp, "pjt_home_path", str(tmp_path / "other_home"))
+    stale = put_stale_file(data_path(tmp_path, USER2))
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]),
+                                (USER2, None): page([own(T(12, 16), user=USER2)])})
+    collector = tc.FxProfileTweetCollector(client_factory=lambda: client, now=lambda: NOW)
+
+    collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])
+
+    assert not stale.exists()
+    assert os.listdir(tmp_path / "data") == [f"{USER}_posts.json"]
+    isolate.assert_called_once_with(str(data_path(tmp_path)), date_str=BASE_YMD)
