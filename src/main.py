@@ -3,6 +3,8 @@ import sys
 import site
 import logging
 import json
+import tempfile
+import contextlib
 import datetime as dt
 
 import pytz
@@ -127,6 +129,33 @@ def run_news_batch():
     # pwd = os.environ.get('NVR_MAIL_PWD')
     # send_mail.main(pwd)
     
+# 트윗 배치의 작업 폴더를 고정할 때 쓰는 환경 변수 (batch_work_dir 참고)
+BATCH_WORK_DIR_ENV = "BATCH_WORK_DIR"
+
+@contextlib.contextmanager
+def batch_work_dir(batch_name: str):
+    """
+    배치 한 번이 수집 파일·요약 결과·메일 파일을 둘 작업 폴더를 내줍니다. 폴더는 블록에 들어갈 때 이미 만들어져 있습니다.
+    같은 인스턴스에서 겹쳐 돌거나 이어서 도는 다른 실행의 파일을 읽지 않게, 실행마다 다른 폴더를 씁니다.
+      - 환경 변수 BATCH_WORK_DIR 가 없거나 공백뿐이면: 새 임시 폴더. 블록을 나갈 때(예외·SystemExit 포함) 지웁니다.
+      - 값이 있으면: 그 폴더 (상대 경로는 프로젝트 루트 기준, 없으면 만듦). 지우지 않습니다.
+        로컬에서 결과 파일을 확인할 때 쓰는 값으로, 겹쳐 도는 실행끼리 폴더를 같이 쓰게 되므로 운영에서는 두지 않습니다.
+    환경 변수는 import 할 때가 아니라 이 함수를 쓸 때 읽습니다.
+    :param str batch_name: 배치 이름 (임시 폴더 이름의 앞부분과 로그에 씀)
+    :return: 작업 폴더의 절대 경로를 내주는 컨텍스트 매니저
+    """
+    fixed_dir = os.environ.get(BATCH_WORK_DIR_ENV, "").strip()
+    if fixed_dir:
+        work_dir = os.path.abspath(os.path.join(pjt_home_path, fixed_dir))
+        os.makedirs(work_dir, exist_ok=True)
+        logger.info(f"[{batch_name}] 작업 폴더: {work_dir} ({BATCH_WORK_DIR_ENV} 지정, 배치가 끝나도 지우지 않음)")
+        yield work_dir
+        return
+
+    with tempfile.TemporaryDirectory(prefix=f"{batch_name}_") as work_dir:
+        logger.info(f"[{batch_name}] 작업 폴더: {work_dir} (임시 폴더, 배치가 끝나면 지움)")
+        yield work_dir
+
 def download_tweet_cookies() -> bool:
     """
     X(트위터) 로그인에 사용할 쿠키 파일을 GCS 에서 프로젝트 루트로 내려받습니다.
@@ -163,34 +192,36 @@ def prepare_tweet_collector():
 def run_tweet_batch():
     base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
-    collector = prepare_tweet_collector()
-    if collector is None:
-        return
+    with batch_work_dir("tweet") as work_dir:
+        collector = prepare_tweet_collector()
+        if collector is None:
+            return
 
-    collector.collect(base_ymd, True)
-    tweet_summarizer.main(base_ymd)
+        collector.collect(base_ymd, True, data_dir=work_dir)
+        tweet_summarizer.main(base_ymd, data_dir=work_dir)
 
-    # 임시 메일링 중단
-    # pwd = os.environ.get('NVR_MAIL_PWD')
-    # send_mail_tweet.main(pwd, base_ymd)
+        # 임시 메일링 중단
+        # pwd = os.environ.get('NVR_MAIL_PWD')
+        # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
 
-    count_tweet_posts()
+        count_tweet_posts(data_dir=work_dir)
 
 def run_tweet_2nd_batch():
     base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
-    collector = prepare_tweet_collector()
-    if collector is None:
-        return
+    with batch_work_dir("tweet_2nd") as work_dir:
+        collector = prepare_tweet_collector()
+        if collector is None:
+            return
 
-    collector.collect(base_ymd, True, tweet_usernames= tweet_scrapper_post.TARGET_USERNAMES_2ND)
-    tweet_summarizer.main(base_ymd, tweet_usernames= tweet_scrapper_post.TARGET_USERNAMES_2ND)
+        collector.collect(base_ymd, True, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
+        tweet_summarizer.main(base_ymd, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
 
-    # 임시 메일링 중단
-    # pwd = os.environ.get('NVR_MAIL_PWD')
-    # send_mail_tweet.main(pwd, base_ymd)
+        # 임시 메일링 중단
+        # pwd = os.environ.get('NVR_MAIL_PWD')
+        # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
 
-    count_tweet_posts(tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND)
+        count_tweet_posts(tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
     
 def run_tweet_rerun_batch(base_ymd=None):
 
@@ -198,57 +229,62 @@ def run_tweet_rerun_batch(base_ymd=None):
         base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
     # 두 목록(TARGET_USERNAMES, TARGET_USERNAMES_2ND) 모두를 대상으로 하되, 해당 일자에 GCS 에 수집 파일이 있는 사용자만 요약한다.
-    # (GCS 에 파일이 없는 사용자는 로컬에 예전 실행의 {user}_posts.json 이 남아 있어도 처리하지 않는다)
+    # (GCS 에 파일이 없는 사용자는 작업 폴더에 예전 실행의 {user}_posts.json 이 남아 있어도 처리하지 않는다)
     # 이미 요약한 게시물은 tweet_summarizer 가 누적 파일에서 재사용하므로 남은 것만 Gemini API 를 호출한다.
     target_usernames = list(dict.fromkeys(tweet_scrapper_post.TARGET_USERNAMES + tweet_scrapper_post.TARGET_USERNAMES_2ND))
-    tweet_usernames = gcs_download_json.download_gcs_posts_json_to_local(target_user_list=target_usernames,
-                                                                         target_date=base_ymd)
+    with batch_work_dir("tweet_rerun") as work_dir:
+        tweet_usernames = gcs_download_json.download_gcs_posts_json_to_local(target_user_list=target_usernames,
+                                                                             target_date=base_ymd,
+                                                                             local_file_path=work_dir)
 
-    if not tweet_usernames:
-        logger.warning(f"GCS 에 {base_ymd} 일자 수집 파일(posts.json)이 있는 사용자가 없어 요약을 건너뜁니다.")
-        return
+        if not tweet_usernames:
+            logger.warning(f"GCS 에 {base_ymd} 일자 수집 파일(posts.json)이 있는 사용자가 없어 요약을 건너뜁니다.")
+            return
 
-    logger.info(f"tweet_rerun 대상 사용자 ({len(tweet_usernames)}/{len(target_usernames)}명): {tweet_usernames}")
-    tweet_summarizer.main(base_ymd, tweet_usernames=tweet_usernames)
+        logger.info(f"tweet_rerun 대상 사용자 ({len(tweet_usernames)}/{len(target_usernames)}명): {tweet_usernames}")
+        tweet_summarizer.main(base_ymd, tweet_usernames=tweet_usernames, data_dir=work_dir)
 
-    # 임시 메일링 중단
-    # pwd = os.environ.get('NVR_MAIL_PWD')
-    # send_mail_tweet.main(pwd, base_ymd)
+        # 임시 메일링 중단
+        # pwd = os.environ.get('NVR_MAIL_PWD')
+        # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
 
-    count_tweet_posts(tweet_usernames=tweet_usernames)
+        count_tweet_posts(tweet_usernames=tweet_usernames, data_dir=work_dir)
 
 def run_tweet_single_user_batch(base_ymd=None, tweet_username=None):
     
     if not base_ymd:
         base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
         
-    collector = prepare_tweet_collector()
-    if collector is None:
-        return
+    with batch_work_dir("tweet_single_user") as work_dir:
+        collector = prepare_tweet_collector()
+        if collector is None:
+            return
 
-    collector.collect(base_ymd, True, tweet_username)
+        collector.collect(base_ymd, True, tweet_username, data_dir=work_dir)
     
 def run_tweet_daily_dup_batch(base_ymd=None, mode='default'):
     
     if not base_ymd:
         base_ymd = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).strftime("%Y%m%d")  # 기본값은 현재 날짜 - 1 day  (UTC 기준)
         
-    tweet_daily_dup_check.main(base_ymd, mode)
-        
-    pwd = os.environ.get('NVR_MAIL_PWD')
-    send_mail_tweet.main(pwd, base_ymd)
+    with batch_work_dir("tweet_daily_dup") as work_dir:
+        tweet_daily_dup_check.main(base_ymd, mode, data_dir=work_dir)
+
+        pwd = os.environ.get('NVR_MAIL_PWD')
+        send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
 
     logger.info(f"tweet_daily_dup_batch for {base_ymd} Done!!")
 
 
-def count_tweet_posts(tweet_usernames: list = None):
+def count_tweet_posts(tweet_usernames: list = None, data_dir: str = None):
     """
-    로컬 data 디렉토리에 저장된 파일을 기준으로 카운트합니다.
+    작업 폴더에 저장된 수집 파일을 기준으로 카운트합니다.
     :param list tweet_usernames: 수집 대상 트위터 사용자 아이디 목록
+    :param str data_dir: 수집 파일({user}_posts.json)이 있는 폴더. None 이면 {프로젝트}/data
     """
 
-    # 데이터가 저장된 기본 경로를 설정합니다.
-    data_path = os.path.join(pjt_home_path, 'data')
+    # 데이터가 저장된 경로를 설정합니다.
+    data_path = data_dir or os.path.join(pjt_home_path, 'data')
 
     # tweet_scrapper_post 모듈에서 타겟 사용자 리스트를 가져옵니다.
     if tweet_usernames is None:

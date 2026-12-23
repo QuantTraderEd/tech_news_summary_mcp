@@ -239,7 +239,14 @@ def send_email_with_tweet(sender_email, sender_password, receiver_email_list, ma
 
     mail_server.quit()
     
-def main(pwd: str, base_ymd: str = None):
+def main(pwd: str, base_ymd: str = None, data_dir: str = None):
+    """
+    작업 폴더의 summarized_posts.json 으로 메일 본문(HTML)을 만들어 같은 폴더에 저장하고 GCS 에 올린 뒤 메일을 발송합니다.
+
+    :param str pwd: 메일 계정 암호
+    :param str base_ymd: HTML 파일 이름과 GCS 경로에 쓸 일자 (yyyymmdd), None 이면 현재 날짜 (UTC 기준)
+    :param str data_dir: summarized_posts.json 을 읽고 HTML 을 쓸 폴더. None 이면 (부르는 시점의) {프로젝트}/data
+    """
     # pwd 가 None(환경변수 NVR_MAIL_PWD 미설정) 이거나 빈 문자열이면 발송 불가
     if not pwd:
         logger.error("pwd is empty!!")
@@ -249,7 +256,8 @@ def main(pwd: str, base_ymd: str = None):
     SENDER_EMAIL = ""  # 발신자 이메일 주소 (실제 네이버 이메일로 변경)
     SENDER_PASSWORD = pwd + 'CH'   # 사용자 암호 (실제 네이버 이메일 비밀번호로 변경)
     RECEIVER_EMAIL_LIST = []  # 수신자 이메일 주소 (실제 수신자 이메일로 변경)
-    JSON_FILE_PATH = f"{pjt_home_path}/data/summarized_posts.json"  # JSON 파일 경로
+    data_dir = data_dir or os.path.join(pjt_home_path, 'data')
+    JSON_FILE_PATH = os.path.join(data_dir, 'summarized_posts.json')  # JSON 파일 경로
     
     RECEIVER_EMAIL_LIST = send_mail.load_recv_emails_from_config()
     if not RECEIVER_EMAIL_LIST:
@@ -274,7 +282,7 @@ def main(pwd: str, base_ymd: str = None):
             # HTML 내용을 파일로 저장
             # UTC 기준 시간(HHMM)을 파일 이름에 추가
             current_utc_time_hhmm = dt.datetime.now(dt.timezone.utc).strftime("%H%M")
-            output_html_path = f"{pjt_home_path}/data/summarized_posts_{current_utc_time_hhmm}_{base_ymd}.html"
+            output_html_path = os.path.join(data_dir, f"summarized_posts_{current_utc_time_hhmm}_{base_ymd}.html")
             try:
                 with open(output_html_path, 'w', encoding='utf-8') as f:
                     f.write(email_body_html)

@@ -109,13 +109,15 @@ def download_bytes_with_generation(
     logger.info(f"finish to read 'gs://{bucket_name}/{gcs_source_path}' (generation {generation}, {len(content)} bytes)")
     return content, generation
 
-def download_gcs_posts_json_to_local(target_user_list: list = None, target_date: str = '20000101') -> list:
+def download_gcs_posts_json_to_local(target_user_list: list = None, target_date: str = '20000101',
+                                     local_file_path: str = None) -> list:
     """
-    GCS {target_date}/ 의 {user}_posts.json 파일을 로컬 data 디렉토리로 다운로드합니다.
+    GCS {target_date}/ 의 {user}_posts.json 파일을 로컬 디렉토리로 다운로드합니다.
 
     Args:
         target_user_list (list, optional): 대상 트위터 사용자 아이디 목록. 비어 있으면 TARGET_USERNAMES 를 사용합니다.
         target_date (str): GCS 경로에 사용할 날짜 문자열 (YYYYMMDD 형식).
+        local_file_path (str, optional): 파일을 저장할 로컬 디렉토리 경로. 주지 않으면 download_gcs_to_local 의 기본값(data 디렉토리)을 씁니다.
 
     Returns:
         list: 실제로 다운로드한(download_gcs_to_local 반환값 0) 사용자 목록 (target_user_list 순서)
@@ -123,10 +125,12 @@ def download_gcs_posts_json_to_local(target_user_list: list = None, target_date:
     if not target_user_list:
         target_user_list = tweet_scrapper_post.TARGET_USERNAMES
 
+    download_kwargs = {'local_file_path': local_file_path} if local_file_path else {}
+
     downloaded_users = []
     for target_user in target_user_list:
         file_name = f"{target_user}_posts.json"
-        ret = download_gcs_to_local(file_name, date_str=target_date)
+        ret = download_gcs_to_local(file_name, date_str=target_date, **download_kwargs)
         logger.info(f"ret => {ret}")
         if ret == 0:
             downloaded_users.append(target_user)

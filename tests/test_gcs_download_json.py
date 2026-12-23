@@ -2,7 +2,7 @@ import os
 import site
 import pytest
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 from google.api_core.exceptions import Forbidden, PreconditionFailed
 
@@ -51,6 +51,20 @@ def test_posts_download_defaults_to_target_usernames(mocker, empty_list):
 
     assert result == ['x', 'z']
     assert mock_download.call_count == 3
+
+
+def test_download_posts_json_passes_local_file_path_only_when_given(mocker):
+    """받을 폴더를 주면 사용자마다 그대로 넘기고, 주지 않으면 지금의 호출 모양 그대로 부른다 (기본 폴더는 download_gcs_to_local 이 정함)."""
+    mock_download = mocker.patch.object(gcs_download_json, 'download_gcs_to_local', return_value=0)
+
+    assert gcs_download_json.download_gcs_posts_json_to_local(['a', 'b'], '20261115') == ['a', 'b']
+    assert mock_download.call_args_list == [call('a_posts.json', date_str='20261115'),
+                                            call('b_posts.json', date_str='20261115')]
+
+    mock_download.reset_mock()
+    assert gcs_download_json.download_gcs_posts_json_to_local(['a', 'b'], '20261115', local_file_path='/work') == ['a', 'b']
+    assert mock_download.call_args_list == [call('a_posts.json', date_str='20261115', local_file_path='/work'),
+                                            call('b_posts.json', date_str='20261115', local_file_path='/work')]
 
 
 # --- download_gcs_to_local (storage.Client 를 목 처리, 저장 위치는 tmp_path) ---
