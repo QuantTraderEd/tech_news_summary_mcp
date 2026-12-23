@@ -1105,6 +1105,12 @@ CONTENT_FAILURE_TEXTS = [
 ]
 BULLET_SUMMARY = "* 줄1\n* 줄2\n* 줄3"
 REFUSAL_SUMMARY = "요약할 뉴스 기사의 내용이 입력되지 않았습니다. 기사 내용을 입력해주시면 요약해 드리겠습니다."
+# 옛 코드가 본문 없이 요청해 저장한 실제 요약. 거절 안내인데 불렛으로 시작한다
+BULLET_REFUSAL_SUMMARIES = [
+    "- 뉴스 기사의 본문 내용이 제공되지 않아 구체적인 요약을 작성할 수 없습니다.\n- 기사 원문을 제공해 주시면 세무사 시험 부정행위와 관련된 핵심 내용을 불렛 목록으로 요약해 드리겠습니다.",
+    "* 요청하신 뉴스 기사의 내용(Content not found)을 찾을 수 없어 요약을 진행할 수 없습니다.\n* 기사 원문을 다시 제공해 주시면 핵심 내용에 맞춰 요약해 드리겠습니다.",
+    "- 영화국제관광고등학교는 취업 걱정이 없는 명품 학교로 주목받고 있습니다.\n- 제공된 기사 원문 내용이 누락되어 상세한 교육 프로그램과 취업 성과를 확인할 수 없습니다.\n- 추후 정확한 기사 내용이",
+]
 
 
 @pytest.mark.parametrize("content", [
@@ -1130,7 +1136,18 @@ def test_has_usable_content_false(content):
     assert news_summarizer.has_usable_content(content) is False
 
 
-@pytest.mark.parametrize("summary", ["* a\n* b\n* c", "- a\n- b", "• a", "  * a", "*   a", "-\ta"])
+@pytest.mark.parametrize("summary", [
+    "* a\n* b\n* c", "- a\n- b", "• a", "  * a", "*   a", "-\ta",
+    # 거절 안내와 비슷한 표현이 있는 정상 기사 요약
+    "* 해당 서비스는 국내에 제공되지 않습니다.",
+    "* 삼성전자는 구체적인 일정은 제공되지 않았다고 밝혔습니다.",
+    "* 기사에 따르면 가격 정보는 제공되지 않았습니다.",
+    "* 부품이 누락되어 리콜을 실시합니다.",
+    "* 고객이 요청해 주시면 지원한다는 방침입니다.",
+    "* 회사는 세부 내용을 공개하지 않았습니다.",
+    # 짝이 맞는 서로게이트 쌍으로 저장되는 이모지는 정상 글자다
+    "* 출시 🎉 예정",
+])
 def test_is_reusable_summary_true(summary):
     """불렛 기호 + 공백 + 글자로 시작하는 요약은 재사용할 수 있다."""
     assert news_summarizer.is_reusable_summary(summary) is True
@@ -1144,9 +1161,21 @@ def test_is_reusable_summary_true(summary):
     "**제목**\n* a",
     "*a",
     "1. a",
+    *BULLET_REFUSAL_SUMMARIES,
+    # 짝 없는 서로게이트는 UTF-8 로 저장할 수 없다
+    "* 요약 \ud83d",
+    # REFUSAL_SUMMARY_PATTERN 의 갈래마다 하나씩 (그 갈래에만 걸리는 문장)
+    "* 기사 본문이 입력되지 않았습니다.",
+    "* Content not found",
+    "* 해당 뉴스는 요약할 수 없습니다.",
+    "* 원문 내용이 누락되었습니다.",
+    "* 기사 전문을 첨부해 주시면 정리해 드리겠습니다.",
 ])
 def test_is_reusable_summary_false(summary):
-    """빈 값, 실패 문구, 거절 문구, '가상의 요약', 불렛으로 시작하지 않는 요약은 재사용하지 않는다."""
+    """
+    빈 값, 실패 문구, 거절 문구, '가상의 요약', 불렛으로 시작하지 않는 요약은 재사용하지 않는다.
+    불렛으로 시작해도 원문이 없다는 안내 문구가 있거나 UTF-8 로 저장할 수 없으면 재사용하지 않는다.
+    """
     assert news_summarizer.is_reusable_summary(summary) is False
 
 
@@ -1618,9 +1647,10 @@ def test_main_reuses_yesterday_summary(main_env, reuse_source, mock_models):
     assert _saved(output_path) == [_result("이번 제목", "u-1", summary, date="2026-12-23")]
 
 
-@pytest.mark.parametrize("old_summary", ["요약 실패: x", REFUSAL_SUMMARY], ids=["failure", "refusal"])
+@pytest.mark.parametrize("old_summary", ["요약 실패: x", REFUSAL_SUMMARY, *BULLET_REFUSAL_SUMMARIES],
+                         ids=["failure", "refusal", "bullet_not_provided", "bullet_content_not_found", "bullet_missing"])
 def test_main_summarizes_again_when_yesterday_summary_is_not_reusable(main_env, reuse_source, mock_models, old_summary):
-    """전일 요약이 실패 문구나 거절 문구이면 다시 요약한다."""
+    """전일 요약이 실패 문구나 거절 문구(불렛으로 시작하는 것 포함)이면 다시 요약한다."""
     set_articles, output_path, upload = main_env
     set_articles("thelec_semiconductor", [_article("기사", "u-1")])
     reuse_source.sources[PREV_YMD] = [_entry("u-1", old_summary)]
@@ -1630,6 +1660,23 @@ def test_main_summarizes_again_when_yesterday_summary_is_not_reusable(main_env, 
 
     assert mock_models.generate_content.call_count == 1
     assert _saved(output_path) == [_result("기사", "u-1")]
+
+
+def test_main_summarizes_again_when_yesterday_summary_has_lone_surrogate(main_env, reuse_source, mock_models):
+    """
+    전일 요약에 짝 없는 서로게이트 이스케이프가 있으면 json.load 는 읽지만 UTF-8 로 저장할 수 없다.
+    재사용하지 않고 다시 요약해, 배치가 멈추지 않고 저장·업로드한다.
+    """
+    set_articles, output_path, upload = main_env
+    set_articles("thelec_semiconductor", [_article("기사", "u-1")])
+    reuse_source.sources[PREV_YMD] = b'[{"url": "u-1", "summary": "* \\ud83d \\uc694\\uc57d"}]'
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main(BASE_YMD)  # SystemExit 이 나면 테스트 실패
+
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
 
 
 def test_main_rerun_on_same_day_keeps_result(main_env, reuse_source, mock_models):

@@ -166,8 +166,17 @@ CONTENT_FAILURE_TEXTS = (
 CONTENT_FAILURE_PREFIXES = ("네트워크 오류:", "파싱 오류:")
 
 # 재사용할 수 있는 요약의 시작 형식(불렛 기호 + 공백 + 글자). 본문 없이 요청했을 때 Gemini 가 돌려주는
-# 거절 문구나 "가상의 요약" 은 이 형식으로 시작하지 않으므로 다음 날까지 재사용되지 않는다.
+# 거절 문구나 "가상의 요약" 은 대부분 이 형식으로 시작하지 않으므로 다음 날까지 재사용되지 않는다.
 REUSABLE_SUMMARY_PATTERN = re.compile(r'[-*•]\s+\S')
+
+# 원문이 없어 요약할 수 없다는 안내 문구. 불렛으로 시작하는 것도 있어 요약 어디에든 있으면 재사용하지 않는다.
+# 정상 요약이 걸려도 그 기사를 다시 요약할 뿐(Gemini 호출만 늚)이므로 넓게 잡는다.
+REFUSAL_SUMMARY_PATTERN = re.compile(
+    r'(?:내용|본문|원문|기사)\S{0,10}\s?(?:입력|제공)되지 않'
+    r'|Content not found'
+    r'|요약[을이]?\s?(?:진행|작성|제공|수행)?\s?할 수 없'
+    r'|(?:내용|본문|원문)\S{0,5}\s?누락'
+    r'|(?:입력|제공|올려|첨부|공유)해\s?주시면')
 
 def _shorten_title_for_log(title) -> str:
     """
@@ -269,11 +278,22 @@ def has_usable_content(content) -> bool:
     return not text.startswith(CONTENT_FAILURE_PREFIXES)
 
 def is_reusable_summary(summary) -> bool:
-    """저장된 요약을 다시 써도 되면 True 를 돌려줍니다. 실패 문구이거나 불렛으로 시작하지 않으면 False 입니다."""
+    """
+    저장된 요약을 다시 써도 되면 True 를 돌려줍니다.
+    실패 문구이거나, 불렛으로 시작하지 않거나, 원문이 없다는 안내 문구(REFUSAL_SUMMARY_PATTERN)가 들어 있거나,
+    UTF-8 로 저장할 수 없으면(짝 없는 서로게이트) False 입니다.
+    """
     if not isinstance(summary, str):
         return False
     text = summary.strip()
     if not text or text.startswith(SUMMARY_FAILURE_PREFIX):
+        return False
+    if REFUSAL_SUMMARY_PATTERN.search(text):
+        return False
+    try:
+        # json.load 는 "\ud83d" 같은 짝 없는 서로게이트를 읽지만, 그대로 쓰면 결과 파일 저장이 실패해 배치가 멈춘다.
+        text.encode('utf-8')
+    except UnicodeEncodeError:
         return False
     return REUSABLE_SUMMARY_PATTERN.match(text) is not None
 
