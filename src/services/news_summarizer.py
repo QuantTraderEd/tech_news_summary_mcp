@@ -5,6 +5,7 @@ import site
 import logging
 import traceback
 import json
+import tempfile
 import threading
 import datetime as dt
 from collections import Counter
@@ -18,6 +19,7 @@ pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 
 site.addsitedir(pjt_home_path)
+from src.services import gcs_download_json
 from src.services import gcs_upload_json
 from src.services import gemini_config
 
@@ -294,6 +296,55 @@ def build_reuse_summaries(*entry_lists) -> dict:
                 reuse_summaries[url] = summary
     return reuse_summaries
 
+def load_summarized_news(date_str: str) -> list:
+    """
+    GCS news_data/{date_str}/summarized_news.json 을 읽어 요약 항목 목록을 돌려줍니다.
+    파일이 없거나 읽지 못하면 로그를 남기고 빈 목록을 돌려줍니다. 예외를 올리지 않습니다.
+    (재사용 원본이 없으면 Gemini 호출이 늘 뿐이지만, 여기서 멈추면 그날 뉴스 요약이 통째로 빠진다)
+
+    :param str date_str: 읽을 일자 (yyyymmdd)
+    """
+    file_name = 'summarized_news.json'
+    try:
+        # 로컬 결과 파일(data/summarized_news.json)에 다른 날의 내용이 남지 않도록 임시 폴더에 받는다.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ret = gcs_download_json.download_gcs_to_local(file_name=file_name,
+                                                          date_str=date_str,
+                                                          local_file_path=temp_dir)
+            if ret == 1:
+                logger.info(f"재사용 원본 {date_str}/{file_name} 이 없습니다.")
+                return []
+            if ret != 0:
+                logger.warning(f"재사용 원본 {date_str}/{file_name} 을 내려받지 못해 재사용하지 않습니다. "
+                               f"(download_gcs_to_local ret => {ret})")
+                return []
+            with open(os.path.join(temp_dir, file_name), 'r', encoding='utf-8') as f:
+                entries = json.load(f)
+    except Exception as e:
+        logger.warning(f"재사용 원본 {date_str}/{file_name} 을 읽지 못해 재사용하지 않습니다. ({type(e).__name__}: {e})")
+        return []
+
+    if not isinstance(entries, list):
+        logger.warning(f"재사용 원본 {date_str}/{file_name} 의 최상위 값이 목록이 아니라 재사용하지 않습니다. "
+                       f"({type(entries).__name__})")
+        return []
+    return entries
+
+def load_reuse_summaries(base_ymd: str) -> dict:
+    """
+    당일과 전일의 summarized_news.json 에서 재사용할 요약을 골라 {url: summary} 로 돌려줍니다.
+    같은 URL 이 양쪽에 있으면 당일 요약이 우선입니다. 읽지 못한 일자는 비어 있는 것으로 봅니다.
+
+    :param str base_ymd: 뉴스 기준 일자 (yyyymmdd)
+    """
+    base_ymd_prev = (dt.datetime.strptime(base_ymd, "%Y%m%d") - dt.timedelta(days=1)).strftime("%Y%m%d")
+    today_entries = load_summarized_news(base_ymd)
+    prev_entries = load_summarized_news(base_ymd_prev)
+    reuse_summaries = build_reuse_summaries(today_entries, prev_entries)
+    logger.info(f"재사용 원본 - 당일({base_ymd}): {len(today_entries)}건, 전일({base_ymd_prev}): {len(prev_entries)}건, "
+                f"재사용할 수 있는 요약: {len(reuse_summaries)}건")
+    return reuse_summaries
+
 def summarize_articles(news_items, reuse_summaries=None, client=None):
     """
     기사 목록을 순서대로 처리해 요약 결과 목록(정렬 전)과 집계를 돌려줍니다. 파일과 GCS 는 다루지 않습니다.
@@ -365,6 +416,7 @@ def summarize_articles(news_items, reuse_summaries=None, client=None):
 def main(base_ymd: str, client=None):
     """
     수집된 뉴스 기사 JSON 파일들을 요약해 로컬 저장 및 GCS 업로드를 수행합니다.
+    GCS 의 당일·전일 summarized_news.json 에 같은 URL 의 요약이 있으면 Gemini 를 부르지 않고 그 요약을 다시 씁니다.
 
     :param str base_ymd: 뉴스 기준 일자 (yyyymmdd)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 기사 요약 시점에 지연 초기화합니다.
@@ -372,6 +424,8 @@ def main(base_ymd: str, client=None):
     """
     
     try:
+        reuse_summaries = load_reuse_summaries(base_ymd)
+
         news_items = []
         for news_source in NEWS_SOURCE_LIST:
             json_file_path = f'{pjt_home_path}/data/{news_source}_articles.json' # 뉴스 데이터 JSON 파일 경로
@@ -382,8 +436,7 @@ def main(base_ymd: str, client=None):
             logger.info(f"뉴스사이트: {news_source} ({len(news_data_list)}건)")
             news_items.extend(news_data_list)
 
-        # 기존 요약을 읽어 오는 기능이 아직 없어 재사용 맵은 비어 있다.
-        summarized_results, counts = summarize_articles(news_items, {}, client)
+        summarized_results, counts = summarize_articles(news_items, reuse_summaries, client)
 
         # 요약 결과를 'date'를 1차 기준으로, 'url'을 2차 기준으로 정렬
         sorted_results = sorted(summarized_results, key=lambda x: (x['date'], x['url']), reverse=True)
