@@ -214,9 +214,32 @@ def normalize_image_url(src) -> str:
     return urlunparse(parts._replace(query=urlencode(query_items)))
 
 
+def remove_stale_posts_file(data_dir: str, username: str) -> bool:
+    """
+    예전 실행이 남긴 {data_dir}/{username}_posts.json 을 지웁니다. 계정 하나의 수집을 시작하기 직전에 부릅니다.
+    글이 0건이거나 수집이 실패한 계정의 예전 파일이 이번 결과처럼 업로드·요약되지 않게 해, 파일이 있으면 이번 실행이
+    쓴 것이 되게 합니다. (폴백 수집기 tweet_collector 도 이 함수를 씀)
+    :param str data_dir: 수집 파일 폴더
+    :param str username: 트위터 사용자 아이디
+    :return: 지웠으면 True, 파일이 없으면 False
+    :raise OSError: 파일을 지우지 못했을 때 (호출하는 쪽이 그 계정의 실패로 센다)
+    """
+    stale_file_path = os.path.join(data_dir, f"{username}_posts.json")
+    if not os.path.isfile(stale_file_path):
+        return False
+
+    os.remove(stale_file_path)
+    logger.info(f"[{username}] 님의 예전 수집 파일을 지웠습니다: {stale_file_path}")
+    return True
+
+
 class TweetScraper:
 
-    def __init__(self):
+    def __init__(self, data_dir: str = None):
+        """
+        :param str data_dir: {user}_posts.json 과 로그인 실패 화면 소스를 둘 폴더. None 이면 {프로젝트}/data
+        """
+        self.data_dir = data_dir
         self.driver = None
         self.wait = None
         self.actions = None
@@ -224,6 +247,10 @@ class TweetScraper:
         self.start_date = self.end_date - dt.timedelta(days=2)
         # 쿠키 로그인 확인 실패 시 저장한 화면 소스 파일 경로 (저장하지 않았으면 None)
         self.login_error_page_path = None
+
+    def _get_data_dir(self) -> str:
+        """작업 폴더. data_dir 를 받지 않았으면 (객체를 만들 때가 아니라) 부르는 시점의 {프로젝트}/data 입니다."""
+        return self.data_dir or os.path.join(pjt_home_path, 'data')
 
     def set_target_date_range(self, start_date: dt.datetime, end_date: dt.datetime):
         """
@@ -467,12 +494,12 @@ class TweetScraper:
 
     def save_login_error_page(self):
         """
-        로그인 확인에 실패했을 때의 화면 소스를 data/login_error_page_<HHMMSS>.html (UTC 기준) 로 저장합니다.
+        로그인 확인에 실패했을 때의 화면 소스를 작업 폴더(기본 data/)의 login_error_page_<HHMMSS>.html (UTC 기준) 로 저장합니다.
         저장에 실패해도 예외를 올리지 않고 경고만 남깁니다.
         :return: 저장한 파일 경로, 실패하면 None
         """
         try:
-            local_data_dir = f"{pjt_home_path}/data"
+            local_data_dir = self._get_data_dir()
             os.makedirs(local_data_dir, exist_ok=True)
             hhmmss = dt.datetime.now(dt.timezone.utc).strftime("%H%M%S")
             error_page_filename = os.path.join(local_data_dir, f"login_error_page_{hhmmss}.html")
@@ -833,8 +860,10 @@ class TweetScraper:
     def scrape_user_post(self, target_username: str) -> int:
         """
         특정 사용자의 프로필 페이지로 이동하여 게시글을 수집하고 파일로 저장합니다.
+        시작할 때 그 사용자의 예전 수집 파일을 지우므로, 글이 0건이거나 도중에 예외가 나면 파일이 남지 않습니다.
         :return: 수집한 게시글 수 (0 이상)
         """
+        remove_stale_posts_file(self._get_data_dir(), target_username)
 
         # --- 프로필 페이지로 이동 ---
         logger.info("-" * 40)
@@ -907,7 +936,7 @@ class TweetScraper:
                 logger.info("-" * 20)
 
             logger.info(f"[{target_username}] 님으로부터 총 {len(posts_list)}개의 게시글을 수집했습니다.")
-            output_filename = f"{pjt_home_path}/data/{target_username}_posts.json"
+            output_filename = os.path.join(self._get_data_dir(), f"{target_username}_posts.json")
             data_to_save = {"data": posts_list}
             # JSON 파일로 저장하는 부분
             try:
@@ -922,7 +951,7 @@ class TweetScraper:
         return len(posts_list)
 
     def upload_posts_json_to_gcs(self, target_username: str, base_ymd: str):
-        local_data_dir = f'{pjt_home_path}/data'
+        local_data_dir = self._get_data_dir()
         filename = f"{target_username}_posts.json"
         local_file_path = os.path.join(local_data_dir, filename)
         
@@ -1031,6 +1060,7 @@ def main(base_ymd: str,
          posts_json_upload: bool = False,
          tweet_username: str = None,
          tweet_usernames: list = TARGET_USERNAMES,
+         data_dir: str = None,
          ):
     """
     tweet post 수집의 메인 실행 함수.
@@ -1038,6 +1068,7 @@ def main(base_ymd: str,
     :param bool posts_json_upload: posts.json 파일 GCS 업로드 여부
     :param str tweet_username: 조회하고 싶은 트위터 사용자 아이디
     :param list tweet_usernames: 조회하고 싶은 트위터 사용자 아이디 목록, tweet_username 값이 있으면 해당 값이 우선순위로 처리
+    :param str data_dir: 수집 파일을 쓸 폴더, None 이면 {프로젝트}/data
     """
     tweet_scraper = None
     
@@ -1076,7 +1107,7 @@ def main(base_ymd: str,
             sys.exit(1)  # 프로그램 종료
 
         # scraper 설정
-        tweet_scraper = TweetScraper()
+        tweet_scraper = TweetScraper(data_dir=data_dir)
         tweet_scraper.set_target_date_range(start_date, end_date)
         tweet_scraper.set_webdriver()
 

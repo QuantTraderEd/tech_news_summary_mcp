@@ -21,8 +21,13 @@ from src.services.tweet_scrapper_post import TweetScraper
 
 
 @pytest.fixture
-def scraper():
-    """Pytest fixture to create a TweetScraper instance with mocked dependencies."""
+def scraper(tmp_path, monkeypatch):
+    """
+    Pytest fixture to create a TweetScraper instance with mocked dependencies.
+    프로젝트 경로를 tmp_path 로 바꿔 기본 폴더({pjt_home_path}/data)가 실제 체크아웃의 data/ 를 가리키지 않게 한다
+    (scrape_user_post 가 수집을 시작할 때 그 폴더의 예전 {user}_posts.json 을 지우기 때문).
+    """
+    monkeypatch.setattr(tsp, "pjt_home_path", str(tmp_path))
     with patch('src.services.tweet_scrapper_post.ChromeDriverManager'), \
          patch('src.services.tweet_scrapper_post.webdriver.Chrome'):
         
@@ -89,7 +94,7 @@ def test_login_to_twitter_success(mock_sleep, scraper):
 
 @patch('src.services.tweet_scrapper_post.time.sleep')
 @patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
-def test_login_to_twitter_failure_on_timeout(mock_file_open, mock_sleep, scraper):
+def test_login_to_twitter_failure_on_timeout(mock_file_open, mock_sleep, scraper, tmp_path):
     """Test failed login due to a TimeoutException."""
     scraper.wait.until.side_effect = TimeoutException("Element not found.")
     scraper.driver.page_source = "<html>error page</html>"
@@ -98,14 +103,14 @@ def test_login_to_twitter_failure_on_timeout(mock_file_open, mock_sleep, scraper
     assert result is False
 
     # 오류 페이지 덤프는 목 처리된 open 으로만 기록되어야 한다 (실제 파일을 건드리지 않음).
-    expected_filepath = f"{pjt_home_path}/login_error_page.html"
+    expected_filepath = f"{tmp_path}/login_error_page.html"
     mock_file_open.assert_called_once_with(expected_filepath, "w", encoding="utf-8")
     mock_file_open().write.assert_called_once_with("<html>error page</html>")
 
 @patch('src.services.tweet_scrapper_post.time.sleep')
 @patch('src.services.tweet_scrapper_post.open', new_callable=mock_open)
 @patch('src.services.tweet_scrapper_post.json.dump')
-def test_scrape_user_post_with_date_filtering(mock_json_dump, mock_file_open, mock_sleep, scraper):
+def test_scrape_user_post_with_date_filtering(mock_json_dump, mock_file_open, mock_sleep, scraper, tmp_path):
     """Test successful scraping and that posts are filtered by date."""
     target_username = "testuser"
     
@@ -158,7 +163,7 @@ def test_scrape_user_post_with_date_filtering(mock_json_dump, mock_file_open, mo
     scraper.driver.get.assert_called_with(f"https://x.com/{target_username}")
     
     # Assert file was opened for writing
-    expected_filepath = f"{pjt_home_path}/data/{target_username}_posts.json"
+    expected_filepath = f"{tmp_path}/data/{target_username}_posts.json"
     mock_file_open.assert_called_once_with(expected_filepath, 'w', encoding='utf-8')
 
     # Assert json.dump was called with only the correctly filtered post data
@@ -504,6 +509,196 @@ def test_scrape_user_post_does_not_extract_images_for_out_of_range_post(
     saved = mock_json_dump.call_args.args[0]["data"]
     assert [p["id"] for p in saved] == ["2"]
     assert saved[0]["image_urls"] == ["dummy"]
+
+
+# ---------------------------------------------------------------------------
+# 작업 폴더(data_dir)와 예전 수집 파일 삭제
+# (수집을 시작할 때 그 계정의 예전 파일을 지우므로, 폴더에 {user}_posts.json 이 있으면 이번 실행이 쓴 것이다)
+# ---------------------------------------------------------------------------
+
+STALE_TEXT = '{"data": [{"id": "old"}]}'
+
+
+def put_stale_file(data_dir, user):
+    """예전 실행이 남긴 {user}_posts.json 을 만든다"""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / f"{user}_posts.json"
+    path.write_text(STALE_TEXT, encoding="utf-8")
+    return path
+
+
+def set_articles_by_user(scraper, articles_by_user):
+    """driver.get 으로 연 프로필의 계정에 맞는 article 목록을 돌려주게 한다 (없는 계정은 0건)"""
+    opened = []
+    scraper.driver.get.side_effect = opened.append
+
+    def find_elements(by, xpath):
+        if xpath != "//article[@data-testid='tweet']":
+            return []
+        return articles_by_user.get(opened[-1].rsplit("/", 1)[-1], [])
+    scraper.driver.find_elements.side_effect = find_elements
+    scraper.set_target_date_range(*IN_RANGE)
+
+
+def saved_ids(path) -> list:
+    return [post["id"] for post in json.loads(path.read_text(encoding="utf-8"))["data"]]
+
+
+def test_remove_stale_posts_file_deletes_only_that_user_file(tmp_path, caplog):
+    """그 계정의 파일만 지우고 INFO 한 줄과 True, 파일이 없으면 로그 없이 False 다."""
+    stale = put_stale_file(tmp_path, "testuser")
+    others = [put_stale_file(tmp_path, "testuser2"), tmp_path / "summarized_posts.json"]
+    others[1].write_text("[]", encoding="utf-8")
+
+    assert tsp.remove_stale_posts_file(str(tmp_path), "testuser") is True
+
+    assert not stale.exists()
+    assert all(path.exists() for path in others)
+    infos = messages(caplog, logging.INFO)
+    assert len(infos) == 1 and str(stale) in infos[0]
+
+    caplog.clear()
+    assert tsp.remove_stale_posts_file(str(tmp_path), "testuser") is False
+    assert tsp.remove_stale_posts_file(str(tmp_path / "no_such_dir"), "testuser") is False
+    assert caplog.records == []
+
+
+def test_remove_stale_posts_file_raises_when_file_cannot_be_deleted(tmp_path, monkeypatch):
+    """지우지 못하면 OSError 를 그대로 올린다 (예전 파일이 남은 채로 수집을 계속하지 않게)."""
+    stale = put_stale_file(tmp_path, "testuser")
+    monkeypatch.setattr(tsp.os, "remove", MagicMock(side_effect=PermissionError("read-only")))
+
+    with pytest.raises(PermissionError):
+        tsp.remove_stale_posts_file(str(tmp_path), "testuser")
+    assert stale.exists()
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_scrape_user_post_removes_stale_file_when_zero_posts(mock_sleep, scraper, tmp_path):
+    """글이 0건이면 예전 파일이 남지 않는다. 다른 계정의 파일은 그대로다."""
+    stale = put_stale_file(tmp_path / "data", "testuser")
+    other = put_stale_file(tmp_path / "data", "otheruser")
+    scraper.driver.find_elements.return_value = []
+
+    assert scraper.scrape_user_post("testuser") == 0
+
+    assert not stale.exists()
+    assert other.read_text(encoding="utf-8") == STALE_TEXT
+
+
+def test_scrape_user_post_removes_stale_file_even_when_scrape_raises(scraper, tmp_path):
+    """프로필 화면을 여는 첫 단계에서 예외가 나도 예전 파일은 이미 지워져 있고, 예외는 그대로 올라온다."""
+    stale = put_stale_file(tmp_path / "data", "testuser")
+    scraper.driver.get.side_effect = TimeoutException("profile timeout")
+
+    with pytest.raises(TimeoutException):
+        scraper.scrape_user_post("testuser")
+
+    assert not stale.exists()
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_zero_post_user_is_not_uploaded(mock_sleep, scraper, tmp_path, caplog):
+    """목록 모드: 예전 파일이 있어도 이번에 0건인 계정은 올리지 않고, 글이 있는 계정만 이번 내용으로 올린다."""
+    stale = put_stale_file(tmp_path / "data", "zerouser")
+    replaced = put_stale_file(tmp_path / "data", "testuser")
+    set_articles_by_user(scraper, {
+        "testuser": [make_scrape_article("testuser", 1, "2025-06-28T12:00:00.000Z", "new post")]})
+    uploaded = []
+
+    def fake_upload(path, date_str):
+        with open(path, "r", encoding="utf-8") as f:
+            uploaded.append((path, date_str, [post["id"] for post in json.load(f)["data"]]))
+        return 0
+
+    with patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs', side_effect=fake_upload):
+        total = scraper.scrape_target_users(["zerouser", "testuser"], "20250628", posts_json_upload=True)
+
+    assert total == 1
+    assert not stale.exists()
+    assert uploaded == [(str(replaced), "20250628", ["1"])]
+    assert "zerouser_posts.json 파일이 없습니다!" in messages(caplog, logging.WARNING)
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_user_with_undeletable_stale_file_fails_without_upload(mock_sleep, scraper, tmp_path, monkeypatch, caplog):
+    """예전 파일을 지우지 못한 계정은 실패로 세어 올리지 않고, 다음 계정은 계속 수집한다."""
+    stale = put_stale_file(tmp_path / "data", "lockeduser")
+    set_articles_by_user(scraper, {
+        user: [make_scrape_article(user, 1, "2025-06-28T12:00:00.000Z", "new post")] for user in ("lockeduser", "testuser")})
+    monkeypatch.setattr(tsp.os, "remove", MagicMock(side_effect=PermissionError("read-only")))
+
+    with patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs') as mock_upload:
+        assert scraper.scrape_target_users(["lockeduser", "testuser"], "20250628", posts_json_upload=True) == 1
+
+    assert stale.read_text(encoding="utf-8") == STALE_TEXT
+    mock_upload.assert_called_once_with(str(tmp_path / "data" / "testuser_posts.json"), date_str="20250628")
+    assert any("[lockeduser]" in m and "건너뜁니다" in m for m in messages(caplog, logging.ERROR))
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_scraper_uses_given_data_dir_for_write_upload_and_error_page(mock_sleep, scraper, tmp_path):
+    """data_dir 를 주면 예전 파일 삭제·글 파일·업로드 경로·로그인 실패 화면이 모두 그 폴더를 쓰고 기본 폴더는 건드리지 않는다."""
+    work_dir = tmp_path / "work"
+    default_file = put_stale_file(tmp_path / "data", "testuser")   # 기본 폴더({pjt_home_path}/data)의 파일
+    stale = put_stale_file(work_dir, "zerouser")
+    given = TweetScraper(data_dir=str(work_dir))
+    given.driver, given.wait = scraper.driver, scraper.wait
+    given.driver.page_source = "<html>logged out</html>"
+    set_articles_by_user(given, {
+        "testuser": [make_scrape_article("testuser", 1, "2025-06-28T12:00:00.000Z", "new post")]})
+
+    with patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs') as mock_upload:
+        assert given.scrape_target_users(["zerouser", "testuser"], "20250628", posts_json_upload=True) == 1
+    error_page = given.save_login_error_page()
+
+    assert not stale.exists()
+    assert saved_ids(work_dir / "testuser_posts.json") == ["1"]
+    mock_upload.assert_called_once_with(str(work_dir / "testuser_posts.json"), date_str="20250628")
+    assert os.path.dirname(error_page) == str(work_dir)
+    assert re.fullmatch(r"login_error_page_\d{6}\.html", os.path.basename(error_page))
+    assert os.listdir(tmp_path / "data") == [default_file.name]
+    assert default_file.read_text(encoding="utf-8") == STALE_TEXT
+
+
+@patch('src.services.tweet_scrapper_post.time.sleep')
+def test_scraper_default_data_dir_follows_pjt_home_path_at_call_time(mock_sleep, scraper, tmp_path, monkeypatch):
+    """data_dir 를 주지 않으면 객체를 만들 때가 아니라 부르는 시점의 {pjt_home_path}/data 를 쓴다."""
+    before = put_stale_file(tmp_path / "data", "zerouser")         # 만들 때의 {pjt_home_path}/data
+    new_home = tmp_path / "new_home"
+    stale = put_stale_file(new_home / "data", "zerouser")
+    monkeypatch.setattr(tsp, "pjt_home_path", str(new_home))       # scraper 를 만든 뒤에 바꾼다
+    scraper.driver.page_source = "<html>logged out</html>"
+    set_articles_by_user(scraper, {
+        "testuser": [make_scrape_article("testuser", 1, "2025-06-28T12:00:00.000Z", "new post")]})
+
+    with patch('src.services.tweet_scrapper_post.gcs_upload_json.upload_local_file_to_gcs') as mock_upload:
+        assert scraper.scrape_target_users(["zerouser", "testuser"], "20250628", posts_json_upload=True) == 1
+    error_page = scraper.save_login_error_page()
+
+    assert not stale.exists()
+    assert saved_ids(new_home / "data" / "testuser_posts.json") == ["1"]
+    mock_upload.assert_called_once_with(str(new_home / "data" / "testuser_posts.json"), date_str="20250628")
+    assert os.path.dirname(error_page) == str(new_home / "data")
+    assert os.listdir(tmp_path / "data") == [before.name]
+
+
+@pytest.mark.parametrize("target", [{"tweet_username": "u1"}, {"tweet_usernames": ["u1"]}])
+@pytest.mark.parametrize("data_dir", [None, "/fake/work_dir"])
+def test_main_passes_data_dir_to_scraper(main_env, target, data_dir):
+    """main(data_dir=) 는 단일·목록 모드 모두 그 폴더로 TweetScraper 를 만들고, 주지 않으면 None(기본 폴더)이다."""
+    seen = []
+
+    def fake_scrape(self, user):
+        seen.append((user, self.data_dir))
+        return 1
+
+    kwargs = {} if data_dir is None else {"data_dir": data_dir}
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=True), \
+         patch.object(tsp.TweetScraper, "scrape_user_post", autospec=True, side_effect=fake_scrape):
+        tsp.main(TODAY_YMD, **target, **kwargs)
+
+    assert seen == [("u1", data_dir)]
 
 
 # ---------------------------------------------------------------------------

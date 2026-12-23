@@ -310,6 +310,22 @@ def test_cookie_collector_passes_call_shapes_unchanged(args, kwargs, expected_ar
     mock_main.assert_called_once_with(*expected_args, **expected_kwargs)
 
 
+@pytest.mark.parametrize("args, kwargs, expected_args, expected_kwargs", [
+    ((BASE_YMD, True), {}, (BASE_YMD, True), {}),
+    ((BASE_YMD, True), {"data_dir": None}, (BASE_YMD, True), {}),
+    ((BASE_YMD, True), {"data_dir": "/fake/work"}, (BASE_YMD, True), {"data_dir": "/fake/work"}),
+    ((BASE_YMD, True), {"tweet_usernames": ["a"], "data_dir": "/fake/work"},
+     (BASE_YMD, True), {"tweet_usernames": ["a"], "data_dir": "/fake/work"}),
+    ((BASE_YMD, True, None), {"data_dir": "/fake/work"}, (BASE_YMD, True, None), {"data_dir": "/fake/work"}),
+])
+def test_cookie_collector_passes_data_dir_only_when_given(args, kwargs, expected_args, expected_kwargs):
+    """data_dir 는 None 이 아닐 때만 tweet_scrapper_post.main 에 넘긴다. 주지 않으면 지금의 인자 모양 그대로다."""
+    with patch("src.services.tweet_scrapper_post.main") as mock_main:
+        tc.CookieTweetCollector().collect(*args, **kwargs)
+
+    mock_main.assert_called_once_with(*expected_args, **expected_kwargs)
+
+
 def test_cookie_collector_propagates_system_exit():
     """tweet_scrapper_post.main 의 sys.exit(1) 은 그대로 올라간다 (지금 배치와 같이 요약을 하지 않고 끝남)."""
     with patch("src.services.tweet_scrapper_post.main", side_effect=SystemExit(1)):
@@ -511,11 +527,16 @@ def test_fallback_zero_post_user_writes_no_file_and_upload_needs_local_file(tmp_
     assert has_log(caplog, logging.WARNING, f"{USER2}_posts.json 파일이 없습니다!")
 
 
-def test_fallback_zero_post_user_uploads_stale_local_file_like_cookie_path(tmp_path, isolate):
-    """0건이라 이번에 쓰지 않았어도 예전 파일이 남아 있으면 올린다 (쿠키 경로 D-4 와 같은 동작. ROADMAP I1-2 는 범위 밖)."""
-    stale = data_path(tmp_path, USER2)
-    stale.parent.mkdir(parents=True)
-    stale.write_text('{"data": []}', encoding="utf-8")
+def put_stale_file(path):
+    """예전 실행이 남긴 {user}_posts.json 을 만든다"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"data": [{"id": "old"}]}', encoding="utf-8")
+    return path
+
+
+def test_fallback_zero_post_user_removes_stale_file_and_does_not_upload(tmp_path, isolate, caplog):
+    """0건 계정은 예전 파일이 남아 있어도 지우고 올리지 않는다. 업로드는 이번에 글이 있는 계정 1회뿐이다 (쿠키 경로와 같음)."""
+    stale = put_stale_file(data_path(tmp_path, USER2))
     client = FakeProfileClient({
         (USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]),
         (USER2, None): page([own(T(12, 12), user=USER2)]),
@@ -524,8 +545,60 @@ def test_fallback_zero_post_user_uploads_stale_local_file_like_cookie_path(tmp_p
 
     collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])
 
-    assert stale.read_text(encoding="utf-8") == '{"data": []}'
-    assert [c.args[0] for c in isolate.call_args_list] == [str(data_path(tmp_path)), str(stale)]
+    assert not stale.exists()
+    isolate.assert_called_once_with(str(data_path(tmp_path)), date_str=BASE_YMD)
+    assert has_log(caplog, logging.WARNING, f"{USER2}_posts.json 파일이 없습니다!")
+
+
+@pytest.mark.parametrize("first", [failed(), failed(sf.FETCH_NOT_FOUND, "HTTP 404"), RuntimeError("unexpected")])
+def test_fallback_failed_user_stale_file_is_removed(tmp_path, isolate, first):
+    """1쪽을 받지 못해 실패한 계정(요청 실패·예상 밖 예외)의 예전 파일도 남지 않고 올라가지 않는다."""
+    stale = put_stale_file(data_path(tmp_path))
+    client = FakeProfileClient({(USER, None): first})
+    collector, _ = make_collector(tmp_path, client)
+
+    with pytest.raises(SystemExit) as exc:
+        collector.collect(BASE_YMD, True, USER)
+
+    assert exc.value.code == 1
+    assert client.users() == [USER]
+    assert not stale.exists()
+    isolate.assert_not_called()
+
+
+def test_fallback_user_with_undeletable_stale_file_fails_without_request_or_upload(tmp_path, isolate, monkeypatch, caplog):
+    """예전 파일을 지우지 못한 계정은 요청 없이 실패로 세고 올리지 않는다. 다음 계정은 계속 처리한다."""
+    stale = put_stale_file(data_path(tmp_path))
+    client = FakeProfileClient({(USER2, None): page([own(T(12, 18, 4), user=USER2)], bottom=None)})
+    collector, _ = make_collector(tmp_path, client)
+    monkeypatch.setattr(tsp.os, "remove", MagicMock(side_effect=PermissionError("read-only")))
+
+    collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2])
+
+    assert client.users() == [USER2]
+    assert stale.exists()
+    isolate.assert_called_once_with(str(data_path(tmp_path, USER2)), date_str=BASE_YMD)
+    assert has_log(caplog, logging.WARNING, f"실패한 사용자: {USER})")
+
+
+def test_fallback_collect_data_dir_argument_overrides_constructor(tmp_path, isolate):
+    """collect(data_dir=) 가 생성자의 data_dir 보다 우선한다. 그 호출에만 적용되고, 주지 않은 다음 호출은 생성자의 폴더를 쓴다."""
+    work_dir = tmp_path / "work"
+    kept = put_stale_file(data_path(tmp_path, USER2))                  # 생성자 폴더의 파일은 건드리지 않는다
+    stale = put_stale_file(work_dir / f"{USER2}_posts.json")
+    pages = {(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]), (USER2, None): page([own(T(12, 12), user=USER2)])}
+    collector, _ = make_collector(tmp_path, FakeProfileClient(pages))
+
+    collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2], data_dir=str(work_dir))
+
+    assert os.listdir(work_dir) == [f"{USER}_posts.json"] and not stale.exists()
+    isolate.assert_called_once_with(str(work_dir / f"{USER}_posts.json"), date_str=BASE_YMD)
+    assert kept.exists() and not data_path(tmp_path).exists()
+
+    collector.collect(BASE_YMD, False, tweet_usernames=[USER, USER2])
+
+    assert read_ids(tmp_path) == [id_for(T(12, 18, 3))]
+    assert not kept.exists()
 
 
 def test_fallback_upload_exception_is_logged_and_batch_continues(tmp_path, isolate, caplog):
