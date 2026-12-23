@@ -1179,6 +1179,40 @@ def test_is_reusable_summary_false(summary):
     assert news_summarizer.is_reusable_summary(summary) is False
 
 
+# REFUSAL_SUMMARY_PATTERN 의 괄호 안 선택지마다 하나씩. 각 문장은 그 선택지가 빠지면 어느 갈래에도 걸리지 않는다
+@pytest.mark.parametrize("summary", [
+    "* 뉴스 내용이 입력되지 않았습니다.",
+    "* 뉴스 본문이 제공되지 않았습니다.",
+    "* 뉴스 원문이 제공되지 않았습니다.",
+    "* 해당 기사가 제공되지 않았습니다.",
+    "* 요약을 진행할 수 없습니다.",
+    "* 요약 작성할 수 없습니다.",
+    "* 요약을 제공할 수 없습니다.",
+    "* 요약 수행할 수 없습니다.",
+    "* 요약이 수행할 수 없는 상태입니다.",
+    "* 본문이 누락되었습니다.",
+    "* 원문이 누락되었습니다.",
+    "* 텍스트를 입력해 주시면 정리하겠습니다.",
+    "* 전문을 제공해주시면 정리하겠습니다.",
+    "* 전문을 공유해 주시면 정리하겠습니다.",
+], ids=["content_input", "body_provided", "original_provided", "article_provided",
+        "summary_proceed", "summary_write", "summary_offer", "summary_perform", "summary_subject_particle",
+        "body_missing", "original_missing", "please_input", "please_provide", "please_share"])
+def test_is_reusable_summary_false_for_each_refusal_alternative(summary):
+    """안내 문구 정규식의 선택지 하나가 빠지면 실패한다."""
+    assert news_summarizer.is_reusable_summary(summary) is False
+
+
+@pytest.mark.parametrize("summary", [
+    "* 요약 \udc00",
+    "* 첫 줄\n* 둘째 줄 \udfff 끝",
+    "* \ud800 요약",
+], ids=["lone_low_surrogate", "surrogate_on_second_line", "surrogate_after_bullet"])
+def test_is_reusable_summary_false_for_any_lone_surrogate(summary):
+    """상위·하위 서로게이트 어느 쪽이든, 요약 어느 위치에 있든 UTF-8 로 저장할 수 없어 재사용하지 않는다."""
+    assert news_summarizer.is_reusable_summary(summary) is False
+
+
 def test_build_reuse_summaries_prefers_earlier_list():
     """당일과 전일에 같은 URL 이 있으면 앞 목록(당일)의 요약을 쓰고, 한쪽에만 있는 URL 은 그대로 들어간다."""
     today = [{"url": "u1", "summary": "* 당일"}, {"url": "u2", "summary": "* 당일만"}]
