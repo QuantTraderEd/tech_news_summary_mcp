@@ -21,7 +21,7 @@
 - **작업 폴더**: 서버(`POST /execute-batch`)로 돌리는 트윗 배치(`tweet`, `tweet_2nd`, `tweet_rerun`, `tweet_single_user`, `tweet_daily_dup`)는 실행마다 새 임시 작업 폴더에 수집 파일과 결과 파일을 쓰고 끝나면 지웁니다. 그래서 결과가 `data/` 에 남지 않습니다.
   - 결과를 남기려면 환경 변수 `BATCH_WORK_DIR` 로 폴더를 지정합니다(예: `BATCH_WORK_DIR=data`. 상대 경로는 프로젝트 루트 기준). 이 값을 두면 겹쳐 도는 실행이 폴더를 같이 쓰게 되므로 로컬 확인용이며, 운영(Cloud Run)에는 두지 않습니다.
   - `tweet_scrapper_post.py`·`tweet_summarizer.py`·`tweet_daily_dup_check.py`·`send_mail_tweet.py` 를 직접 실행할 때와 `scripts/run_all_tweet_batch.sh` 는 `data/` 를 씁니다.
-  - 계정 수집을 시작할 때 작업 폴더에 있는 그 계정의 예전 수집 파일을 지웁니다. 그래서 글이 0건이거나 수집이 실패한 계정의 예전 파일은 GCS 에 올라가지 않고 요약되지도 않습니다(쿠키 경로·폴백 공통).
+  - 계정 수집을 시작할 때 작업 폴더에 있는 그 계정의 예전 수집 파일을 지웁니다. 그래서 수집을 시도했지만 글이 0건이거나 실패한 계정의 예전 파일은 GCS 에 올라가지 않고 요약되지도 않습니다(쿠키 경로·폴백 공통). 로그인 실패나 연속 실패로 수집이 중단되면 시도하지 않은 계정의 예전 파일은 폴더에 남습니다. 서버 배치는 임시 폴더라 남는 파일이 없고(`BATCH_WORK_DIR` 로 폴더를 지정했을 때는 예외), 수집이 중단되면 요약하지 않습니다. `data/` 를 쓰는 `scripts/run_all_tweet_batch.sh` 는 수집이나 요약이 실패하면 다음 단계를 돌리지 않고 멈춥니다.
   - 로그인 확인에 실패했을 때의 화면 소스(`login_error_page_*.html`)도 작업 폴더에 저장되어 임시 폴더와 함께 지워지므로, GCS `news_data/{base_ymd}/` 에 올라간 사본을 봅니다.
 - **자동 번역 게시글의 원문**: 로그인한 화면은 외국어 게시글을 X 의 자동 번역문으로 보여 주므로, 사용자가 직접 확인해 지정한 일본어 계정(`SHOW_ORIGINAL_USERNAMES`: `semi_journal_jp`, `mems6934`)의 게시글은 "Show original" 버튼을 눌러 원문으로 바꾼 뒤 `text` 를 읽습니다(긴 글을 새 탭에서 읽을 때도 같음). 버튼을 눌러도 번역 상태가 남으면 그 글은 저장하지 않고 `[원문 보기 실패]` ERROR 로그를 남깁니다(다음 스크롤·다음 실행에서 다시 읽음). 저장할 본문을 읽은 화면(긴 글은 새 탭의 상세 화면)에서 "Show original"·"Show translation" 버튼을 하나도 찾지 못하면 그 글은 그대로 저장하되, 화면 언어나 버튼 문구가 바뀌어 번역문이 저장됐을 수 있으므로 게시글 url 과 본문 `lang` 값이 든 `[번역 버튼 없음]` WARNING 로그를 글마다 한 번 남깁니다. 다른 계정은 화면에 보이는 본문을 그대로 저장합니다. 과거 일자 범위 수집(아래)에도 같이 적용됩니다.
 - **번역/요약**: 수집한 게시글을 Gemini API로 번역·요약합니다.
@@ -30,14 +30,14 @@
   - 사용자 한 명을 처리할 때마다 당일 누적 파일을 GCS에 저장하므로, 중간에 끊겨도 그때까지의 요약이 남고 다음 실행이 나머지만 요약합니다.
   - 당일 누적 파일은 조건부로 저장합니다. 같은 일자를 처리하는 다른 실행이 먼저 파일을 바꿨으면 다시 읽어 합친 뒤 올립니다(모두 3번 시도하고, 그래도 충돌하면 배치를 중단합니다).
   - 전일 누적 파일에 있는 게시글에는 `summarized_posts.json`에서 `[중복]` 태그를 붙입니다.
-  - `summarized_posts.json` 은 그 실행이 처리한 게시글만 담는 메일용 산출물입니다. 작업 폴더에만 쓰고 GCS 에 올리지 않습니다. GCS 일자 폴더에는 이 변경이 배포되기 전에 올라간 파일만 남아 있으며 지우지 않습니다. GCS 에서 게시글을 읽을 때는 `summarized_posts_agg.json` 을 씁니다.
+  - `summarized_posts.json` 은 메일용 산출물입니다. 요약기(`tweet_summarizer.py`)가 쓴 파일에는 그 실행이 처리한 게시글만 들어 있습니다. 서버에서 메일을 보내는 `tweet_daily_dup` 배치는 중복 체크(`tweet_daily_dup_check.py`)가 기준 일자의 누적 파일로 이 파일을 새로 만듭니다. `default` 모드는 기준 일자 누적 파일의 게시글을 모두 넣고 전일 누적 파일에도 있는 게시글에 `[중복]` 태그를 붙이며, `mix` 모드는 기준 일자와 다음 일자의 누적 파일을 합쳐(같은 URL 은 기준 일자 것만) 작성 일자(UTC)가 기준 일자인 게시글만 넣고 태그는 붙이지 않습니다. 어느 쪽이든 작업 폴더에만 쓰고 GCS 에 올리지 않습니다. GCS 일자 폴더에는 이 변경이 배포되기 전에 올라간 파일만 남아 있으며 지우지 않습니다. GCS 에서 게시글을 읽을 때는 `summarized_posts_agg.json` 을 씁니다.
 
 ### 폴백 수집기 (`TWEET_COLLECTOR=fxtwitter`)
 쿠키 경로가 막혔을 때(쿠키 만료·계정 제한 등) 환경 변수 하나로 일일 트윗 배치(`tweet`, `tweet_2nd`, `tweet_single_user`)의 수집기를 로그인 없는 FxTwitter 계정 글 목록(`https://api.fxtwitter.com/2/profile/<계정>/statuses?with_replies=1`)으로 바꿉니다. 코드: `src/services/tweet_collector.py`, 개발 계획서: `doc/plans/DEV_PLAN_TWEET_NOLOGIN_COLLECT_20261219.md` (3.4절)
 
 | `TWEET_COLLECTOR` | 수집기 |
 |---|---|
-| 없음·빈 값·`cookie` | 쿠키 로그인 타임라인 수집(기본값). 지금과 같이 쿠키 파일을 내려받은 뒤 `tweet_scrapper_post.main` 을 같은 인자로 부르고, 로그도 같습니다. |
+| 없음·빈 값·`cookie` | 쿠키 로그인 타임라인 수집(기본값). 지금과 같이 쿠키 파일을 내려받은 뒤 `tweet_scrapper_post.main` 을 부릅니다. 서버 배치는 기존 인자에 작업 폴더(`data_dir`)를 더해 부르고, 로그는 같습니다. |
 | `fxtwitter` | 폴백. 쿠키 파일을 내려받지 않고 TweetScraper·브라우저·`config.json` 을 쓰지 않습니다. 배치를 시작할 때 `[폴백 수집기]` WARNING 을 남깁니다. |
 | 그 밖의 값 | `[수집기 설정 오류]` ERROR 를 남기고 기본 수집기(`cookie`)로 수집합니다(설정 오타로 배치가 멈추지 않게). |
 
@@ -52,7 +52,7 @@
   gcloud run services update tech-news-summarize --region=asia-northeast3 --remove-env-vars TWEET_COLLECTOR              # 되돌리기 (쿠키 경로)
   ```
   `cloudbuild.yml` 의 배포 단계는 환경 변수를 지정하지 않으므로, 서비스에 설정한 값은 다음 배포에도 남는 것으로 봅니다(추정). 쿠키 경로로 돌아갈 때는 꼭 되돌립니다.
-- **로컬 확인** (실제 FxTwitter 요청을 하므로 사용자 승인 뒤 실행. GCS 에 올리지 않고, `--data-dir` 에 프로젝트 `data/` 자체는 쓸 수 없음): 전환 전에 2~3개 계정을 돌려 같은 시간대의 GCS 일일 파일과 url 을 비교합니다. 종료 코드는 정상 0, 수집 실패 1, 인자 오류 2 입니다.
+- **로컬 확인** (실제 FxTwitter 요청을 하므로 사용자 승인 뒤 실행. GCS 에 올리지 않고, `--data-dir` 에 프로젝트 `data/` 자체는 쓸 수 없음): 전환 전에 2~3개 계정을 돌려 같은 시간대의 GCS 일일 파일과 url 을 비교합니다. 종료 코드는 정상 0, 수집 실패 1, 인자 오류 2 입니다. 일일 배치와 달리 `--data-dir` 에 이미 있는 `{user}_posts.json` 을 지우지 않고 글이 1건 이상일 때만 덮어쓰므로, 0건이거나 실패한 계정은 예전 파일이 그대로 남습니다.
   ```bash
   .venv/bin/python src/services/tweet_collector.py --base-ymd 20261219 --usernames semi_journal_jp,mems6934 --data-dir data/tweet_collector_check/20261219
   .venv/bin/python src/services/tweet_collector.py --base-ymd 20261219 --user-list 2nd --data-dir data/tweet_collector_check/20261219_2nd

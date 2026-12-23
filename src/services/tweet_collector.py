@@ -3,7 +3,8 @@
 
 일일 배치(src/main.py 의 run_tweet_batch, run_tweet_2nd_batch, run_tweet_single_user_batch)는 select_collector() 로
 수집기를 고른 뒤 collect() 를 부릅니다. 환경 변수 TWEET_COLLECTOR 는 import 할 때가 아니라 select_collector() 를 부를 때 읽습니다.
-  - 없음·빈 값·cookie : 쿠키 로그인 타임라인 수집 (tweet_scrapper_post.main 을 지금과 같은 인자 모양으로 부름. 기본값, 로그 없음)
+  - 없음·빈 값·cookie : 쿠키 로그인 타임라인 수집 (tweet_scrapper_post.main 을 받은 인자 모양 그대로 부름. 서버 배치는 작업 폴더를
+                        data_dir= 로 더해 부름. 기본값, 로그 없음)
   - fxtwitter         : FxTwitter 계정 글 목록 폴백 (로그인·쿠키·브라우저 없음. 쿠키 파일도 내려받지 않음)
   - 그 밖의 값        : [수집기 설정 오류] ERROR 로그를 남기고 기본 수집기(cookie)로 수집 (설정 오타로 배치가 멈추지 않게)
   앞뒤 공백과 대소문자는 무시합니다. 쿠키 실패 때 자동으로 폴백으로 바꾸지 않습니다(쿠키 문제가 가려지지 않게 수동 전환만).
@@ -29,10 +30,11 @@
     글 처리 중 예외가 난 글(processing_errors), 같은 글 id 가 내용이 다르게 두 번 나온 글(duplicate_conflicts)은
     그 글만 건너뛰고 WARNING 에 건수와 사유를 남깁니다(일일 수집의 POST_STATUS_ERROR 와 같은 취급. 로그에 글 본문은 넣지 않음).
     사진·동영상만 있어 본문이 빈 글은 건너뜁니다(POST_STATUS_NO_TEXT 와 같음).
-  - 저장·업로드·실패 판정은 쿠키 경로와 같습니다: data/{user}_posts.json ({"data": [...]}, ensure_ascii=False, indent=4,
+  - 저장·업로드·실패 판정은 쿠키 경로와 같습니다: 작업 폴더의 {user}_posts.json ({"data": [...]}, ensure_ascii=False, indent=4,
     작성 시각 늦은 글부터, 글이 있을 때만 씀), posts_json_upload 이면 성공한 계정의 로컬 파일을 GCS 에 올림.
+    작업 폴더는 collect(data_dir=) 로 받은 폴더이고(서버 배치는 실행마다 새 임시 폴더를 넘김), 주지 않으면 {프로젝트}/data 입니다.
     계정 하나의 수집을 시작하기 직전에 그 계정의 예전 파일을 지우므로(tweet_scrapper_post.remove_stale_posts_file),
-    0건이거나 실패한 계정은 파일이 남지 않고 올라가지도 않습니다. 폴더는 collect(data_dir=) 로 바꿀 수 있습니다.
+    0건이거나 실패한 계정은 파일이 남지 않고 올라가지도 않습니다(로컬 확인 CLI 는 지우지 않음. 아래).
     계정 실패 3명 연속·전원 실패·2명 이상인데 합계 0건이면 SystemExit(1), 단일 계정 모드는 실패면 SystemExit(1)(0건은 정상).
     계정 하나의 처리에서 난 예상 밖 예외는 그 계정의 실패로 세고 다음 계정으로 갑니다. 예전 파일을 지우지 못했거나 파일을
     쓰지 못한 계정도 실패로 셉니다(예전 파일을 이번 결과처럼 올리지 않게).
@@ -43,6 +45,8 @@
 로컬 확인 (실제 FxTwitter 요청을 하므로 사용자 승인 뒤 운영 절차에서만 실행. GCS 에 올리지 않음)
   .venv/bin/python src/services/tweet_collector.py --base-ymd <yyyymmdd> (--usernames a,b | --user-list 1st|2nd) --data-dir <폴더>
   --data-dir 는 필수이고 프로젝트의 data/ 자체는 쓸 수 없습니다(일일 배치 파일을 덮어쓰지 않게). 종료 코드: 정상 0, 수집 실패 1, 인자 오류 2.
+  일일 배치와 달리 --data-dir 에 이미 있는 {user}_posts.json 을 지우지 않고(remove_stale_files=False), 글이 1건 이상일 때만
+  덮어씁니다. 0건이거나 실패한 계정은 기존 파일이 그대로 남습니다.
 """
 import os
 import sys
@@ -122,7 +126,8 @@ class TweetCollector:
       입력: tweet_scrapper_post.main 과 같은 의미 (기준 일자 UTC yyyymmdd, GCS 업로드 여부, 단일 계정, 계정 목록,
             수집 파일을 쓸 폴더. None 이면 수집기의 기본 폴더 {프로젝트}/data)
       산출: 계정마다 {data_dir}/{user}_posts.json ({"data": [{url,id,created_at,text,image_urls}]}, 글이 있을 때만 씀.
-            수집을 시작할 때 예전 파일을 지우므로 파일이 있으면 이번 실행이 쓴 것),
+            수집을 시작할 때 예전 파일을 지우므로 파일이 있으면 이번 실행이 쓴 것.
+            FxProfileTweetCollector(remove_stale_files=False) 만 예외),
             posts_json_upload 이면 gs://gcs-private-pjt-data/news_data/{base_ymd}/{user}_posts.json 업로드
       실패: 배치를 멈춰야 하는 실패는 SystemExit(1) (tweet_scrapper_post.main 과 같음)
     name: 수집기 이름 (TWEET_COLLECTOR 값), needs_cookies: 수집 전에 쿠키 파일을 내려받아야 하는지
@@ -185,21 +190,28 @@ class FxProfileTweetCollector(TweetCollector):
     :param max_pages: 계정 하나에 받는 최대 쪽 수 (1 이상)
     :param include_self_replies: 자기 글에 단 답글(스레드 이어 쓰기)을 본인 글과 같이 넣을지 (bool, 기본 True: 쿠키 경로와 같은
                                  글 집합). False 면 예전처럼 자기 답글도 뺀다
+    :param remove_stale_files: 계정 수집을 시작하기 직전에 그 계정의 예전 {user}_posts.json 을 지울지 (bool, 기본 True: 일일 배치).
+                               False 면 기존 파일을 지우지 않고 글이 1건 이상일 때만 덮어쓴다. 0건·실패 계정의 예전 파일이
+                               남으므로 GCS 에 올리지 않는 확인용(로컬 확인 CLI)으로만 쓴다
     """
     name = COLLECTOR_FXTWITTER
     needs_cookies = False
 
     def __init__(self, client_factory=None, data_dir: str = None, now=None,
-                 max_pages: int = FALLBACK_MAX_PAGES_PER_USER, include_self_replies: bool = True):
+                 max_pages: int = FALLBACK_MAX_PAGES_PER_USER, include_self_replies: bool = True,
+                 remove_stale_files: bool = True):
         if not isinstance(max_pages, int) or isinstance(max_pages, bool) or max_pages < 1:
             raise ValueError(f"max_pages 는 1 이상의 정수여야 합니다: {max_pages}")
         if not isinstance(include_self_replies, bool):
             raise ValueError(f"include_self_replies 는 True 또는 False 여야 합니다: {include_self_replies!r}")
+        if not isinstance(remove_stale_files, bool):
+            raise ValueError(f"remove_stale_files 는 True 또는 False 여야 합니다: {remove_stale_files!r}")
         self.client_factory = client_factory or _default_client_factory
         self.data_dir = data_dir or os.path.join(pjt_home_path, "data")
         self.now = now or (lambda: dt.datetime.now(dt.timezone.utc))
         self.max_pages = max_pages
         self.include_self_replies = include_self_replies
+        self.remove_stale_files = remove_stale_files
 
     def collect(self, base_ymd: str, posts_json_upload: bool = False, tweet_username: str = None,
                 tweet_usernames: list = None, data_dir: str = None):
@@ -248,8 +260,9 @@ class FxProfileTweetCollector(TweetCollector):
             logger.info("-" * 40)
             logger.info(f"{FALLBACK_TAG} [{user}] 님의 계정 글 목록을 받습니다...")
             try:
-                # 0건이거나 실패해도 예전 파일이 이번 결과처럼 올라가지 않게 먼저 지운다 (지우지 못하면 이 계정은 실패)
-                tweet_scrapper_post.remove_stale_posts_file(data_dir, user)
+                if self.remove_stale_files:
+                    # 0건이거나 실패해도 예전 파일이 이번 결과처럼 올라가지 않게 먼저 지운다 (지우지 못하면 이 계정은 실패)
+                    tweet_scrapper_post.remove_stale_posts_file(data_dir, user)
                 result = collect_user_recent(client, user, start, end, self.max_pages,
                                              include_self_replies=self.include_self_replies)
                 if result.ok:
@@ -648,13 +661,15 @@ def build_parser() -> argparse.ArgumentParser:
     users.add_argument("--user-list", choices=("1st", "2nd"),
                        help="1st: TARGET_USERNAMES, 2nd: TARGET_USERNAMES_2ND")
     parser.add_argument("--data-dir", required=True,
-                        help="{user}_posts.json 을 쓸 폴더 (프로젝트 data/ 자체는 쓸 수 없음)")
+                        help="{user}_posts.json 을 쓸 폴더 (프로젝트 data/ 자체는 쓸 수 없음). 이미 있는 {user}_posts.json 은 "
+                             "지우지 않고, 글이 1건 이상일 때만 덮어씀")
     return parser
 
 
 def main(argv=None, client_factory=None, now=None) -> int:
     """
     로컬 확인 CLI. 폴백 수집기만 돌리고 GCS 에 올리지 않는다(posts_json_upload=False 고정).
+    --data-dir 의 기존 {user}_posts.json 은 지우지 않고(remove_stale_files=False), 글이 1건 이상일 때만 덮어쓴다.
     :return: 종료 코드 (정상 0, 수집 실패 1). 인자 오류는 parser.error 로 SystemExit(2)
     """
     from src.services.tweet_scrapper_history import USERNAME_PATTERN   # 폴백에서만 불러온다 (_load_fx 설명 참고)
@@ -682,7 +697,7 @@ def main(argv=None, client_factory=None, now=None) -> int:
         parser.error("--data-dir 에 프로젝트 data/ 를 쓸 수 없습니다 (일일 배치 파일을 덮어쓰지 않게). 다른 폴더를 주세요.")
 
     logger.info(f"{FALLBACK_TAG} 로컬 확인 실행: GCS 에 올리지 않습니다 (posts_json_upload=False). 저장 폴더 {data_dir}")
-    collector = FxProfileTweetCollector(client_factory=client_factory, data_dir=data_dir, now=now)
+    collector = FxProfileTweetCollector(client_factory=client_factory, data_dir=data_dir, now=now, remove_stale_files=False)
     try:
         collector.collect(args.base_ymd, posts_json_upload=False, tweet_usernames=users)
     except SystemExit as e:

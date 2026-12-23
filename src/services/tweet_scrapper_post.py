@@ -510,7 +510,8 @@ class TweetScraper:
             return None
 
         self.login_error_page_path = error_page_filename
-        logger.error(f"현재 페이지 소스를 '{error_page_filename}' 파일로 저장했습니다. 파일을 열어 문제를 확인하세요.")
+        logger.error(f"현재 페이지 소스를 '{error_page_filename}' 파일로 저장했습니다. 파일을 열어 문제를 확인하세요. "
+                     "(서버 배치의 작업 폴더는 배치가 끝나면 지워지므로 GCS 일자 폴더에 올라간 사본을 확인하세요.)")
         return error_page_filename
 
     def upload_login_error_page_to_gcs(self, base_ymd: str):
@@ -532,7 +533,7 @@ class TweetScraper:
         """
         쿠키 파일(tweet_cookies.json)의 쿠키를 브라우저에 적용해 X(트위터)에 로그인하고 로그인 상태를 확인합니다.
         - 쿠키 파일이 없거나 형식이 잘못됐으면 ENFORCE_LOGIN_CHECK 값과 무관하게 False 를 반환합니다.
-        - 로그인 확인에 실패하면 화면 소스를 data/ 아래에 저장하고,
+        - 로그인 확인에 실패하면 화면 소스를 작업 폴더(기본 data/)에 저장하고,
           ENFORCE_LOGIN_CHECK 가 True(강제 모드)이면 False, False(관찰 모드)이면 True 를 반환합니다.
         - False 를 반환할 때는 '[쿠키 로그인 실패] 쿠키 로그인에 실패해' 로 시작하는 CRITICAL 로그를 남깁니다.
         :return: 수집을 계속해도 되면 True, 중단해야 하면 False

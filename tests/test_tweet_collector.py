@@ -1865,3 +1865,94 @@ def test_fallback_default_data_dir_is_module_project_data(tmp_path, monkeypatch,
     assert not stale.exists()
     assert os.listdir(tmp_path / "data") == [f"{USER}_posts.json"]
     isolate.assert_called_once_with(str(data_path(tmp_path)), date_str=BASE_YMD)
+
+
+# ================================================================== 예전 파일을 지우지 않는 설정 (remove_stale_files, 로컬 확인 CLI)
+
+USER3 = "third_user"
+
+
+def test_cli_keeps_existing_files_and_overwrites_only_accounts_with_posts(tmp_path, isolate):
+    """로컬 확인 CLI 는 --data-dir 의 기존 파일을 지우지 않는다: 0건·요청 실패 계정은 내용까지 그대로, 글이 있는 계정만 덮어쓴다."""
+    out = tmp_path / "out"
+    files = {user: put_stale_file(out / f"{user}_posts.json") for user in (USER, USER2, USER3)}
+    before = {user: path.read_bytes() for user, path in files.items()}
+    seen = []
+
+    class CheckingClient(FakeProfileClient):
+        def fetch_page(self, handle, cursor=None):
+            seen.append((handle, files[handle].exists()))
+            return super().fetch_page(handle, cursor)
+
+    client = CheckingClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]),
+                             (USER2, None): page([own(T(12, 16), user=USER2)]),      # 구간 안 글 없음
+                             (USER3, None): failed()})
+
+    code = tc.main(["--base-ymd", BASE_YMD, "--usernames", f"{USER},{USER2},{USER3}", "--data-dir", str(out)],
+                   client_factory=lambda: client, now=lambda: NOW)
+
+    assert code == 0
+    assert seen == [(USER, True), (USER2, True), (USER3, True)]            # 요청을 보내는 시점에도 지워져 있지 않다
+    assert [post["id"] for post in json.loads(files[USER].read_text(encoding="utf-8"))["data"]] == [id_for(T(12, 18, 3))]
+    assert {user: files[user].read_bytes() for user in (USER2, USER3)} == {user: before[user] for user in (USER2, USER3)}
+    isolate.assert_not_called()
+
+
+@pytest.mark.parametrize("make_result", [lambda user: failed(), lambda user: page([own(T(12, 16), user=user)])],
+                         ids=["all_failed", "all_zero_posts"])
+def test_cli_keeps_existing_files_when_collection_ends_with_failure(tmp_path, isolate, make_result):
+    """전원 실패·합계 0건으로 종료 코드 1 이 되어도 --data-dir 의 기존 파일은 그대로 남는다."""
+    out = tmp_path / "out"
+    files = [put_stale_file(out / f"{user}_posts.json") for user in (USER, USER2)]
+    before = [path.read_bytes() for path in files]
+    client = FakeProfileClient({(user, None): make_result(user) for user in (USER, USER2)})
+
+    code = tc.main(["--base-ymd", BASE_YMD, "--usernames", f"{USER},{USER2}", "--data-dir", str(out)],
+                   client_factory=lambda: client, now=lambda: NOW)
+
+    assert code == 1
+    assert client.users() == [USER, USER2]
+    assert [path.read_bytes() for path in files] == before
+    isolate.assert_not_called()
+
+
+def test_fallback_remove_stale_files_false_keeps_files_in_collect_data_dir(tmp_path, isolate):
+    """remove_stale_files=False 면 collect(data_dir=) 로 준 폴더에서도 0건·실패 계정의 기존 파일을 지우지 않는다."""
+    work_dir = tmp_path / "work"
+    files = [put_stale_file(work_dir / f"{user}_posts.json") for user in (USER2, USER3)]
+    before = [path.read_bytes() for path in files]
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]),
+                                (USER2, None): page([own(T(12, 16), user=USER2)]),
+                                (USER3, None): failed()})
+    collector, _ = make_collector(tmp_path, client, remove_stale_files=False)
+
+    collector.collect(BASE_YMD, False, tweet_usernames=[USER, USER2, USER3], data_dir=str(work_dir))
+
+    assert [path.read_bytes() for path in files] == before
+    assert sorted(os.listdir(work_dir)) == sorted(f"{user}_posts.json" for user in (USER, USER2, USER3))
+    assert not (tmp_path / "data").exists()
+
+
+def test_select_collector_fallback_removes_stale_files_by_default(tmp_path, isolate, monkeypatch):
+    """일일 배치가 쓰는 select_collector() 의 폴백 수집기는 0건·실패 계정의 예전 파일을 지우고 올리지 않는다 (기본값 고정)."""
+    work_dir = tmp_path / "work"
+    for user in (USER2, USER3):
+        put_stale_file(work_dir / f"{user}_posts.json")
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3)), own(T(12, 10))]),
+                                (USER2, None): page([own(T(12, 16), user=USER2)]),
+                                (USER3, None): failed()})
+    monkeypatch.setattr(sf, "FxProfileClient", lambda: client)
+    collector = tc.select_collector({tc.TWEET_COLLECTOR_ENV: "fxtwitter"})
+    collector.now = lambda: NOW
+
+    collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2, USER3], data_dir=str(work_dir))
+
+    assert collector.remove_stale_files is True
+    assert os.listdir(work_dir) == [f"{USER}_posts.json"]
+    isolate.assert_called_once_with(str(work_dir / f"{USER}_posts.json"), date_str=BASE_YMD)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false"])
+def test_fallback_constructor_rejects_non_bool_remove_stale_files(value):
+    with pytest.raises(ValueError, match="remove_stale_files"):
+        tc.FxProfileTweetCollector(remove_stale_files=value)
