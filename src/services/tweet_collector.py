@@ -32,7 +32,8 @@
     사진·동영상만 있어 본문이 빈 글은 건너뜁니다(POST_STATUS_NO_TEXT 와 같음).
   - 저장·업로드·실패 판정은 쿠키 경로와 같습니다: 작업 폴더의 {user}_posts.json ({"data": [...]}, ensure_ascii=False, indent=4,
     작성 시각 늦은 글부터, 글이 있을 때만 씀), posts_json_upload 이면 성공한 계정의 로컬 파일을 GCS 에 올림.
-    작업 폴더는 collect(data_dir=) 로 받은 폴더이고(서버 배치는 실행마다 새 임시 폴더를 넘김), 주지 않으면 {프로젝트}/data 입니다.
+    작업 폴더는 collect(data_dir=) 로 받은 폴더이고(서버 배치는 실행마다 새 임시 폴더를 넘김), 주지 않으면 생성자의 data_dir,
+    그것도 없으면 {프로젝트}/data 입니다.
     계정 하나의 수집을 시작하기 직전에 그 계정의 예전 파일을 지우므로(tweet_scrapper_post.remove_stale_posts_file),
     0건이거나 실패한 계정은 파일이 남지 않고 올라가지도 않습니다(로컬 확인 CLI 는 지우지 않음. 아래).
     계정 실패 3명 연속·전원 실패·2명 이상인데 합계 0건이면 SystemExit(1), 단일 계정 모드는 실패면 SystemExit(1)(0건은 정상).
