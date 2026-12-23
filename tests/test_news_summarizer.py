@@ -580,7 +580,7 @@ def _article(title, url, content="본문", published_date="2025-06-28"):
 
 class FakeReuseSource:
     """
-    gcs_download_json.download_gcs_to_local 대역. 운영 코드가 부르는 형태(키워드 인자 3개)로만 받고, 받은 인자를 calls 에 남긴다.
+    gcs_download_json.download_gcs_to_local 대역. 운영 코드가 부르는 형태(키워드 인자 4개)로만 받고, 받은 인자를 calls 에 남긴다.
     sources[일자] 에 넣은 값에 따라 동작한다. 넣지 않은 일자는 1(GCS 에 파일 없음)을 돌려준다.
       - 목록·dict: local_file_path/file_name 에 JSON 으로 쓰고 0 / bytes: 그대로 쓰고 0
       - int: 파일을 쓰지 않고 그 값을 돌려준다 / 예외: 그 예외를 던진다
@@ -590,8 +590,9 @@ class FakeReuseSource:
         self.sources = {}
         self.calls = []
 
-    def download(self, *, file_name, date_str, local_file_path):
-        self.calls.append({"file_name": file_name, "date_str": date_str, "local_file_path": local_file_path})
+    def download(self, *, file_name, date_str, local_file_path, missing_ok):
+        self.calls.append({"file_name": file_name, "date_str": date_str, "local_file_path": local_file_path,
+                           "missing_ok": missing_ok})
         value = self.sources.get(date_str, 1)
         if isinstance(value, Exception):
             raise value
@@ -1464,6 +1465,8 @@ def test_load_reuse_summaries_downloads_today_then_yesterday_to_temp_dir(reuse_s
 
     assert [(call["file_name"], call["date_str"]) for call in reuse_source.calls] == [
         ("summarized_news.json", "20261224"), ("summarized_news.json", "20261223")]
+    # 파일이 없는 것이 정상이므로(당일 첫 실행) 내려받기 쪽에서 ERROR 를 남기지 않게 부른다
+    assert all(call["missing_ok"] is True for call in reuse_source.calls)
     data_dir = os.path.join(news_summarizer.pjt_home_path, "data")
     for call in reuse_source.calls:
         assert os.path.realpath(call["local_file_path"]) != os.path.realpath(data_dir)

@@ -310,7 +310,8 @@ def load_summarized_news(date_str: str) -> list:
         with tempfile.TemporaryDirectory() as temp_dir:
             ret = gcs_download_json.download_gcs_to_local(file_name=file_name,
                                                           date_str=date_str,
-                                                          local_file_path=temp_dir)
+                                                          local_file_path=temp_dir,
+                                                          missing_ok=True)
             if ret == 1:
                 logger.info(f"재사용 원본 {date_str}/{file_name} 이 없습니다.")
                 return []
