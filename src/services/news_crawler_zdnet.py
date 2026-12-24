@@ -41,6 +41,11 @@ REQUEST_TIMEOUT_SEC = news_crawler_common.REQUEST_TIMEOUT_SEC
 MAX_REQUEST_ATTEMPTS = news_crawler_common.MAX_REQUEST_ATTEMPTS
 RETRY_BACKOFF_SEC = news_crawler_common.RETRY_BACKOFF_SEC
 
+# 목록을 읽는 최대 쪽수
+ZDNET_MAX_PAGES = 8
+# 목록 쪽 요청이 이만큼 이어서 실패하면 목록 읽기를 멈춘다.
+MAX_CONSECUTIVE_PAGE_FAILURES = 2
+
 class NewsCrawler_ZDNet:
     """
     지정된 뉴스 웹사이트에서 기사를 크롤링하는 클래스.
@@ -52,6 +57,7 @@ class NewsCrawler_ZDNet:
         # 랜덤 User-Agent 생성 (데스크톱만)
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
+        self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
         
         self.end_date = dt.datetime.now(kst_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
@@ -110,35 +116,36 @@ class NewsCrawler_ZDNet:
             logger.error(f"Failed to parse article_link: '{article_link}' ....")
             return PARSE_FAILED_DATETIME  # 파싱 실패 시 매우 오래된 날짜 반환하여 필터링되도록 함
 
-    def fetch_articles(self) -> List[Dict[str, str]]:
+    def _page_url(self, page: int) -> str:
         """
-        뉴스 목록 페이지에서 기사 제목, URL, 날짜를 가져와 설정된 일자 (디폴트 최근 3일) 이내 뉴스만 필터링합니다.
-        ZDNet Korea의 HTML 구조에 맞춰져 있습니다.
+        목록의 쪽 주소를 만듭니다. 1쪽은 base_url 그대로이고,
+        2쪽부터는 주소의 page=숫자 를 바꾸거나 없으면 &page=<쪽> 을 붙입니다.
         """
-        news_list = []
-        
-        str_start_date = self.start_date.strftime('%Y-%m-%d')
-        str_end_date = self.end_date.strftime('%Y-%m-%d')
-        
-        logger.info(f"Fetching articles from {self.base_url} published from {str_start_date} to {str_end_date}")
+        if page == 1:
+            return self.base_url
+        url, replaced = re.subn(r'([?&]page=)\d+', rf'\g<1>{page}', self.base_url)
+        return url if replaced else f"{self.base_url}&page={page}"
 
-        try:
-            response = self._get_with_retry(self.base_url)
-        except requests.exceptions.RequestException as e:
-            # 재시도 후에도 목록 페이지를 못 가져오면 배치를 종료하지 않고 이 섹션을 건너뛴다.
-            logger.error(f"Skipping {self.base_url}: failed to fetch article list ({e})")
-            return news_list
-        soup = BeautifulSoup(response.text, 'html.parser')
+    def _extract_articles_from_page(self, soup, page: int) -> List[Dict[str, str]]:
+        """
+        목록 화면에서 수집 기간(start_date ~ end_date) 안의 기사를 뽑습니다.
+        sub_news·top_news 는 모바일 화면에만 있는 영역이고 1쪽에서만 읽습니다.
+        """
+        page_articles = []
 
-        # ZDNet 뉴스 목록 컨테이너 (예시 CSS 선택자, 실제 웹사이트 검사 필요)
-        top_news = soup.find_all('div', class_='top_news')
-        sub_news = soup.find_all('div', class_='sub_news')
+        # ZDNet 뉴스 목록 컨테이너
         news_posts = soup.find_all('div', class_='newsPost')
+        sub_news = soup.find_all('div', class_='sub_news') if page == 1 else []
+        top_news = soup.find_all('div', class_='top_news') if page == 1 else []
 
-        if (not news_posts) and (not sub_news):
+        if page == 1 and (not news_posts) and (not sub_news):
             logger.warning("Not Found both news_posts and sub_news")
             logger.warning(f"No news items found on {self.base_url}")
-            return news_list
+            return page_articles
+
+        # 상대 경로 URL을 절대 경로로 바꿀 때 앞에 붙일 주소
+        # base_url이 'https://zdnet.co.kr/news/?lstcode=0050' 이면 'https://zdnet.co.kr' 부분만 쓴다.
+        base_domain = self.base_url.split('/news')[0]
 
         # news_post 클래스에서 검색된 뉴스 기사 목록
         for post in news_posts:
@@ -157,33 +164,37 @@ class NewsCrawler_ZDNet:
 
             if title is None or article_datetime is None:
                 logger.debug(f"news item: {post.prettify()}")
-                logger.warning("skip article post...")
+                # 데스크톱 목록의 옆 칸 항목이 쪽마다 여기에 걸리므로 WARNING 으로 남기지 않는다.
+                logger.info("skip article post...")
                 continue
 
-            # 상대 경로 URL을 절대 경로로 변환
-            # base_url이 'https://zdnet.co.kr/news/?lstcode=0050' 이면
-            # 'https://zdnet.co.kr' 부분만 추출하여 합칩니다.
-            base_domain = self.base_url.split('/news')[0]
-            article_url = base_domain + article_link
+            # byline 은 "<span>날짜</span>이기종 기자" 형태라 날짜를 떼어 낸 나머지가 기자 이름이다.
+            span_tag.extract()
+            author = date_tag.get_text()
+
             published_datetime = self._parse_date(article_datetime)
 
             # Check if the article is within from start_date to end_date
             published_datetime = kst_timezone.localize(published_datetime)
             if published_datetime >= self.start_date and published_datetime <= self.end_date:
-                news_list.append({
+                page_articles.append({
                     "title": title,
-                    "url": article_url,
+                    "url": base_domain + article_link,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "author": news_crawler_common.strip_reporter_suffix(author),
                     "content": ""  # 내용은 fetch_article_content에서 채움
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
 
         # sub_news, top_news 클래스에서 검색된 뉴스 기사 목록 (두 영역은 구조와 처리 방식이 동일)
-        # To-Do: sub_news, top_news 뉴스 목록 데이터 있는 경우 데이터 처리 로직 추가 필요
         for news_item in list(sub_news) + list(top_news):
-            article_link = news_item.select_one('a').get('href')  # 기사 제목과 URL을 포함하는 <a> 태그            
-            title = news_item.get_text(strip=True)
+            article_link = news_item.select_one('a').get('href')  # 기사 제목과 URL을 포함하는 <a> 태그
+            # 항목 전체 글에는 제목이 두 번 나오고 기자·시간까지 붙으므로 제목 요소의 글만 쓴다.
+            title_tag = news_item.select_one('div.txt h2')
+            title = (title_tag or news_item).get_text(strip=True)
+            author_tag = news_item.select_one('div.txt p span')
+            author = author_tag.get_text() if author_tag else ""
             article_datetime = self._parse_date_from_link(article_link)
 
             logger.info("=========================")
@@ -191,34 +202,95 @@ class NewsCrawler_ZDNet:
             logger.info(f'link: {article_link}')
             logger.info(f'article_datetime: {article_datetime}')
             
-            # 상대 경로 URL을 절대 경로로 변환
-            # base_url이 'https://zdnet.co.kr/news/?lstcode=0050' 이면
-            # 'https://zdnet.co.kr' 부분만 추출하여 합칩니다.
-            base_domain = self.base_url.split('/news')[0]
-            article_url = base_domain + article_link
-            
             # Check if the article is within from start_date to end_date
             published_datetime = kst_timezone.localize(article_datetime)
             if published_datetime >= self.start_date and published_datetime <= self.end_date:
-                news_list.append({
+                page_articles.append({
                     "title": title,
-                    "url": article_url,
+                    "url": base_domain + article_link,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "author": news_crawler_common.strip_reporter_suffix(author),
                     "content": ""  # 내용은 fetch_article_content에서 채움
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
             
-        return news_list
+        return page_articles
+
+    def fetch_articles(self, max_pages: int = ZDNET_MAX_PAGES) -> List[Dict[str, str]]:
+        """
+        뉴스 목록을 1쪽부터 최대 max_pages 쪽까지 읽어 설정된 일자 (디폴트 최근 3일) 이내 뉴스만 돌려줍니다.
+        수집 기간 안의 새 기사가 없는 쪽을 만나면 거기서 멈춥니다.
+        1쪽 요청이 실패하면 빈 목록을 돌려주고, 그 뒤의 쪽은 실패가 이어질 때만 멈춥니다.
+        ZDNet Korea의 HTML 구조에 맞춰져 있습니다.
+        """
+        news_list = []
+        seen_urls = set()
+        consecutive_failures = 0
+        
+        str_start_date = self.start_date.strftime('%Y-%m-%d')
+        str_end_date = self.end_date.strftime('%Y-%m-%d')
+        
+        logger.info(f"Fetching articles from {self.base_url} published from {str_start_date} to {str_end_date}")
+
+        for page in range(1, max_pages + 1):
+            url = self._page_url(page)
+            logger.info(f"Fetching page {page}: {url}")
+            try:
+                response = self._get_with_retry(url)
+                soup = BeautifulSoup(response.text, 'html.parser')
+                page_articles = self._extract_articles_from_page(soup, page)
+            except Exception as e:
+                # 재시도 후에도 1쪽을 못 가져오면 배치를 종료하지 않고 이 섹션을 건너뛴다.
+                msg = traceback.format_exc()
+                logger.error(msg)
+                logger.error(f"Error fetching page {page}: {e}")
+                consecutive_failures += 1
+                if page == 1 or consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                    break
+                continue
+
+            consecutive_failures = 0
+            news_list.extend(page_articles)
+
+            # 기간 안의 기사가 없거나, 모두 앞 쪽에서 본 기사면(쪽 번호를 무시하는 목록 등) 더 읽지 않는다.
+            page_urls = {article['url'] for article in page_articles}
+            if page_urls <= seen_urls:
+                break
+            seen_urls |= page_urls
+
+            if page == max_pages:
+                logger.warning(f"쪽수 상한({max_pages}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {url}")
+
+        return news_crawler_common.dedupe_by_url(news_list)
+
+    def _request_article(self, article_url: str) -> requests.Response:
+        """
+        기사 화면을 요청하고 결과를 연속 실패 차단 장치에 넣습니다.
+        재시도까지 하고도 실패한 요청만 실패로 셉니다. 403·404 처럼 재시도하지 않는 오류는 곧바로 돌아와 세지 않습니다.
+        """
+        try:
+            response = self._get_with_retry(article_url)
+        except Exception as e:
+            self._guard.record(not news_crawler_common.is_retryable_failure(e))
+            if self._guard.blocked:
+                logger.error(f"기사 요청이 {self._guard.limit}번 이어서 실패해 이 섹션의 남은 기사는 요청하지 않습니다: {self.base_url}")
+            raise
+        self._guard.record(True)
+        return response
 
     def fetch_article_content(self, article_url: str) -> str:
         """
-        개별 기사의 전체 내용을 가져옵니다.
+        개별 기사의 본문을 문단마다 한 줄로 가져옵니다. 본문을 받지 못하면 그 이유를 적은 문구를 돌려줍니다.
+        (문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
         ZDNet Korea의 HTML 구조에 맞춰져 있습니다.
         """
+        if self._guard.blocked:
+            return "요청 오류로 기사 내용을 찾을 수 없습니다."
+
         logger.info(f"Fetching content for article: {article_url}")
         try:
-            response = self._get_with_retry(article_url)
+            response = self._request_article(article_url)
         except requests.exceptions.Timeout:
             logger.warning(f"Timeout occurred while fetching content for {article_url}")
             return "타임아웃으로 기사 내용을 찾을 수 없습니다."
@@ -229,57 +301,26 @@ class NewsCrawler_ZDNet:
         
         soup = BeautifulSoup(response.text, 'html.parser')
 
-        # 기사 내용이 담긴 div/p 태그를 찾습니다. 실제 선택자로 변경 필요
-        # ZDNet은 보통 'article_view_content' 같은 클래스를 사용합니다.
-        content_div = soup.select_one('#articleBody')  # 실제 선택자로 변경 필요
+        # 데스크톱 화면은 #articleBody, 모바일 화면은 div.sub_view_cont 가 본문 영역이다.
+        content_div = soup.select_one('#articleBody')
         if content_div is None: content_div = soup.find('div', class_='sub_view_cont')  # content 없는 경우 추가 탐색
 
         if content_div:
-            # 불필요한 태그 제거 (예: 광고, 이미지 캡션, 기자 정보 등)
-            for script_or_style in content_div(
-                    ["script", "style", "figure", "figcaption", "span.writer", "div.ad_area"]):
-                script_or_style.extract()
-                
-            # 관련 기사 내용 제거
-            # 1. h2 태그 중 "관련기사" 텍스트를 포함한 요소와 그 이후 내용 제거
-            h2_tags = content_div.find_all('h2')
-            for h2 in h2_tags:
-                h2_text = h2.get_text(strip=True)
-                if '관련기사' in h2_text or '관련 기사' in h2_text:
-                    # h2 태그와 그 이후의 모든 형제 요소들을 제거
-                    current = h2
-                    while current:
-                        next_sibling = current.next_sibling
-                        current.extract()
-                        current = next_sibling
-                    break
+            # 광고, 사진 설명, 관련 기사 상자, 기자 소개 칸처럼 본문이 아닌 요소 제거
+            for unwanted in content_div(["script", "style", "iframe", "figure", "figcaption"]):
+                unwanted.extract()
+            for unwanted in content_div.select(
+                    'div.view_ad, div.mt_bn_box, div.news_box, div.reporter_list, div.like_box, div.img'):
+                unwanted.extract()
 
-            # 2. div class="news_box connect" 요소 제거
-            related_news_divs = content_div.find_all('div', class_=['news_box', 'connect'])
-            for div in related_news_divs:
-                div.extract()
+            # "관련기사" 제목은 그 요소만 제거한다. 뒤에 기사 문단이 이어지므로 형제 요소는 남긴다.
+            for heading in content_div.find_all(['h2', 'h3']):
+                if re.sub(r'\s+', '', heading.get_text()) == '관련기사':
+                    heading.extract()
 
-            # 3. div class="news_box connect" (클래스가 함께 있는 경우) 제거
-            related_news_combined = content_div.find_all('div', class_='news_box connect')
-            for div in related_news_combined:
-                div.extract()
-
-            # 4. 추가적인 관련 기사 섹션 제거 (다양한 패턴 대응)
-            # "관련기사", "추천기사", "인기기사" 등의 텍스트를 포함한 div 제거
-            related_keywords = ['관련기사', '관련 기사', '추천기사', '추천 기사', '인기기사', '인기 기사', '더보기']
-            all_divs = content_div.find_all('div')
-            for div in all_divs:
-                div_text = div.get_text(strip=True)
-                if any(keyword in div_text for keyword in related_keywords):
-                    # 해당 div가 관련 기사 섹션인지 확인 (짧은 텍스트이거나 링크가 많은 경우)
-                    if len(div_text) < 100 or len(div.find_all('a')) > 2:
-                        div.extract()
-
-            paragraphs = content_div.find_all(['p', 'div', 'h1', 'h2', 'h3', 'li'])  # 텍스트 추출할 태그 지정
-            content = "\n".join(
-                [p.get_text(separator=' ', strip=True) for p in paragraphs if p.get_text(strip=True)])
+            content = "\n".join(news_crawler_common.extract_block_texts(content_div))
             logger.info(f"Successfully fetched content for {article_url}")
-            return content.strip()
+            return content
         else:
             logger.warning(
                 f"Could not find article content with selector '#articleBody' or 'div.sub_view_cont' for {article_url}")
@@ -289,7 +330,7 @@ def main(target_section: str, base_ymd: str):
     """
     zdnet 뉴스 수집 메인 배치 함수
     :param str target_section: 뉴스 수집 대상 색션 (반도체, 자동차, 배터리, 인공지능, 컴퓨팅)
-    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 뉴스 수집 기본 일자 범위는 [T-3, T]
+    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전전일 00:00 ~ 당일 24:00 (달력 3일)
     """
     
     section_url_dict = {
@@ -335,14 +376,12 @@ def main(target_section: str, base_ymd: str):
                 logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
                 article['content'] = content
                 
-        else:
-            logger.warning("No recent articles found or an error occurred.")
-            
         # 뉴스 데이터 json 파일로 저장 
-        with open(f'{pjt_home_path}/data/zdnet_{target_section_en}_articles.json', 'w', encoding='utf-8') as f:
+        file_name = f'zdnet_{target_section_en}_articles.json'
+        with open(f'{pjt_home_path}/data/{file_name}', 'w', encoding='utf-8') as f:
             json.dump(articles, f, ensure_ascii=False, indent=2)
-        logger.info(f"Articles saved to zdnet_{target_section_en}_articles.json")
-        
+        logger.info(f"Articles saved to {file_name}")
+        news_crawler_common.log_collect_summary(logger, file_name, articles)
         
     except Exception:
         msg = traceback.format_exc()
