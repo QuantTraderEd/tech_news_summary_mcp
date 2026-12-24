@@ -3,6 +3,7 @@ import sys
 import site
 import logging
 import json
+import time
 import tempfile
 import contextlib
 import datetime as dt
@@ -10,8 +11,9 @@ import datetime as dt
 import pytz
 import pandas as pd
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, Response
 from fastapi import BackgroundTasks
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 src_path = os.path.dirname(__file__)
@@ -60,48 +62,83 @@ class BatchParams(BaseModel):
 async def health_check():
     return "Tech News Summary (FASTAPI) Good!!"
 
+# 실패 응답의 error 에 담는 오류 문구의 최대 글자 수 (전체 traceback 은 로그에만 남긴다)
+ERROR_TEXT_MAX = 200
+
+class BatchFailed(Exception):
+    """배치를 끝까지 돌리지 못했음을 배치 함수가 알리는 예외"""
+
+def run_batch_and_respond(batch_type: str, batch_func):
+    """
+    배치 함수를 그 자리에서 끝까지 실행하고 결과를 응답으로 만듭니다.
+      - 정상으로 돌아오거나 SystemExit 의 code 가 0·None 이면: 200, status=completed
+      - 예외(BatchFailed 포함)나 그 밖의 SystemExit 면: 500, status=failed (서비스 모듈은 실패를 sys.exit(1) 로 알린다)
+    200 은 배치가 끝까지 돌았다는 뜻이고, 모든 계정·기사가 성공했다는 뜻은 아닙니다.
+    KeyboardInterrupt 등 그 밖의 BaseException 은 잡지 않습니다.
+    :param str batch_type: 배치 종류 (응답과 로그에 씀)
+    :param batch_func: 인자 없이 부르는 배치 함수
+    :return: JSONResponse
+    """
+    started = time.monotonic()
+    failure = None
+    try:
+        batch_func()
+    except SystemExit as e:
+        if e.code not in (0, None):
+            failure = e
+    except Exception as e:
+        failure = e
+    elapsed_sec = round(time.monotonic() - started, 1)
+
+    if failure is not None:
+        error = f"{type(failure).__name__}: {failure}"[:ERROR_TEXT_MAX]
+        logger.error(f"[배치 실패] batch_type={batch_type} elapsed={elapsed_sec}s error={error}", exc_info=failure)
+        return JSONResponse(status_code=500, content={"batch_type": batch_type, "status": "failed",
+                                                      "elapsed_sec": elapsed_sec, "error": error})
+
+    logger.info(f"[배치 종료] batch_type={batch_type} status=completed elapsed={elapsed_sec}s")
+    return JSONResponse(status_code=200, content={"batch_type": batch_type, "status": "completed",
+                                                  "elapsed_sec": elapsed_sec})
+
+# async def 로 바꾸지 않는다: 배치가 이벤트 루프를 막아 GET / (활성 검사)가 답하지 못하면 컨테이너가 재시작된다.
+# (def 엔드포인트는 스레드 풀에서 돈다)
 @app.post("/execute-batch")
-async def execute_batch(backgroundtasks: BackgroundTasks, payload: BatchParams):
+def execute_batch(payload: BatchParams, backgroundtasks: BackgroundTasks):
     """
     워커 엔드포인트.
-    실제 오래 걸리는 배치 작업을 background 수행
+    정기 배치(news, tweet, tweet_2nd)는 응답 전에 끝까지 실행하고, 끝나면 200·실패하면 500 을 JSON 본문으로 돌려준다.
+    나머지(tweet_rerun, tweet_single_user, tweet_daily_dup)는 background 로 넘기고 바로 200(빈 본문)을 돌려준다.
     """
     
     batch_type = payload.batch_type
     params = payload.params
     logger.info(f"Worker received task for batch_type: {batch_type} with params: {params}")
     
-    try:
-        if batch_type == 'news':
-            backgroundtasks.add_task(run_news_batch)
-        elif batch_type == 'tweet':
-            backgroundtasks.add_task(run_tweet_batch)
-        elif batch_type == 'tweet_2nd':
-            backgroundtasks.add_task(run_tweet_2nd_batch)
-        elif batch_type == 'tweet_rerun':
-            base_ymd = params.get('base_ymd', None)
-            backgroundtasks.add_task(run_tweet_rerun_batch, base_ymd)
-        elif batch_type == "tweet_single_user":
-            base_ymd = params.get('base_ymd', None)
-            tweet_username = params.get('tweet_username', None)
-            backgroundtasks.add_task(run_tweet_single_user_batch, base_ymd, tweet_username)
-        elif batch_type == "tweet_daily_dup":
-            base_ymd = params.get('base_ymd', None)
-            mode = params.get('mode', 'default')
-            backgroundtasks.add_task(run_tweet_daily_dup_batch, base_ymd, mode)
-        else:
-            msg = f"Error: Unknown batch type '{batch_type}'."
-            logger.warning(msg)
-            # 호출 측(Cloud Scheduler 등)이 재시도하지 않도록 성공(2xx) 응답을 반환하는 것이 중요
-            return Response(status_code=204)
+    if batch_type == 'news':
+        return run_batch_and_respond(batch_type, run_news_batch)
+    elif batch_type == 'tweet':
+        return run_batch_and_respond(batch_type, run_tweet_batch)
+    elif batch_type == 'tweet_2nd':
+        return run_batch_and_respond(batch_type, run_tweet_2nd_batch)
+    elif batch_type == 'tweet_rerun':
+        base_ymd = params.get('base_ymd', None)
+        backgroundtasks.add_task(run_tweet_rerun_batch, base_ymd)
+    elif batch_type == "tweet_single_user":
+        base_ymd = params.get('base_ymd', None)
+        tweet_username = params.get('tweet_username', None)
+        backgroundtasks.add_task(run_tweet_single_user_batch, base_ymd, tweet_username)
+    elif batch_type == "tweet_daily_dup":
+        base_ymd = params.get('base_ymd', None)
+        mode = params.get('mode', 'default')
+        backgroundtasks.add_task(run_tweet_daily_dup_batch, base_ymd, mode)
+    else:
+        msg = f"Error: Unknown batch type '{batch_type}'."
+        logger.warning(msg)
+        # 호출 측(Cloud Scheduler 등)이 재시도하지 않도록 성공(2xx) 응답을 반환하는 것이 중요
+        return Response(status_code=204)
 
-        logger.info(f"Successfully run batch.. batch will run background..: {batch_type}")
-        return Response(status_code=200) # 성공적으로 완료되면 200 OK
-    except Exception as e:
-        # 예외 발생 시, 호출 측이 재시도하도록 에러(5xx) 응답을 반환
-        logger.error(f"Error during batch execution: {e}", exc_info=True)
-        raise HTTPException(status_code=503, detail=f"Batch job failed: {e}")
-        
+    logger.info(f"Successfully run batch.. batch will run background..: {batch_type}")
+    return Response(status_code=200) # background 로 넘겼으면 200 OK (배치의 성공 여부는 알 수 없음)
 
 def run_news_batch():
     base_ymd = dt.datetime.now(kst_timezone).strftime("%Y%m%d")
@@ -195,7 +232,7 @@ def run_tweet_batch():
     with batch_work_dir("tweet") as work_dir:
         collector = prepare_tweet_collector()
         if collector is None:
-            return
+            raise BatchFailed("쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다.")
 
         collector.collect(base_ymd, True, data_dir=work_dir)
         tweet_summarizer.main(base_ymd, data_dir=work_dir)
@@ -212,7 +249,7 @@ def run_tweet_2nd_batch():
     with batch_work_dir("tweet_2nd") as work_dir:
         collector = prepare_tweet_collector()
         if collector is None:
-            return
+            raise BatchFailed("쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다.")
 
         collector.collect(base_ymd, True, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
         tweet_summarizer.main(base_ymd, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
