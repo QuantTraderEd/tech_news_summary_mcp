@@ -1,5 +1,6 @@
 import os
 import sys
+import site
 import logging
 import traceback
 import json
@@ -17,6 +18,9 @@ from fake_useragent import UserAgent
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
+
+site.addsitedir(pjt_home_path)
+from src.services import news_crawler_common
 
 # 로깅 설정
 logger = logging.getLogger(__file__)
@@ -42,8 +46,8 @@ class NewsCrawlerEtnews:
 
     def __init__(self, base_url: str):
         self.base_url = base_url   
-        # 랜덤 User-Agent 생성
-        self.ua = UserAgent()
+        # 랜덤 User-Agent 생성 (데스크톱만)
+        self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         
         self.end_date = dt.datetime.now(kst_timezone)
@@ -61,17 +65,9 @@ class NewsCrawlerEtnews:
         logger.info(f"end_date=> {end_date}")
     
     def _update_headers(self):
-        """랜덤한 User-Agent를 사용하여 헤더를 업데이트합니다."""
-        self.headers = {
-            'User-Agent': self.ua.random,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'ko-KR,ko;q=0.8,en-US;q=0.5,en;q=0.3',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1',
-            'Cache-Control': 'no-cache',
-            'Pragma': 'no-cache'
-        }
+        """랜덤한 데스크톱 User-Agent를 사용하여 헤더를 업데이트합니다."""
+        self.headers = news_crawler_common.build_headers(
+            news_crawler_common.pick_desktop_user_agent(self.ua))
         
     def _parse_date(self, datetime_str: str) -> dt.datetime:
         """

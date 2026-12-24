@@ -1,10 +1,11 @@
 import os
 import sys
+import site
 import logging
 import traceback
 import re
 import json
-import time
+import time  # 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
 import datetime as dt
 
 from typing import List, Dict
@@ -17,6 +18,9 @@ from fake_useragent import UserAgent
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
+
+site.addsitedir(pjt_home_path)
+from src.services import news_crawler_common
 
 # 로깅 설정
 logger = logging.getLogger(__file__)
@@ -32,12 +36,10 @@ kst_timezone = pytz.timezone('Asia/Seoul')
 # (dt.datetime.min 은 kst_timezone.localize() 에서 OverflowError 를 일으켜 사용할 수 없음)
 PARSE_FAILED_DATETIME = dt.datetime(1970, 1, 1)
 
-# HTTP 요청 설정
-REQUEST_TIMEOUT_SEC = 10
-# 타임아웃·연결 오류 시 최대 시도 횟수 (첫 시도 포함)
-MAX_REQUEST_ATTEMPTS = 3
-# 재시도 대기 시간(초). 시도마다 2배씩 늘어난다 (2초, 4초, ...)
-RETRY_BACKOFF_SEC = 2
+# HTTP 요청 설정. 값은 공통 모듈에 있고, 이 모듈 이름으로도 쓸 수 있게 내보낸다.
+REQUEST_TIMEOUT_SEC = news_crawler_common.REQUEST_TIMEOUT_SEC
+MAX_REQUEST_ATTEMPTS = news_crawler_common.MAX_REQUEST_ATTEMPTS
+RETRY_BACKOFF_SEC = news_crawler_common.RETRY_BACKOFF_SEC
 
 class NewsCrawler_ZDNet:
     """
@@ -47,8 +49,8 @@ class NewsCrawler_ZDNet:
 
     def __init__(self, base_url: str):
         self.base_url = base_url
-        # 랜덤 User-Agent 생성
-        self.ua = UserAgent()
+        # 랜덤 User-Agent 생성 (데스크톱만)
+        self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         
         self.end_date = dt.datetime.now(kst_timezone)
@@ -66,38 +68,17 @@ class NewsCrawler_ZDNet:
         logger.info(f"end_date=> {end_date}")
         
     def _update_headers(self):
-        """랜덤한 User-Agent를 사용하여 헤더를 업데이트합니다."""
-        self.headers = {
-            'User-Agent': self.ua.random,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'ko-KR,ko;q=0.8,en-US;q=0.5,en;q=0.3',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1',
-            'Cache-Control': 'no-cache',
-            'Pragma': 'no-cache'
-        }
+        """랜덤한 데스크톱 User-Agent를 사용하여 헤더를 업데이트합니다."""
+        self.headers = news_crawler_common.build_headers(
+            news_crawler_common.pick_desktop_user_agent(self.ua))
 
     def _get_with_retry(self, url: str) -> requests.Response:
         """
-        GET 요청을 보내고, 타임아웃·연결 오류가 나면 잠시 기다렸다가 다시 시도합니다.
-        MAX_REQUEST_ATTEMPTS 번 모두 실패하면 마지막 예외를 그대로 던집니다.
-        HTTP 오류(4xx/5xx)는 재시도하지 않고 raise_for_status() 의 HTTPError 를 던집니다.
+        헤더를 새로 만들어 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
+        재시도 대상과 실패 시 던지는 예외는 news_crawler_common.get_with_retry() 를 따릅니다.
         """
-        for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
-            try:
-                response = requests.get(url, headers=self.headers, timeout=REQUEST_TIMEOUT_SEC)
-                response.raise_for_status()
-                return response
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                if attempt == MAX_REQUEST_ATTEMPTS:
-                    logger.error(f"Request failed after {attempt} attempts for {url}: {e}")
-                    raise
-                delay = RETRY_BACKOFF_SEC * (2 ** (attempt - 1))
-                logger.warning(f"Request attempt {attempt}/{MAX_REQUEST_ATTEMPTS} failed for {url}: {e}. "
-                               f"Retrying in {delay}s...")
-                time.sleep(delay)
-                self._update_headers()  # 다른 User-Agent 로 재시도
+        self._update_headers()
+        return news_crawler_common.get_with_retry(url, self.headers)
 
     def _parse_date(self, datetime_str: str) -> dt.datetime:
         """
