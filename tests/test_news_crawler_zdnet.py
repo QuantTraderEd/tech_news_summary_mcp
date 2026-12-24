@@ -547,7 +547,7 @@ def test_mobile_items_are_read_only_on_first_page(mock_get, ranged_crawler):
                       + mobile_item("top_news", "20261223175158", "2쪽 기사 둘")),
     ]
 
-    assert [a['title'] for a in ranged_crawler.fetch_articles()] == ["1쪽 기사"]
+    assert [a['title'] for a in ranged_crawler.fetch_articles(max_pages=8)] == ["1쪽 기사"]
     assert mock_get.call_count == 2
 
 # --- Z-3 ~ Z-5: 쪽 넘김과 URL 중복 제거 ---
@@ -556,7 +556,7 @@ def test_paging_stops_at_page_without_article_in_range(mock_get, ranged_crawler,
     """기간 내 기사가 없는 쪽을 읽으면 멈춘다. 쪽마다 있는 옆 칸 항목은 WARNING 을 남기지 않는다."""
     mock_get.side_effect = list_responses([news_post(101)], [news_post(102, OUT_OF_RANGE)])
 
-    assert article_nos(ranged_crawler.fetch_articles()) == [101]
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=8)) == [101]
 
     assert requested_urls(mock_get) == [BASE_URL, BASE_URL + "&page=2"]
     assert messages(crawler_log, "WARNING") == []
@@ -566,12 +566,12 @@ def test_paging_stops_quietly_at_page_without_items(mock_get, ranged_crawler, cr
     """항목이 없는 화면은 1쪽에서만 WARNING 을 남기고, 2쪽부터는 조용히 멈춘다."""
     empty_page = make_response("<html><body></body></html>")
     mock_get.side_effect = [*list_responses([news_post(101)]), empty_page]
-    assert article_nos(ranged_crawler.fetch_articles()) == [101]
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=8)) == [101]
     assert mock_get.call_count == 2
     assert "Not Found both news_posts and sub_news" not in messages(crawler_log, "WARNING")
 
     mock_get.side_effect = [empty_page]
-    assert ranged_crawler.fetch_articles() == []
+    assert ranged_crawler.fetch_articles(max_pages=8) == []
     assert "Not Found both news_posts and sub_news" in messages(crawler_log, "WARNING")
 
 def test_paging_stops_at_given_limit_with_log(mock_get, ranged_crawler, crawler_log):
@@ -609,7 +609,7 @@ def test_paging_stops_when_page_repeats(mock_get, ranged_crawler):
     """쪽 번호를 무시하고 같은 화면을 주는 목록에서도 멈추고, 같은 URL 은 한 번만 남긴다."""
     mock_get.side_effect = list_responses(*[[news_post(101), news_post(102)]] * 3)
 
-    assert article_nos(ranged_crawler.fetch_articles()) == [101, 102]
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=8)) == [101, 102]
     assert mock_get.call_count == 2
 
 def test_failed_page_is_skipped(mock_get, ranged_crawler):
@@ -649,7 +649,7 @@ def test_old_featured_posts_do_not_stop_paging(mock_get, ranged_crawler):
         [news_post(no, OUT_OF_RANGE) for no in range(201, 221)],
     )
 
-    assert article_nos(ranged_crawler.fetch_articles()) == list(range(101, 121))
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=8)) == list(range(101, 121))
     assert mock_get.call_count == 2
 
 def test_same_url_keeps_first_item(mock_get, ranged_crawler):
@@ -1078,7 +1078,8 @@ def test_carousel_is_not_read_without_list_items(mock_get, ranged_crawler, crawl
     """1쪽에 newsPost·sub_news 가 없으면 회전 목록도 읽지 않고 WARNING 을 남긴다."""
     mock_get.return_value = make_response(carousel(carousel_item("20261224085155")))
 
-    assert ranged_crawler.fetch_articles() == []
+    assert ranged_crawler.fetch_articles(max_pages=8) == []
+    assert mock_get.call_count == 1
     assert messages(crawler_log, "WARNING") == [
         "Not Found both news_posts and sub_news", f"No news items found on {BASE_URL}"]
 
@@ -1190,7 +1191,7 @@ def test_carousel_url_repeated_on_second_page_appears_once(mock_get, ranged_craw
         make_response(list_page(news_post(102))),
     ]
 
-    assert article_nos(ranged_crawler.fetch_articles()) == [20261224085155]
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=8)) == [20261224085155]
     assert mock_get.call_count == 2
 
 def test_paging_stops_when_page_with_carousel_repeats(mock_get, ranged_crawler, crawler_log):
@@ -1217,6 +1218,8 @@ def test_limit_log_with_carousel_only_page(mock_get, ranged_crawler, crawler_log
     assert [level for level, _ in limit_logs(crawler_log)] == (["INFO"] if logged else [])
 
 # --- I3-2 단계 4 보완: 기본 상한 2쪽과 상한 로그 레벨 ---
+# 멈추는 기준(새 기간 안 기사가 없는 쪽)을 확인하는 위의 테스트는 max_pages=8 을 넘긴다.
+# 기본 상한 2쪽으로 부르면 멈추는 기준이 없어져도 2쪽에서 끝나 결함이 드러나지 않는다.
 
 def endless_pages(count=10):
     """쪽마다 새 기간 안 기사가 하나씩 있는 목록 응답"""
@@ -1279,3 +1282,49 @@ def test_explicit_max_pages_reads_beyond_default(mock_get, ranged_crawler, crawl
     assert requested_urls(mock_get) == [BASE_URL] + [f"{BASE_URL}&page={page}" for page in range(2, 6)]
     assert limit_logs(crawler_log) == [
         ("INFO", f"쪽수 상한(5쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {BASE_URL}&page=5")]
+
+# --- I3-2 단계 4 보완: 상한 2쪽 독립 검증 (기본 상한에서의 실패 경로) ---
+
+@pytest.mark.parametrize("second_page", [
+    connection_errors(),
+    [make_response(list_page(BROKEN_POST))],
+], ids=["request_failed", "parse_failed"])
+def test_default_limit_keeps_first_page_when_second_page_fails(mock_get, ranged_crawler, crawler_log, second_page):
+    """기본 상한에서 2쪽이 실패하면 1쪽 기사만 남고, 3쪽은 요청하지 않는다. 그 쪽의 ERROR 만 남고 상한 로그는 없다."""
+    mock_get.side_effect = list_responses([news_post(101)]) + second_page + list_responses([news_post(103)])
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [101]
+
+    assert requested_urls(mock_get) == [BASE_URL] + [BASE_URL + "&page=2"] * len(second_page)
+    errors = messages(crawler_log, "ERROR")
+    assert len([m for m in errors if m.startswith("Error fetching page 2:")]) == 1
+    assert not [m for m in errors if m.startswith("Error fetching page 1:")]
+    # WARNING 은 공통 모듈의 재시도 알림뿐이다 (요청 실패 2줄, 읽기 실패 0줄).
+    warnings = messages(crawler_log, "WARNING")
+    assert len(warnings) == len(second_page) - 1
+    assert all(m.startswith("Request attempt ") for m in warnings)
+    assert limit_logs(crawler_log) == []
+
+def test_default_limit_with_pinned_post_and_new_article(mock_get, ranged_crawler, crawler_log):
+    """기본 상한에서 2쪽에 고정 글과 새 기사가 함께 있으면 고정 글은 한 번만 남고 상한 로그가 한 번 남는다."""
+    pinned = news_post(901)
+    mock_get.side_effect = list_responses(
+        [pinned, news_post(101)], [pinned, news_post(102)], [pinned, news_post(103)])
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [901, 101, 102]
+
+    assert mock_get.call_count == 2
+    assert [level for level, _ in limit_logs(crawler_log)] == ["INFO"]
+
+def test_default_limit_reads_second_page_after_carousel_only_first_page(mock_get, ranged_crawler, crawler_log):
+    """1쪽의 기간 안 항목이 회전 목록뿐이어도 기본 상한에서 2쪽까지 읽고 3쪽은 읽지 않는다."""
+    mock_get.side_effect = [
+        make_response(carousel(carousel_item("20261224085155")) + list_page(news_post(101, OUT_OF_RANGE))),
+        make_response(list_page(news_post(102))),
+        make_response(list_page(news_post(103))),
+    ]
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [20261224085155, 102]
+
+    assert requested_urls(mock_get) == [BASE_URL, BASE_URL + "&page=2"]
+    assert [level for level, _ in limit_logs(crawler_log)] == ["INFO"]
