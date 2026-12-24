@@ -1,3 +1,4 @@
+import itertools
 import os
 import site
 import subprocess
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock
 
 import httpx2
 import pytest
+from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed, ServiceUnavailable
 from google.genai import errors, types
 
 # Add project root to the Python path
@@ -36,6 +38,7 @@ def summarizer_env(tmp_path, mocker):
     data_dir.mkdir()
     mocker.patch.object(tweet_summarizer, 'pjt_home_path', str(tmp_path))
     mocker.patch.object(tweet_summarizer.gcs_upload_json, 'upload_local_file_to_gcs', return_value=0)
+    mocker.patch.object(tweet_summarizer.gcs_upload_json, 'upload_bytes_if_generation_match', return_value=1)
 
     def fake_process_posts(input_filename, summarized_posts, reuse_posts=None, stats=None):
         summarized_posts.append({"url": URL_A, "id": "1", "created_at": "2025-06-28T01:00:00.000Z",
@@ -54,7 +57,7 @@ def _load_summarized_posts(data_dir):
 
 def test_no_dup_tag_when_prev_agg_missing(summarizer_env, mocker):
     """전일자 agg 파일이 GCS 에 없으면 어떤 게시물에도 [중복] 태그가 붙지 않아야 한다."""
-    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_gcs_to_local', return_value=1)
+    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_bytes_with_generation', return_value=(None, 0))
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['user1'])
 
@@ -65,16 +68,12 @@ def test_no_dup_tag_when_prev_agg_missing(summarizer_env, mocker):
 
 def test_dup_tag_only_for_posts_in_prev_agg(summarizer_env, mocker):
     """전일자 agg 파일에 있는 url 의 게시물에만 [중복] 태그가 붙어야 한다."""
-    agg_path = summarizer_env / "summarized_posts_agg.json"
-
     def fake_download(file_name, date_str=None, **kwargs):
         if date_str == PREV_YMD:
-            with open(agg_path, 'w', encoding='utf-8') as f:
-                json.dump([{"url": URL_A, "title": "어제 수집된 A"}], f, ensure_ascii=False)
-            return 0
-        return 1  # 당일자 agg 는 아직 없음
+            return json.dumps([{"url": URL_A, "title": "어제 수집된 A"}], ensure_ascii=False).encode('utf-8'), 1
+        return None, 0  # 당일자 agg 는 아직 없음
 
-    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_gcs_to_local', side_effect=fake_download)
+    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_bytes_with_generation', side_effect=fake_download)
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['user1'])
 
@@ -1064,41 +1063,81 @@ def _gen(kind, text):
     return f"{kind}<{text[:12]}>"
 
 
-class FakeGcs:
-    """(날짜, 파일명) -> JSON 문자열. 업로드 시점의 로컬 파일 내용을 보관하고, 다운로드하면 그 내용을 로컬에 쓴다."""
+AGG_FILE = 'summarized_posts_agg.json'
 
-    def __init__(self, data_dir):
-        self.data_dir = data_dir
+
+class FakeGcs:
+    """
+    (날짜, 파일명) -> JSON 문자열(읽을 수 없는 내용을 흉내 낼 때만 bytes)을 보관하는 메모리 기반 가짜 GCS.
+    파일마다 쓸 때 1씩 오르는 generation 을 세고, 파일이 없으면 generation 은 0 이다.
+    - upload: upload_local_file_to_gcs 대역. 업로드 시점의 로컬 파일 내용을 조건 없이 보관한다.
+    - download_bytes: download_bytes_with_generation 대역
+    - upload_bytes: upload_bytes_if_generation_match 대역. 지금 generation 이 조건과 다르면 GcsGenerationConflict 를 올린다.
+    before_save[n] 에 함수를 넣으면 n 번째(1부터) 조건부 저장 직전에 부른다. put·put_raw 로 "다른 실행의 쓰기"를 끼워 넣는다.
+    """
+
+    def __init__(self):
         self.store = {}
-        self.uploads = []    # (날짜, 파일명, 내용) 업로드 순서
-        self.downloads = []  # (날짜, 파일명)
+        self.generations = {}
+        self.uploads = []      # (날짜, 파일명, 내용) 업로드 순서 (충돌로 올라가지 않은 것은 빠짐)
+        self.downloads = []    # (날짜, 파일명)
+        self.saves = []        # 조건부 저장 시도: (조건 generation, 새 generation 또는 충돌이면 None)
+        self.before_save = {}
+
+    def patch(self, mocker):
+        """
+        요약기가 쓰는 GCS 함수를 이 가짜로 바꾼다. 누적 파일을 로컬에 내려받던 download_gcs_to_local 은 바꾸지 않으므로,
+        요약기가 부르면 안전장치(tests/conftest.py)가 막아 그 테스트가 실패한다.
+        """
+        mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_bytes_with_generation',
+                            side_effect=self.download_bytes)
+        mocker.patch.object(tweet_summarizer.gcs_upload_json, 'upload_bytes_if_generation_match',
+                            side_effect=self.upload_bytes)
+        mocker.patch.object(tweet_summarizer.gcs_upload_json, 'upload_local_file_to_gcs', side_effect=self.upload)
 
     def put(self, date_str, file_name, content):
-        self.store[(date_str, file_name)] = json.dumps(content, ensure_ascii=False)
+        self.put_raw(date_str, file_name, json.dumps(content, ensure_ascii=False))
 
     def put_raw(self, date_str, file_name, raw):
         self.store[(date_str, file_name)] = raw
+        self.generations[(date_str, file_name)] = self.generations.get((date_str, file_name), 0) + 1
 
     def get(self, date_str, file_name):
         return json.loads(self.store[(date_str, file_name)])
 
-    def download(self, file_name, date_str=None, **kwargs):
+    def generation(self, date_str, file_name):
+        return self.generations[(date_str, file_name)] if (date_str, file_name) in self.store else 0
+
+    def download_bytes(self, file_name, date_str=None, **kwargs):
         self.downloads.append((date_str, file_name))
         if (date_str, file_name) not in self.store:
-            return 1
-        (self.data_dir / file_name).write_text(self.store[(date_str, file_name)], encoding='utf-8')
-        return 0
+            return None, 0
+        raw = self.store[(date_str, file_name)]
+        return raw if isinstance(raw, bytes) else raw.encode('utf-8'), self.generation(date_str, file_name)
 
     def upload(self, local_file_path, date_str=None, **kwargs):
         file_name = os.path.basename(local_file_path)
         with open(local_file_path, 'r', encoding='utf-8') as f:
             raw = f.read()
-        self.store[(date_str, file_name)] = raw
+        self.put_raw(date_str, file_name, raw)
         self.uploads.append((date_str, file_name, json.loads(raw)))
         return 0
 
+    def upload_bytes(self, content, file_name, generation, date_str=None, **kwargs):
+        interfere = self.before_save.get(len(self.saves) + 1)
+        if interfere is not None:
+            interfere()
+        if generation != self.generation(date_str, file_name):
+            self.saves.append((generation, None))
+            raise tweet_summarizer.gcs_upload_json.GcsGenerationConflict(f"{date_str}/{file_name}")
+        raw = content.decode('utf-8')
+        self.put_raw(date_str, file_name, raw)
+        self.uploads.append((date_str, file_name, json.loads(raw)))
+        self.saves.append((generation, self.generation(date_str, file_name)))
+        return self.generation(date_str, file_name)
+
     def agg_uploads(self):
-        return [content for _, name, content in self.uploads if name == 'summarized_posts_agg.json']
+        return [content for _, name, content in self.uploads if name == AGG_FILE]
 
 
 class FakeGemini:
@@ -1141,10 +1180,9 @@ def resume_env(tmp_path, mocker):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     mocker.patch.object(tweet_summarizer, 'pjt_home_path', str(tmp_path))
-    gcs = FakeGcs(data_dir)
+    gcs = FakeGcs()
     gemini = FakeGemini()
-    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_gcs_to_local', side_effect=gcs.download)
-    mocker.patch.object(tweet_summarizer.gcs_upload_json, 'upload_local_file_to_gcs', side_effect=gcs.upload)
+    gcs.patch(mocker)
     mocker.patch.object(tweet_summarizer, 'call_gemini_api', side_effect=gemini)
     return ResumeEnv(data_dir, gcs, gemini)
 
@@ -1202,7 +1240,7 @@ def test_interrupt_in_second_user_keeps_first_user_in_gcs_and_resume_calls_only_
     # 끊긴 시점의 GCS 누적 = 첫 번째 사용자의 결과 (업로드 시점 내용 기준)
     agg_in_gcs = env.gcs.get(BASE_YMD, 'summarized_posts_agg.json')
     assert agg_in_gcs == [_expected_long(users['u1'][0]), _expected_mid(users['u1'][1])]
-    assert (BASE_YMD, 'summarized_posts.json') not in env.gcs.store, "끊겼으므로 최종 파일은 올라가면 안 된다"
+    assert not (env.data_dir / 'summarized_posts.json').exists(), "끊겼으므로 최종 파일은 만들어지면 안 된다"
 
     # 다시 실행 -> 끊기기 전 완료한 사용자(u1)는 호출하지 않는다.
     # (처리 도중 끊긴 u2 는 저장 단위가 사용자이므로 u2 의 게시물을 처음부터 다시 처리한다)
@@ -1216,7 +1254,7 @@ def test_interrupt_in_second_user_keeps_first_user_in_gcs_and_resume_calls_only_
     resumed_agg = env.gcs.get(BASE_YMD, 'summarized_posts_agg.json')
     assert resumed_agg == [_expected_long(users['u1'][0]), _expected_mid(users['u1'][1]),
                            _expected_long(users['u2'][0]), _expected_mid(users['u2'][1])]
-    assert _urls(env.gcs.get(BASE_YMD, 'summarized_posts.json')) == _urls(resumed_agg)
+    assert _urls(env.local_json('summarized_posts.json')) == _urls(resumed_agg)
 
     # 같은 입력으로 한 번 더 -> Gemini 호출 0회, 결과 동일
     env.gemini.calls.clear()
@@ -1232,9 +1270,10 @@ def test_resumed_result_equals_uninterrupted_result(resume_env):
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2'])
     uninterrupted_agg = env.gcs.get(BASE_YMD, 'summarized_posts_agg.json')
-    uninterrupted_posts = env.gcs.get(BASE_YMD, 'summarized_posts.json')
+    uninterrupted_posts = env.local_json('summarized_posts.json')
 
     env.gcs.store.clear()
+    (env.data_dir / 'summarized_posts.json').unlink()   # 첫 실행의 파일로 통과하지 않게 지운다
     env.gemini.interrupt_on = users['u2'][0]['text']
     with pytest.raises(KeyboardInterrupt):
         tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2'])
@@ -1242,13 +1281,13 @@ def test_resumed_result_equals_uninterrupted_result(resume_env):
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2'])
 
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == uninterrupted_agg
-    assert env.gcs.get(BASE_YMD, 'summarized_posts.json') == uninterrupted_posts
+    assert env.local_json('summarized_posts.json') == uninterrupted_posts
 
 
 def test_agg_saved_after_each_user_with_processed_posts_only(resume_env):
     """
     누적 파일은 처리한 게시물이 1건 이상인 사용자마다 올라간다. 수집 파일이 없거나 게시물이 0건인 사용자는 올리지 않고,
-    각 업로드 내용은 (지금까지 처리한 게시물 + 시작할 때 받은 당일 누적) 이며 summarized_posts.json 보다 먼저 올라간다.
+    각 업로드 내용은 (지금까지 처리한 게시물 + 시작할 때 받은 당일 누적) 이며 summarized_posts.json 을 쓰기 전에 올라간다.
     """
     env = resume_env
     old_post = _summarized_long('old')
@@ -1259,6 +1298,9 @@ def test_agg_saved_after_each_user_with_processed_posts_only(resume_env):
     env.write_user('u_empty', [])
     # u_missing 은 수집 파일 없음
     env.write_user('u3', [p3])
+    mail_file_at_save = []   # 누적 파일을 저장할 때마다 메일용 파일이 이미 있었는지
+    env.gcs.before_save = {n: lambda: mail_file_at_save.append((env.data_dir / 'summarized_posts.json').exists())
+                           for n in (1, 2)}
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u_empty', 'u_missing', 'u3'])
 
@@ -1266,8 +1308,9 @@ def test_agg_saved_after_each_user_with_processed_posts_only(resume_env):
     assert aggs == [[_expected_long(p1), old_post],
                     [_expected_long(p1), _expected_mid(p3), old_post]]
     names = [(date_str, name) for date_str, name, _ in env.gcs.uploads]
-    # summarized_posts.json 은 태그 전·후로 두 번 올라가지만, 누적 파일 업로드는 모두 그보다 먼저다.
-    assert names == [(BASE_YMD, 'summarized_posts_agg.json')] * 2 + [(BASE_YMD, 'summarized_posts.json')] * 2
+    # 올라가는 것은 누적 파일뿐이고(summarized_posts.json 은 올리지 않는다), 모두 메일용 파일을 쓰기 전이다.
+    assert names == [(BASE_YMD, 'summarized_posts_agg.json')] * 2
+    assert mail_file_at_save == [False, False]
 
 
 def test_no_agg_upload_when_no_user_has_posts(resume_env):
@@ -1282,19 +1325,29 @@ def test_no_agg_upload_when_no_user_has_posts(resume_env):
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [_summarized_long('old')]
 
 
-def test_agg_is_today_agg_even_though_prev_agg_downloaded_to_same_local_path(resume_env):
-    """전일 누적 파일을 받아 로컬 파일이 전일 내용이어도, 당일 경로로 올라가는 누적은 당일 누적(+이번 처리분)이다."""
+def test_prev_agg_read_does_not_write_local_agg_file(resume_env):
+    """
+    당일·전일 누적은 메모리로만 읽는다: 처리한 게시물이 없으면 로컬 누적 파일이 생기지 않고, 있으면 로컬 파일과 당일 경로로
+    올라가는 누적이 모두 전일 내용이 아니라 당일 누적(+이번 처리분)이다.
+    """
     env = resume_env
     today_old = _summarized_long('today_old')
     prev_only = _summarized_long('prev_only')
     env.gcs.put(BASE_YMD, 'summarized_posts_agg.json', [today_old])
     env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [prev_only])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u_missing'])
+
+    assert env.gcs.downloads == [(BASE_YMD, AGG_FILE), (PREV_YMD, AGG_FILE)]
+    assert not (env.data_dir / 'summarized_posts_agg.json').exists()
+
     p1 = _make_post('1a', _mid_text('1a'))
     env.write_user('u1', [p1])
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [_expected_mid(p1), today_old]
+    assert env.local_json('summarized_posts_agg.json') == [_expected_mid(p1), today_old]
     assert env.gcs.get(PREV_YMD, 'summarized_posts_agg.json') == [prev_only], "전일 파일은 건드리지 않는다"
     assert all(date_str == BASE_YMD for date_str, _, _ in env.gcs.uploads)
 
@@ -1367,23 +1420,24 @@ def test_dup_tag_only_in_summarized_posts_not_in_agg_and_not_nested_on_reruns(re
 
     for run in range(3):
         env.gemini.calls.clear()
+        (env.data_dir / 'summarized_posts.json').unlink(missing_ok=True)   # 앞 실행의 파일로 통과하지 않게
         tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
         # 재사용한 게시물은 Gemini 를 부르지 않고, 새 게시물 1건(번역 1회)만 첫 실행에서 처리한다 (이후엔 당일 누적에서 재사용)
         assert env.gemini.calls == ([('translated_text', new_post['text'])] if run == 0 else [])
 
-        posts = {p['url']: p for p in env.gcs.get(BASE_YMD, 'summarized_posts.json')}
+        posts = {p['url']: p for p in env.local_json('summarized_posts.json')}
         assert posts[prev_long['url']]['title'] == f"[중복] {prev_long['title']}"
         assert posts[prev_long['url']]['translated_text'] == prev_long['translated_text']
         assert posts[prev_mid['url']]['translated_text'] == f"[중복] {prev_mid['translated_text']}"
         # 전일 누적에 없는 게시물에는 태그가 없다 (당일 누적에서 재사용한 두 번째 실행 이후에도)
         assert posts[new_post['url']]['translated_text'] == _gen('translated_text', new_post['text'])
-        # 로컬 파일도 GCS 에 올라간 것과 같다
-        assert env.local_json('summarized_posts.json') == env.gcs.get(BASE_YMD, 'summarized_posts.json')
+        # 메일용 파일은 GCS 에 올리지 않는다
+        assert (BASE_YMD, 'summarized_posts.json') not in env.gcs.store
 
         agg_text = env.gcs.store[(BASE_YMD, 'summarized_posts_agg.json')]
         assert "[중복]" not in agg_text, f"누적 파일에 태그가 들어갔다 (실행 {run + 1}회차)"
-        assert "[중복] [중복]" not in env.gcs.store[(BASE_YMD, 'summarized_posts.json')]
+        assert "[중복] [중복]" not in (env.data_dir / 'summarized_posts.json').read_text(encoding='utf-8')
 
     assert env.gcs.get(PREV_YMD, 'summarized_posts_agg.json') == [prev_long, prev_mid], "전일 파일은 건드리지 않는다"
 
@@ -1399,9 +1453,76 @@ def test_no_dup_tag_and_warning_when_prev_agg_missing_even_if_today_agg_exists(r
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
     assert env.gemini.calls == []
-    posts = env.gcs.get(BASE_YMD, 'summarized_posts.json')
+    posts = env.local_json('summarized_posts.json')
     assert posts[0]['title'] == today_post['title']
     assert any(r.levelname == "WARNING" and "전일자 중복 체크를 건너뜁니다" in r.getMessage() for r in caplog.records)
+
+
+# --- 메일용 파일(summarized_posts.json)은 작업 폴더에만 쓴다 ---
+
+def test_gcs_mode_does_not_upload_mail_file(resume_env):
+    """
+    summarized_posts.json 은 작업 폴더에만 쓰는 메일용 산출물이라 GCS 에 올리지 않는다. 올라가는 것은 당일 누적뿐이고,
+    GCS 에 이미 있는 당일 summarized_posts.json 은 그대로다. 작업 폴더의 파일에는 [중복] 태그가 붙어 있다.
+    """
+    env = resume_env
+    prev_post = _summarized_long('1a')
+    env.gcs.put(PREV_YMD, AGG_FILE, [prev_post])
+    old_mail = '[{"url": "old mail file in gcs"}]'
+    env.gcs.put_raw(BASE_YMD, 'summarized_posts.json', old_mail)
+    new_post = _make_post('1b', _mid_text('1b'))
+    env.write_user('u1', [_make_post('1a', _long_text('1a')), new_post])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert [(date_str, name) for date_str, name, _ in env.gcs.uploads] == [(BASE_YMD, AGG_FILE)]
+    assert env.gcs.store[(BASE_YMD, 'summarized_posts.json')] == old_mail
+    assert env.local_json('summarized_posts.json') == [
+        dict(prev_post, title=f"[중복] {prev_post['title']}"), _expected_mid(new_post)]
+
+
+@pytest.mark.parametrize("has_posts", [True, False], ids=["posts", "no_posts"])
+@pytest.mark.parametrize("has_prev_agg", [True, False], ids=["prev_agg", "no_prev_agg"])
+def test_mail_file_is_written_before_and_after_tagging_and_never_uploaded(resume_env, monkeypatch, has_posts, has_prev_agg):
+    """
+    메일용 파일은 태그를 붙이기 전과 뒤에 한 번씩 작업 폴더에 쓴다. 처리한 글이 0건이거나 전일 누적이 없어도 마찬가지이고,
+    어느 경우에도 GCS 업로드 함수로 넘어가지 않는다 (파일 업로드·내용 업로드 모두).
+    """
+    env = resume_env
+    prev_post = _summarized_long('1a')
+    if has_prev_agg:
+        env.gcs.put(PREV_YMD, AGG_FILE, [prev_post])
+    env.write_user('u1', [_make_post('1a', _long_text('1a'))] if has_posts else [])
+    written = []   # 메일용 파일에 쓴 내용 (쓴 순서대로)
+    real_dump = json.dump
+
+    def spy_dump(obj, f, **kwargs):
+        if f.name == str(env.data_dir / 'summarized_posts.json'):
+            written.append(json.loads(json.dumps(obj)))
+        return real_dump(obj, f, **kwargs)
+
+    monkeypatch.setattr(tweet_summarizer.json, 'dump', spy_dump)
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    before_tag = [prev_post] if has_posts else []
+    tagged = [dict(prev_post, title=f"[중복] {prev_post['title']}")] if has_posts and has_prev_agg else before_tag
+    assert written == [before_tag, tagged]
+    assert env.local_json('summarized_posts.json') == tagged
+    assert [name for _, name, _ in env.gcs.uploads] == ([AGG_FILE] if has_posts else [])
+
+
+def test_gcs_mode_false_still_writes_mail_file_locally(resume_env):
+    """gcs_mode=False 에서도 메일용 파일은 작업 폴더에 쓴다. 누적을 읽지 않으므로 [중복] 태그는 없고 GCS 에 닿지 않는다."""
+    env = resume_env
+    env.gcs.put(PREV_YMD, AGG_FILE, [_summarized_long('1a')])
+    p1 = _make_post('1a', _long_text('1a'))
+    env.write_user('u1', [p1])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=False, tweet_usernames=['u1'])
+
+    assert env.local_json('summarized_posts.json') == [_expected_long(p1)]
+    assert env.gcs.downloads == [] and env.gcs.saves == [] and env.gcs.uploads == []
 
 
 # --- 재사용 조건 (main 경유) ---
@@ -1443,7 +1564,7 @@ def test_same_url_in_later_user_reuses_result_within_same_run(resume_env):
     assert len(env.gemini.calls) == 3  # u1 에서만 호출
     agg = env.gcs.get(BASE_YMD, 'summarized_posts_agg.json')
     assert agg == [_expected_long(shared)], "누적에는 url 당 1건"
-    assert env.gcs.get(BASE_YMD, 'summarized_posts.json') == [_expected_long(shared), _expected_long(shared)]
+    assert env.local_json('summarized_posts.json') == [_expected_long(shared), _expected_long(shared)]
 
 
 def test_summary_stats_log(resume_env, caplog):
@@ -2005,15 +2126,15 @@ def test_korean_mid_post_in_prev_agg_keeps_empty_translation_without_dup_tag(res
     env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [dict(post, translated_text=REFUSAL)])
     env.write_user('u1', [post])
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
-    for file_name in ('summarized_posts.json', 'summarized_posts_agg.json'):
-        assert env.gcs.get(BASE_YMD, file_name) == [dict(post, translated_text="")]
+    assert env.local_json('summarized_posts.json') == [dict(post, translated_text="")]
+    assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [dict(post, translated_text="")]
 
 
 # --- 전일·당일 누적 파일 다운로드 실패·오류 처리 ---
 
 def _override_download(env, mocker, overrides):
     """
-    FakeGcs.download 를 감싼다. overrides[date_str] 가 int 이면 다운로드 없이 그 값을 돌려주고(로컬 파일은 건드리지 않음),
+    FakeGcs.download_bytes 를 감싼다. overrides[date_str] 가 None 이면 파일이 없는 것((None, 0))으로 돌려주고,
     예외 인스턴스이면 그 예외를 던진다. overrides 에 없는 날짜는 FakeGcs 가 처리한다.
     """
     def download(file_name, date_str=None, **kwargs):
@@ -2022,10 +2143,10 @@ def _override_download(env, mocker, overrides):
             action = overrides[date_str]
             if isinstance(action, BaseException):
                 raise action
-            return action
-        return env.gcs.download(file_name, date_str=date_str, **kwargs)
+            return None, 0
+        return env.gcs.download_bytes(file_name, date_str=date_str, **kwargs)
 
-    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_gcs_to_local', side_effect=download)
+    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_bytes_with_generation', side_effect=download)
 
 
 def _prev_skip_warning(caplog):
@@ -2051,7 +2172,7 @@ def test_broken_prev_agg_is_treated_as_missing_and_run_continues(resume_env, cap
     """
     전일 누적 파일이 깨졌으면(JSON 오류, dict, dict 가 아닌 항목의 list, 문자열) 중단하지 않고 없는 것으로 본다.
     ERROR 로그(전일 날짜 포함)가 남고, 전일 것은 재사용·[중복] 태그에 쓰이지 않으며(일부만 유효한 목록도 마찬가지),
-    당일 누적 재사용·저장과 summarized_posts.json 업로드는 정상이고 GCS 의 전일 파일은 그대로다.
+    당일 누적 재사용·저장과 summarized_posts.json 쓰기는 정상이고 GCS 의 전일 파일은 그대로다.
     """
     env = resume_env
     today_old = _summarized_long('1a', title="당일 제목")
@@ -2072,10 +2193,9 @@ def test_broken_prev_agg_is_treated_as_missing_and_run_continues(resume_env, cap
 
     expected_posts = [today_old, _expected_mid(p1b)]
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == expected_posts
-    final_posts = env.gcs.get(BASE_YMD, 'summarized_posts.json')
-    assert final_posts == expected_posts
-    assert "[중복]" not in env.gcs.store[(BASE_YMD, 'summarized_posts.json')]
-    assert env.local_json('summarized_posts.json') == final_posts
+    assert env.local_json('summarized_posts.json') == expected_posts
+    assert "[중복]" not in (env.data_dir / 'summarized_posts.json').read_text(encoding='utf-8')
+    assert (BASE_YMD, 'summarized_posts.json') not in env.gcs.store
     # 업로드는 모두 당일 경로이고, 깨진 전일 내용이 당일 누적으로 올라가지 않았다
     assert env.gcs.uploads and all(date_str == BASE_YMD for date_str, _, _ in env.gcs.uploads)
     assert all(content == expected_posts for content in env.gcs.agg_uploads())
@@ -2086,7 +2206,7 @@ def test_broken_prev_agg_is_treated_as_missing_and_run_continues(resume_env, cap
 
 @pytest.mark.parametrize("raw", [r for r, _ in _BROKEN_PREV_RAWS], ids=[i for _, i in _BROKEN_PREV_RAWS])
 def test_broken_prev_agg_result_equals_missing_prev_agg_result(resume_env, raw):
-    """전일 누적이 깨졌을 때의 GCS 결과(누적·summarized_posts.json)와 Gemini 호출은 전일 누적이 없을 때와 같다."""
+    """전일 누적이 깨졌을 때의 결과(GCS 누적·작업 폴더의 summarized_posts.json)와 Gemini 호출은 전일 누적이 없을 때와 같다."""
     env = resume_env
     today_old = _summarized_long('old')
     p1a = _make_post('1a', _long_text('1a'))
@@ -2096,13 +2216,14 @@ def test_broken_prev_agg_result_equals_missing_prev_agg_result(resume_env, raw):
         env.gcs.store.clear()
         env.gcs.uploads.clear()
         env.gemini.calls.clear()
+        (env.data_dir / 'summarized_posts.json').unlink(missing_ok=True)   # 앞 실행의 파일로 통과하지 않게
         env.gcs.put(BASE_YMD, 'summarized_posts_agg.json', [today_old])
         if prev_raw is not None:
             env.gcs.put_raw(PREV_YMD, 'summarized_posts_agg.json', prev_raw)
         env.write_user('u1', [p1a, p1b])
         tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
         return (list(env.gemini.calls), env.gcs.get(BASE_YMD, 'summarized_posts_agg.json'),
-                env.gcs.get(BASE_YMD, 'summarized_posts.json'), [(d, n) for d, n, _ in env.gcs.uploads])
+                env.local_json('summarized_posts.json'), [(d, n) for d, n, _ in env.gcs.uploads])
 
     missing_result = run(None)
     broken_result = run(raw)
@@ -2111,7 +2232,7 @@ def test_broken_prev_agg_result_equals_missing_prev_agg_result(resume_env, raw):
 
 
 def test_broken_prev_agg_with_today_agg_missing_still_runs(resume_env, caplog):
-    """당일 누적이 없고(ret 1) 전일 누적이 깨져 있어도 빈 누적으로 시작해 모든 게시물을 요약하고 올린다."""
+    """당일 누적이 없고 전일 누적이 깨져 있어도 빈 누적으로 시작해 모든 게시물을 요약하고 올린다."""
     env = resume_env
     env.gcs.put_raw(PREV_YMD, 'summarized_posts_agg.json', "{not json")
     p1a = _make_post('1a', _long_text('1a'))
@@ -2122,7 +2243,7 @@ def test_broken_prev_agg_with_today_agg_missing_still_runs(resume_env, caplog):
 
     assert len(env.gemini.calls) == 3
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [_expected_long(p1a)]
-    assert env.gcs.get(BASE_YMD, 'summarized_posts.json') == [_expected_long(p1a)]
+    assert env.local_json('summarized_posts.json') == [_expected_long(p1a)]
     assert len(_prev_error_logs(caplog)) == 1
     assert len(_prev_skip_warning(caplog)) == 1
 
@@ -2139,42 +2260,37 @@ def test_broken_prev_agg_not_uploaded_when_no_user_has_posts(resume_env):
 
     assert env.gcs.agg_uploads() == []
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [today_old]
-    assert env.gcs.get(BASE_YMD, 'summarized_posts.json') == []
+    assert env.local_json('summarized_posts.json') == []
     assert env.gcs.store[(PREV_YMD, 'summarized_posts_agg.json')] == "{not json"
 
 
-def test_prev_agg_with_undecodable_bytes_is_treated_as_missing(resume_env, mocker, caplog):
+def test_prev_agg_with_undecodable_bytes_is_treated_as_missing(resume_env, caplog):
     """UTF-8 로 읽을 수 없는 전일 누적(UnicodeDecodeError, ValueError 계열)도 없는 것으로 보고 계속 진행한다."""
     env = resume_env
-
-    def download(file_name, date_str=None, **kwargs):
-        env.gcs.downloads.append((date_str, file_name))
-        if date_str == PREV_YMD:
-            (env.data_dir / file_name).write_bytes(b'\xff\xfe\x00bad')
-            return 0
-        return 1
-
-    mocker.patch.object(tweet_summarizer.gcs_download_json, 'download_gcs_to_local', side_effect=download)
+    env.gcs.put_raw(PREV_YMD, 'summarized_posts_agg.json', b'\xff\xfe\x00bad')
     p1a = _make_post('1a', _mid_text('1a'))
     env.write_user('u1', [p1a])
     caplog.set_level("INFO")
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
-    assert env.gcs.get(BASE_YMD, 'summarized_posts.json') == [_expected_mid(p1a)]
+    assert env.local_json('summarized_posts.json') == [_expected_mid(p1a)]
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [_expected_mid(p1a)]
     assert len(_prev_error_logs(caplog)) == 1
 
 
-@pytest.mark.parametrize("ret", [1, 2])
-def test_prev_agg_download_nonzero_ret_is_treated_as_missing(resume_env, mocker, caplog, ret):
-    """전일 누적 다운로드 반환값이 0 이 아니면(1: 없음, 2: 접근 오류) 없는 것으로 보고 태그 없이 계속 진행하며 경고를 남긴다."""
+@pytest.mark.parametrize("prev_read", [pytest.param(None, id="1")])
+def test_prev_agg_download_nonzero_ret_is_treated_as_missing(resume_env, mocker, caplog, prev_read):
+    """
+    전일 누적이 없으면(테스트 ID 1 은 "파일 없음"을 뜻하던 예전 download_gcs_to_local 반환값) 없는 것으로 보고
+    태그 없이 계속 진행하며 경고를 남긴다. 접근 오류는 test_prev_agg_gcs_access_error_aborts_before_summarizing 이 본다.
+    """
     env = resume_env
     today_old = _summarized_long('1a')
-    # 전일 파일이 GCS 에 있어도 (ret=2 처럼) 받지 못했다면 쓰지 않는다
+    # 전일 파일이 GCS 에 있어도 받지 못했다면 쓰지 않는다
     env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [_summarized_long('1a', title="전일 제목")])
     env.gcs.put(BASE_YMD, 'summarized_posts_agg.json', [today_old])
-    _override_download(env, mocker, {PREV_YMD: ret})
+    _override_download(env, mocker, {PREV_YMD: prev_read})
     p1a = _make_post('1a', _long_text('1a'))
     env.write_user('u1', [p1a])
     caplog.set_level("INFO")
@@ -2182,10 +2298,28 @@ def test_prev_agg_download_nonzero_ret_is_treated_as_missing(resume_env, mocker,
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
 
     assert env.gemini.calls == []
-    assert env.gcs.get(BASE_YMD, 'summarized_posts.json') == [today_old]
-    assert "[중복]" not in env.gcs.store[(BASE_YMD, 'summarized_posts.json')]
+    assert env.local_json('summarized_posts.json') == [today_old]
+    assert "[중복]" not in (env.data_dir / 'summarized_posts.json').read_text(encoding='utf-8')
     assert len(_prev_skip_warning(caplog)) == 1
     assert _prev_error_logs(caplog) == []
+
+
+def test_prev_agg_gcs_access_error_aborts_before_summarizing(resume_env, mocker):
+    """전일 누적을 GCS 접근 오류로 읽지 못하면(파일 없음이 아님) 다른 GCS 예외와 같이 요약 전에 SystemExit(1) 로 중단한다."""
+    env = resume_env
+    today_old = _summarized_long('1a')
+    env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [_summarized_long('1a', title="전일 제목")])
+    env.gcs.put(BASE_YMD, 'summarized_posts_agg.json', [today_old])
+    _override_download(env, mocker, {PREV_YMD: Forbidden("no access")})
+    env.write_user('u1', [_make_post('1a', _long_text('1a'))])
+
+    with pytest.raises(SystemExit) as exc_info:
+        tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert exc_info.value.code == 1
+    assert env.gemini.calls == []
+    assert env.gcs.uploads == []
+    assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [today_old]
 
 
 @pytest.mark.parametrize("exc", [ConnectionError("network down"), OSError("disk"), RuntimeError("boom")],
@@ -2207,17 +2341,22 @@ def test_prev_agg_download_exception_aborts(resume_env, mocker, exc):
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [today_old]
 
 
-@pytest.mark.parametrize("ret", [2, 3, -1])
-def test_today_agg_download_ret_not_0_or_1_aborts_before_summarizing(resume_env, mocker, ret):
+@pytest.mark.parametrize("error", [
+    pytest.param(Forbidden("no access"), id="2"),
+    pytest.param(ServiceUnavailable("backend error"), id="3"),
+    pytest.param(PreconditionFailed("changed while reading"), id="-1"),   # 조회와 내려받기 사이에 파일이 바뀜
+])
+def test_today_agg_download_ret_not_0_or_1_aborts_before_summarizing(resume_env, mocker, error):
     """
-    당일 누적 다운로드 반환값이 0 도 1 도 아니면(예: 2) 요약을 시작하기 전에 SystemExit(1) 로 중단한다.
+    당일 누적을 읽지 못하면(성공도 파일 없음도 아님. 예전에는 0·1 이 아닌 반환값(테스트 ID), 이제는 GCS 예외)
+    요약을 시작하기 전에 SystemExit(1) 로 중단한다.
     Gemini 호출·업로드 0회이고 GCS 의 기존 당일 누적은 그대로다.
     """
     env = resume_env
     today_old = _summarized_long('old')
     env.gcs.put(BASE_YMD, 'summarized_posts_agg.json', [today_old])
     env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [_summarized_long('prev')])
-    _override_download(env, mocker, {BASE_YMD: ret})
+    _override_download(env, mocker, {BASE_YMD: error})
     env.write_user('u1', [_make_post('1a', _long_text('1a')), _make_post('1b', _mid_text('1b'))])
 
     with pytest.raises(SystemExit) as exc_info:
@@ -2227,7 +2366,7 @@ def test_today_agg_download_ret_not_0_or_1_aborts_before_summarizing(resume_env,
     assert env.gemini.calls == []
     assert env.gcs.uploads == []
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [today_old]
-    assert (BASE_YMD, 'summarized_posts.json') not in env.gcs.store
+    assert not (env.data_dir / 'summarized_posts.json').exists()
 
 
 def test_today_agg_download_exception_aborts(resume_env, mocker):
@@ -2248,7 +2387,7 @@ def test_today_agg_download_exception_aborts(resume_env, mocker):
 
 
 def test_today_agg_ret_1_starts_empty_and_runs_normally(resume_env):
-    """당일 누적 파일이 없으면(반환값 1) 빈 누적으로 시작해 정상 진행한다. 전일 누적은 재사용·태그에 쓰인다."""
+    """당일 누적 파일이 없으면(generation 0) 빈 누적으로 시작해 정상 진행한다. 전일 누적은 재사용·태그에 쓰인다."""
     env = resume_env
     prev_post = _summarized_long('1a')
     env.gcs.put(PREV_YMD, 'summarized_posts_agg.json', [prev_post])
@@ -2261,9 +2400,660 @@ def test_today_agg_ret_1_starts_empty_and_runs_normally(resume_env):
 
     assert env.gemini.calls == [('translated_text', p1b['text'])]
     assert env.gcs.get(BASE_YMD, 'summarized_posts_agg.json') == [prev_post, _expected_mid(p1b)]
-    final_posts = env.gcs.get(BASE_YMD, 'summarized_posts.json')
+    final_posts = env.local_json('summarized_posts.json')
     assert final_posts[0]['title'] == f"[중복] {prev_post['title']}"
     assert final_posts[1] == _expected_mid(p1b)
+
+
+# --- 누적 파일 조건부 쓰기 (generation) ---
+
+def _legacy_file_bytes(path, posts):
+    """예전 요약기가 누적 파일을 쓰던 방식 (로컬 파일에 json.dump) 의 바이트"""
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(posts, f, ensure_ascii=False, indent=4)
+    return path.read_bytes()
+
+
+def _conflict_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.levelname == "WARNING" and "[누적 파일 충돌]" in r.getMessage()]
+
+
+def test_agg_bytes_identical_to_legacy_file_serialization(resume_env, tmp_path):
+    """
+    누적 파일의 바이트는 예전 쓰기(json.dump(ensure_ascii=False, indent=4), 끝 줄바꿈 없음)와 같다. 하류는 MD5 로 변경을 판단한다.
+    GCS 에 올라간 것과 로컬에 쓴 것도 같은 바이트다.
+    """
+    env = resume_env
+    posts = [
+        _make_post('1a', "메모리 가격이 오른다 🚀👨‍👩‍👧\n\n둘째 줄\t탭 \"따옴표\" \\ 역슬래시", translated_text="", image_urls=[]),
+        _make_post('1b', "半導体メモリの価格が上昇した\u2028次の行\r\n<b>&amp;</b>", image_urls=[IMG_A, IMG_B], likes=3, ratio=0.1,
+                   quoted=None, nested={"나": [1, True]}),
+        {"id": "nourl", "text": ""},
+    ]
+
+    assert tweet_summarizer.serialize_posts(posts) == _legacy_file_bytes(tmp_path / "legacy.json", posts)
+    assert tweet_summarizer.serialize_posts([]) == _legacy_file_bytes(tmp_path / "legacy_empty.json", [])
+
+    env.gcs.put(BASE_YMD, AGG_FILE, posts)
+    p_new = _make_post('2a', _mid_text('2a') + " 日本語 🚀")
+    env.write_user('u1', [p_new])
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    expected = _legacy_file_bytes(tmp_path / "legacy_agg.json", [_expected_mid(p_new)] + posts)
+    assert env.gcs.store[(BASE_YMD, AGG_FILE)].encode('utf-8') == expected
+    assert (env.data_dir / AGG_FILE).read_bytes() == expected
+
+
+def test_agg_first_save_uses_generation_zero_when_file_missing(resume_env):
+    """당일 누적이 없으면 첫 저장은 generation 0(파일이 없을 때만 만들기) 조건으로 올린다."""
+    env = resume_env
+    env.gcs.put(PREV_YMD, AGG_FILE, [_summarized_long('prev')])   # 전일 파일의 generation 을 쓰면 안 된다
+    p1 = _make_post('1a', _mid_text('1a'))
+    env.write_user('u1', [p1])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert env.gcs.saves == [(0, 1)]
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == [_expected_mid(p1)]
+
+
+def test_agg_each_save_uses_generation_returned_by_previous_save(resume_env, caplog):
+    """첫 저장은 시작할 때 읽은 generation, 그다음부터는 직전 저장이 돌려준 generation 을 조건으로 쓴다 (다시 읽지 않음)."""
+    env = resume_env
+    old_post = _summarized_long('old')
+    for _ in range(4):
+        env.gcs.put(BASE_YMD, AGG_FILE, [old_post])   # 시작할 때의 generation 은 4
+    posts = {user: _make_post(tag, _mid_text(tag)) for user, tag in (('u1', '1a'), ('u2', '2a'), ('u3', '3a'))}
+    for user, post in posts.items():
+        env.write_user(user, [post])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2', 'u3'])
+
+    assert env.gcs.saves == [(4, 5), (5, 6), (6, 7)]
+    assert env.gcs.downloads == [(BASE_YMD, AGG_FILE), (PREV_YMD, AGG_FILE)]
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == [_expected_mid(p) for p in posts.values()] + [old_post]
+    assert _conflict_warnings(caplog) == []
+
+
+def test_agg_conflict_rereads_and_keeps_concurrent_posts(resume_env, caplog):
+    """
+    두 번째 계정을 저장하기 직전에 다른 실행이 글을 넣으면, 다시 읽어 합친 뒤 올려 그 글과 이번 처리분이 모두 남는다.
+    이미 요약한 글을 다시 요약하지 않고, 그다음 저장은 새 generation 으로 이어진다.
+    """
+    env = resume_env
+    old_post = _summarized_long('old')
+    other_post = _summarized_long('other')
+    env.gcs.put(BASE_YMD, AGG_FILE, [old_post])
+    posts = {user: _make_post(tag, _mid_text(tag)) for user, tag in (('u1', '1a'), ('u2', '2a'), ('u3', '3a'))}
+    for user, post in posts.items():
+        env.write_user(user, [post])
+    env.gcs.before_save[2] = lambda: env.gcs.put(BASE_YMD, AGG_FILE, [other_post] + env.gcs.get(BASE_YMD, AGG_FILE))
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2', 'u3'])
+
+    agg = env.gcs.get(BASE_YMD, AGG_FILE)
+    assert agg == [_expected_mid(p) for p in posts.values()] + [other_post, old_post]
+    assert len(_urls(agg)) == len(set(_urls(agg)))
+    assert env.gcs.saves == [(1, 2), (2, None), (3, 4), (4, 5)]
+    assert env.local_json(AGG_FILE) == agg
+    assert len(env.gemini.calls) == 3
+    warnings_ = _conflict_warnings(caplog)
+    assert len(warnings_) == 1 and BASE_YMD in warnings_[0] and "(시도 1/3)" in warnings_[0]
+
+
+def test_agg_conflict_same_url_keeps_this_run_result(resume_env):
+    """다른 실행이 같은 url 을 먼저 요약해 넣었으면, 합칠 때 이번 실행의 결과를 남긴다 (url 하나에 한 건)."""
+    env = resume_env
+    p1 = _make_post('1a', _long_text('1a'))
+    env.write_user('u1', [p1])
+    other_post = _summarized_long('other')
+    env.gcs.put(BASE_YMD, AGG_FILE, [])
+    env.gcs.before_save[1] = lambda: env.gcs.put(
+        BASE_YMD, AGG_FILE, [_summarized_long('1a', title="다른 실행의 제목"), other_post])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert env.gcs.saves == [(1, None), (2, 3)]
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == [_expected_long(p1), other_post]
+
+
+def test_agg_conflict_on_create_when_other_run_created_file_first(resume_env, caplog):
+    """시작할 때는 파일이 없었는데 첫 저장 직전에 다른 실행이 먼저 만들었으면, 덮지 않고 충돌로 보아 합친다."""
+    env = resume_env
+    p1 = _make_post('1a', _mid_text('1a'))
+    env.write_user('u1', [p1])
+    other_post = _summarized_long('other')
+    env.gcs.before_save[1] = lambda: env.gcs.put(BASE_YMD, AGG_FILE, [other_post])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert env.gcs.saves == [(0, None), (1, 2)]
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == [_expected_mid(p1), other_post]
+    assert len(_conflict_warnings(caplog)) == 1
+
+
+def test_agg_conflict_gives_up_after_max_attempts_and_exits_1(resume_env, caplog):
+    """시도마다 다른 실행이 먼저 쓰면 정해진 횟수(3회)만 시도하고 SystemExit(1) 로 끝난다. GCS 에는 다른 실행의 내용이 남는다."""
+    env = resume_env
+    env.write_user('u1', [_make_post('1a', _mid_text('1a'))])
+    env.write_user('u2', [_make_post('2a', _mid_text('2a'))])
+    others = [_summarized_long(f'other{n}') for n in range(1, 6)]
+    for n in range(1, 6):
+        env.gcs.before_save[n] = lambda n=n: env.gcs.put(BASE_YMD, AGG_FILE, others[:n])
+
+    with pytest.raises(SystemExit) as exc_info:
+        tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2'])
+
+    assert exc_info.value.code == 1
+    assert tweet_summarizer.AGG_SAVE_MAX_ATTEMPTS == 3
+    assert env.gcs.saves == [(0, None), (1, None), (2, None)]
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == others[:3]
+    assert env.gcs.uploads == []
+    assert not (env.data_dir / AGG_FILE).exists(), "올리지 못한 내용을 로컬에 남기지 않는다"
+    assert len(env.gemini.calls) == 1, "저장하지 못한 뒤에 다음 계정을 요약하지 않는다"
+    assert any(r.levelname == "ERROR" and "GcsGenerationConflict" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("raw", ["{not json", '{"a": 1}', '[1, 2]', b'\xff\xfe\x00bad'],
+                         ids=["json_error", "dict", "list_of_non_dict", "undecodable"])
+def test_agg_conflict_reread_broken_file_aborts_without_overwrite(resume_env, raw):
+    """충돌 뒤 다시 읽은 당일 누적이 깨져 있으면 빈 것으로 보고 덮지 않고 SystemExit(1) 로 중단한다."""
+    env = resume_env
+    env.gcs.put(BASE_YMD, AGG_FILE, [_summarized_long('old')])
+    env.write_user('u1', [_make_post('1a', _mid_text('1a'))])
+    env.gcs.before_save[1] = lambda: env.gcs.put_raw(BASE_YMD, AGG_FILE, raw)
+
+    with pytest.raises(SystemExit) as exc_info:
+        tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert exc_info.value.code == 1
+    assert env.gcs.saves == [(1, None)]
+    assert env.gcs.store[(BASE_YMD, AGG_FILE)] == raw
+    assert env.gcs.uploads == []
+
+
+def test_agg_post_without_url_is_not_duplicated_by_later_saves(resume_env):
+    """
+    url 없는 게시물은 url 중복 제거 대상이 아니지만, 직전에 저장한(또는 충돌 뒤 다시 읽은) 누적과 합칠 때
+    이번 실행의 같은 글이 저장할 때마다 한 건씩 늘어나면 안 된다. 기존 누적의 url 없는 글은 그대로 남는다.
+    """
+    env = resume_env
+    old_no_url = {"id": "old_nourl", "text": "x"}
+    env.gcs.put(BASE_YMD, AGG_FILE, [old_no_url])
+    new_no_url = {"id": "nourl", "text": "tiny"}
+    env.write_user('u1', [new_no_url])
+    posts = {user: _make_post(tag, _mid_text(tag)) for user, tag in (('u2', '2a'), ('u3', '3a'))}
+    for user, post in posts.items():
+        env.write_user(user, [post])
+    env.gcs.before_save[3] = lambda: env.gcs.put(BASE_YMD, AGG_FILE, env.gcs.get(BASE_YMD, AGG_FILE))
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2', 'u3'])
+
+    assert env.gcs.saves == [(1, 2), (2, 3), (3, None), (4, 5)]
+    assert env.gcs.agg_uploads() == [
+        [new_no_url, old_no_url],
+        [new_no_url, _expected_mid(posts['u2']), old_no_url],
+        [new_no_url, _expected_mid(posts['u2']), _expected_mid(posts['u3']), old_no_url]]
+
+
+# --- 실제 GCS 함수까지 이어서 본 끼어들기 (google.cloud.storage 대역) ---
+#   위의 FakeGcs 는 GCS 함수를 통째로 대체한다. 여기서는 gcs_download_json·gcs_upload_json 의 실제 함수를 쓰고 그 아래의
+#   storage 모듈만 대체해, 조건을 빠뜨린 쓰기가 실제 GCS 처럼 다른 실행의 글을 지우게 한다.
+
+AGG_PATH = f"news_data/{BASE_YMD}/{AGG_FILE}"
+PREV_AGG_PATH = f"news_data/{PREV_YMD}/{AGG_FILE}"
+
+
+class FakeStorage:
+    """
+    google.cloud.storage 모듈 대역. 객체마다 (바이트, generation) 을 보관하고 쓸 때마다 generation 이 (1씩이 아니라) 크게 오른다.
+    if_generation_match 가 지금 generation 과 다르면 PreconditionFailed 이고, 조건이 없는 쓰기는 그냥 덮는다.
+    get_blob 이 돌려준 blob 은 그 generation 에 묶여, 그 사이 파일이 바뀌면 download 는 NotFound 다 (실제 라이브러리도 URL 에
+    generation 을 넣으므로 버전 관리를 하지 않는 버킷에서는 404).
+    before[(동작, n)] 의 함수를 당일 누적 파일의 n 번째(1부터) 'lookup'·'download'·'upload' 직전에, after 는 'upload' 직후에 부른다.
+    """
+
+    def __init__(self):
+        self.objects = {}
+        self.last_generation = 1_750_000_000_000_000
+        self.clients = 0
+        self.ops = []          # 당일 누적 파일에 한 동작
+        self.before = {}
+        self.after = {}
+        self.stale_reads = 0   # 조회한 뒤 바뀌어 NotFound 가 된 내려받기 수
+        self.saved = []        # 당일 누적 파일에 조건부 저장으로 올라간 내용
+        self.gate = None       # 당일 누적 파일의 동작마다 부른다 (두 실행의 순서를 정할 때)
+
+    # storage.Client().bucket(이름) 까지는 모두 자신을 돌려준다
+    def Client(self):
+        self.clients += 1
+        return self
+
+    def bucket(self, name):
+        assert name == 'gcs-private-pjt-data'
+        return self
+
+    def blob(self, path):
+        return _FakeStorageBlob(self, path, None)
+
+    def get_blob(self, path):
+        self.step('lookup', path)
+        return _FakeStorageBlob(self, path, self.generation(path)) if path in self.objects else None
+
+    def step(self, op, path):
+        if path != AGG_PATH:
+            return None
+        if self.gate is not None:
+            self.gate()
+        self.ops.append(op)
+        key = (op, self.ops.count(op))
+        if key in self.before:
+            self.before[key]()
+        return key
+
+    def generation(self, path):
+        return self.objects[path][1] if path in self.objects else 0
+
+    def write(self, path, content):
+        self.last_generation += 1_234_567
+        self.objects[path] = (content, self.last_generation)
+        return self.last_generation
+
+    def put_posts(self, path, posts):
+        return self.write(path, json.dumps(posts, ensure_ascii=False, indent=4).encode('utf-8'))
+
+    def raw(self, path=AGG_PATH):
+        return self.objects[path][0]
+
+    def posts(self, path=AGG_PATH):
+        return json.loads(self.raw(path).decode('utf-8')) if path in self.objects else []
+
+    def other_run_writes(self, *posts):
+        """다른 실행의 정상적인 쓰기: 지금 내용에 자기 글을 합쳐(자기 글이 앞, url 중복 없음) 올린다."""
+        urls = {post['url'] for post in posts if 'url' in post}
+        self.put_posts(AGG_PATH, list(posts) + [post for post in self.posts() if post.get('url') not in urls])
+
+
+class _FakeStorageBlob:
+    def __init__(self, storage, path, generation):
+        self.storage, self.path, self.generation = storage, path, generation
+
+    def exists(self):
+        return self.path in self.storage.objects
+
+    def download_as_bytes(self, if_generation_match=None):
+        self.storage.step('download', self.path)
+        current = self.storage.generation(self.path)
+        if current == 0 or (self.generation is not None and self.generation != current):
+            self.storage.stale_reads += 1
+            raise NotFound(self.path)
+        if if_generation_match is not None and if_generation_match != current:
+            raise PreconditionFailed(self.path)
+        return self.storage.raw(self.path)
+
+    def upload_from_string(self, data, content_type='text/plain', if_generation_match=None):
+        assert isinstance(data, bytes) and content_type == 'application/json'
+        key = self.storage.step('upload', self.path)
+        if if_generation_match is not None and if_generation_match != self.storage.generation(self.path):
+            raise PreconditionFailed(self.path)
+        self.generation = self.storage.write(self.path, data)
+        self.storage.saved.append(json.loads(data.decode('utf-8')))
+        if key in self.storage.after:
+            self.storage.after[key]()
+
+    def upload_from_filename(self, filename):
+        with open(filename, 'rb') as f:
+            self.generation = self.storage.write(self.path, f.read())
+
+
+@pytest.fixture
+def storage_env(tmp_path, mocker):
+    """resume_env 와 같은 환경이지만 GCS 함수는 실제 코드이고 그 아래 storage 모듈만 FakeStorage 다."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    storage = FakeStorage()
+    gemini = FakeGemini()
+    mocker.patch.object(tweet_summarizer, 'pjt_home_path', str(tmp_path))
+    mocker.patch.object(tweet_summarizer.gcs_download_json, 'storage', storage)
+    mocker.patch.object(tweet_summarizer.gcs_upload_json, 'storage', storage)
+    mocker.patch.object(tweet_summarizer, 'call_gemini_api', side_effect=gemini)
+    return ResumeEnv(data_dir, storage, gemini)
+
+
+_THREE_USERS = ['u1', 'u2', 'u3']
+_OLD_NO_URL = {"id": "old_nourl", "text": "tiny"}
+_RUN_NO_URL = {"id": "run_nourl", "text": "tiny"}
+
+
+def _write_three_users(env):
+    """u1(긴 글 + url 없는 글), u2, u3. 요약된 모습의 목록을 돌려준다."""
+    p1, p2, p3 = _make_post('1a', _long_text('1a')), _make_post('2a', _mid_text('2a')), _make_post('3a', _mid_text('3a'))
+    env.write_user('u1', [p1, _RUN_NO_URL])
+    env.write_user('u2', [p2])
+    env.write_user('u3', [p3])
+    return [_expected_long(p1), _RUN_NO_URL, _expected_mid(p2), _expected_mid(p3)]
+
+
+def _run_expecting_exit_1(**kwargs):
+    with pytest.raises(SystemExit) as exc_info:
+        tweet_summarizer.main(BASE_YMD, gcs_mode=True, **kwargs)
+    assert exc_info.value.code == 1
+
+
+def _by_json(posts):
+    return sorted(json.dumps(post, ensure_ascii=False, sort_keys=True) for post in posts)
+
+
+@pytest.mark.parametrize("today_exists", [True, False], ids=["today_exists", "today_missing"])
+@pytest.mark.parametrize("points", [(1,), (2,), (3,), (1, 2), (2, 3), (3, 4), (1, 3, 5), (1, 2, 4, 5, 7, 8)],
+                         ids=lambda points: "-".join(map(str, points)))
+def test_other_run_writes_before_any_save_are_all_kept(storage_env, points, today_exists):
+    """
+    n 번째 올리기 직전마다 다른 실행이 새 글·이번 실행과 같은 url 의 글·url 없는 글을 써도(한 저장에 연속 2번까지),
+    최종 누적에 다른 실행의 글·이번 처리분·원래 글이 정확히 한 건씩 남고 같은 url 은 이번 결과다.
+    """
+    env = storage_env
+    mine = _write_three_users(env)
+    old_posts = [_summarized_long('old'), _OLD_NO_URL] if today_exists else []
+    if today_exists:
+        env.gcs.put_posts(AGG_PATH, old_posts)
+    env.gcs.put_posts(PREV_AGG_PATH, [_summarized_long('prev')])
+    others = []
+    for n in points:
+        written = [_summarized_long(f'other{n}'), {"id": f"other_nourl{n}", "text": "tiny"}]
+        others += written
+        env.gcs.before[('upload', n)] = lambda written=written: env.gcs.other_run_writes(
+            *written, _summarized_long('1a', title="다른 실행의 제목"))
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=_THREE_USERS)
+
+    agg = env.gcs.posts()
+    assert _by_json(agg) == _by_json(mine + others + old_posts)
+    assert agg[:len(mine)] == mine
+    assert env.gcs.ops.count('upload') == len(_THREE_USERS) + len(points), "충돌한 만큼만 다시 올린다"
+    assert (env.data_dir / AGG_FILE).read_bytes() == env.gcs.raw() == tweet_summarizer.serialize_posts(agg)
+    assert len(env.gemini.calls) == 5, "충돌해도 다시 요약하지 않는다"
+    assert env.gcs.posts(PREV_AGG_PATH) == [_summarized_long('prev')]
+
+
+def test_three_conflicts_in_later_save_exit_1_and_keep_all_saved_posts(storage_env):
+    """두 번째 계정의 저장이 세 번 모두 충돌하면 exit 1 이고, GCS 는 다른 실행이 마지막에 쓴 바이트 그대로(앞서 저장한 u1 포함)다."""
+    env = storage_env
+    mine = _write_three_users(env)
+    env.gcs.put_posts(AGG_PATH, [_OLD_NO_URL])
+    last_written = []
+
+    def interfere(n):
+        env.gcs.other_run_writes(_summarized_long(f'other{n}'))
+        last_written.append(env.gcs.raw())
+
+    for n in (2, 3, 4, 5):
+        env.gcs.before[('upload', n)] = lambda n=n: interfere(n)
+
+    _run_expecting_exit_1(tweet_usernames=_THREE_USERS)
+
+    assert env.gcs.ops == ['lookup', 'download', 'upload', 'upload', 'lookup', 'download', 'upload', 'lookup', 'download', 'upload']
+    assert len(last_written) == 3 and env.gcs.raw() == last_written[-1]
+    assert env.gcs.posts() == [_summarized_long(f'other{n}') for n in (4, 3, 2)] + mine[:2] + [_OLD_NO_URL]
+    assert env.local_json(AGG_FILE) == mine[:2] + [_OLD_NO_URL], "로컬 파일은 마지막으로 저장에 성공한 내용이다"
+    assert env.gemini.calls[-1][1] == _mid_text('2a'), "u3 는 요약하지 않는다"
+
+    # 다음 배치가 이어 받는다: 저장된 u1 은 재사용하고 모든 글이 남는다
+    env.gcs.before.clear()
+    env.gemini.calls.clear()
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=_THREE_USERS)
+    assert [text for _, text in env.gemini.calls] == [_mid_text('2a'), _mid_text('3a')]
+    assert _by_json(env.gcs.posts()) == _by_json(mine + [_summarized_long(f'other{n}') for n in (2, 3, 4)] + [_OLD_NO_URL])
+
+
+@pytest.mark.parametrize("failure", ["lookup_forbidden", "lookup_unavailable", "changed_between_lookup_and_download", "broken"])
+def test_conflict_reread_failure_exits_1_and_leaves_other_run_content(storage_env, failure):
+    """충돌 뒤 다시 읽기가 GCS 예외이거나 깨진 파일이면 더 올리지 않고 exit 1. GCS 는 다른 실행이 쓴 바이트 그대로다."""
+    env = storage_env
+    mine = _write_three_users(env)
+    env.gcs.put_posts(AGG_PATH, [_summarized_long('old')])
+    expected_raw = []
+
+    def interfere(tag, raw=None):
+        if raw is None:
+            env.gcs.other_run_writes(_summarized_long(tag))
+        else:
+            env.gcs.write(AGG_PATH, raw)
+        expected_raw.append(env.gcs.raw())
+
+    def fail(error):
+        raise error
+
+    env.gcs.before[('upload', 2)] = lambda: interfere('other1', b'[{"url": "cut' if failure == "broken" else None)
+    if failure == "lookup_forbidden":
+        env.gcs.before[('lookup', 2)] = lambda: fail(Forbidden("no access"))
+    elif failure == "lookup_unavailable":
+        env.gcs.before[('lookup', 2)] = lambda: fail(ServiceUnavailable("backend error"))
+    elif failure == "changed_between_lookup_and_download":
+        env.gcs.before[('download', 2)] = lambda: interfere('other2')
+
+    _run_expecting_exit_1(tweet_usernames=_THREE_USERS)
+
+    assert env.gcs.raw() == expected_raw[-1]
+    assert env.gcs.ops.count('upload') == 2
+    assert not (env.data_dir / 'summarized_posts.json').exists()
+    if failure != "broken":
+        saved = env.gcs.posts()
+        assert all(post in saved for post in mine[:2] + [_summarized_long('old'), _summarized_long('other1')])
+
+
+@pytest.mark.parametrize("failure", ["forbidden", "changed_between_lookup_and_download"])
+def test_today_agg_start_read_failure_exits_1_before_gemini(storage_env, failure):
+    """시작할 때 당일 누적을 읽지 못하면(조회와 내려받기 사이에 바뀐 것 포함) Gemini 호출·쓰기 0회로 중단한다."""
+    env = storage_env
+    _write_three_users(env)
+    env.gcs.put_posts(AGG_PATH, [_summarized_long('old')])
+
+    def interfere():
+        if failure == "forbidden":
+            raise Forbidden("no access")
+        env.gcs.other_run_writes(_summarized_long('other'))
+
+    env.gcs.before[('download', 1)] = interfere
+
+    _run_expecting_exit_1(tweet_usernames=_THREE_USERS)
+
+    assert env.gemini.calls == []
+    assert env.gcs.ops == ['lookup', 'download']
+    assert env.gcs.posts() == ([] if failure == "forbidden" else [_summarized_long('other')]) + [_summarized_long('old')]
+    assert list(env.gcs.objects) == [AGG_PATH]
+
+
+def test_upload_error_other_than_conflict_is_not_retried(storage_env):
+    """올리기가 412 가 아닌 GCS 예외로 실패하면 다시 읽거나 올리지 않고 exit 1. 앞서 저장한 내용은 그대로다."""
+    env = storage_env
+    mine = _write_three_users(env)
+
+    def fail():
+        raise ServiceUnavailable("backend error")
+
+    env.gcs.before[('upload', 2)] = fail
+
+    _run_expecting_exit_1(tweet_usernames=_THREE_USERS)
+
+    assert env.gcs.ops == ['lookup', 'upload', 'upload']
+    assert env.gcs.posts() == mine[:2]
+    assert env.local_json(AGG_FILE) == mine[:2]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_save_committed_but_reported_as_conflict_is_harmless(storage_env, n):
+    """서버에는 저장됐는데 응답을 잃어 라이브러리 재시도가 412 를 받은 경우: 자기 글과 합쳐 다시 올리고 글이 늘거나 줄지 않는다."""
+    env = storage_env
+    mine = _write_three_users(env)
+    env.gcs.put_posts(AGG_PATH, [_summarized_long('old'), _OLD_NO_URL])
+
+    def lose_response():
+        raise PreconditionFailed("retried after lost response")
+
+    env.gcs.after[('upload', n)] = lose_response
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=_THREE_USERS)
+
+    assert env.gcs.ops.count('upload') == 4
+    assert env.gcs.posts() == mine + [_summarized_long('old'), _OLD_NO_URL]
+
+
+class _TwoRuns:
+    """
+    요약기 실행 A·B 를 스레드 두 개로 돌리되 한 번에 하나만 움직이게 한다. 당일 누적 파일의 GCS 동작 직전마다 order 에서
+    한 글자를 꺼내 그 실행에 차례를 넘긴다 (다 쓰면 하던 실행이 끝까지 간다). exits 에 종료 코드를 남긴다.
+    """
+
+    def __init__(self, order, run_main):
+        self.order, self.run_main = list(order), run_main
+        self.exits = {}
+        self.turn = 'A'
+        self.changed = threading.Condition()
+
+    def _hand_over(self, me, to):
+        with self.changed:
+            self.turn = me if to in self.exits else to
+            self.changed.notify_all()
+            if me not in self.exits:
+                assert self.changed.wait_for(lambda: self.turn == me, timeout=30)
+
+    def gate(self):
+        me = threading.current_thread().name
+        self._hand_over(me, self.order.pop(0) if self.order else me)
+
+    def _run(self):
+        me = threading.current_thread().name
+        with self.changed:
+            assert self.changed.wait_for(lambda: self.turn == me, timeout=30)
+        code = 'crashed'
+        try:
+            self.run_main(me)
+            code = 0
+        except SystemExit as e:
+            code = e.code
+        finally:
+            self.exits[me] = code
+            self._hand_over(me, 'B' if me == 'A' else 'A')
+
+    def run(self):
+        threads = [threading.Thread(target=self._run, name=name, daemon=True) for name in 'AB']
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert not any(thread.is_alive() for thread in threads)
+        return self.exits
+
+
+@pytest.mark.parametrize("today_exists", [True, False], ids=["today_exists", "today_missing"])
+def test_two_real_runs_in_every_order_never_lose_saved_posts(storage_env, tmp_path, today_exists):
+    """
+    요약기 실행 두 개(각자 작업 폴더·계정 2개, 같은 url 1건과 url 없는 글 포함)를 GCS 동작 단위로 번갈아 돌린다.
+    차례 7번의 모든 조합(2^7)에서: 한 번이라도 저장된 글은 최종 누적에 정확히 한 건 남고, 정상 종료한 실행의 글은 모두 있으며,
+    실행이 exit 1 로 끝나는 것은 조회와 내려받기 사이에 파일이 바뀐 경우뿐이다.
+    """
+    env = storage_env
+    shared = _make_post('shared', _mid_text('shared'))
+    old_posts = [_summarized_long('old'), _OLD_NO_URL] if today_exists else []
+    run_posts = {}
+    for run in 'AB':
+        work_dir = tmp_path / run
+        work_dir.mkdir()
+        no_url, own1, own2 = {"id": f"{run}_nourl", "text": "tiny"}, *(_make_post(f'{run}{n}', _mid_text(f'{run}{n}')) for n in '12')
+        for user, posts in (('u1', [own1, no_url]), ('u2', [shared, own2])):
+            (work_dir / f"{user}_posts.json").write_text(json.dumps({"data": posts}), encoding='utf-8')
+        run_posts[run] = [_expected_mid(own1), no_url, _expected_mid(shared), _expected_mid(own2)]
+
+    def run_main(run):
+        tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2'], data_dir=str(tmp_path / run))
+
+    outcomes, conflicts = Counter(), 0
+    for order in itertools.product('AB', repeat=7):
+        storage = env.gcs
+        storage.objects.clear()
+        storage.ops.clear()
+        storage.saved.clear()
+        storage.stale_reads = 0
+        if today_exists:
+            storage.put_posts(AGG_PATH, old_posts)
+        two_runs = _TwoRuns(order, run_main)
+        storage.gate = two_runs.gate
+
+        exits = two_runs.run()
+
+        final = _by_json(storage.posts())
+        assert len(final) == len(set(final)) and len({p['url'] for p in storage.posts() if 'url' in p}) == sum(
+            'url' in p for p in storage.posts()), order
+        must_remain = old_posts + [post for content in storage.saved for post in content]
+        must_remain += [post for run in 'AB' if exits[run] == 0 for post in run_posts[run]]
+        assert set(_by_json(must_remain)) == set(final), order
+        assert sorted(exits) == ['A', 'B'] and list(exits.values()).count(1) == storage.stale_reads, (order, exits)
+        assert set(exits.values()) <= {0, 1}, (order, exits)
+        outcomes[tuple(sorted(exits.items()))] += 1
+        conflicts += storage.ops.count('upload') - len(storage.saved)
+
+    assert outcomes[(('A', 0), ('B', 0))] > 0 and conflicts > 0, "충돌이 실제로 일어나는 순서가 들어 있어야 한다"
+
+
+def test_gcs_mode_false_creates_no_storage_client(storage_env):
+    """gcs_mode=False 이면 기존·새 GCS 함수를 하나도 부르지 않는다 (storage 클라이언트 생성 0회)."""
+    env = storage_env
+    mine = _write_three_users(env)
+    env.gcs.put_posts(AGG_PATH, [_summarized_long('old')])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=False, tweet_usernames=_THREE_USERS)
+
+    assert env.gcs.clients == 0 and env.gcs.ops == []
+    assert env.gcs.posts() == [_summarized_long('old')]
+    assert env.local_json('summarized_posts.json') == mine
+    assert not (env.data_dir / AGG_FILE).exists()
+
+
+def test_save_agg_default_data_dir_is_resolved_at_call_time(storage_env, tmp_path, monkeypatch):
+    """data_dir 를 주지 않은 저장은 부르는 시점의 {pjt_home_path}/data 에 쓴다 (정의 시점에 굳히지 않음)."""
+    env = storage_env
+    moved_home = tmp_path / "moved"
+    (moved_home / "data").mkdir(parents=True)
+    monkeypatch.setattr(tweet_summarizer, 'pjt_home_path', str(moved_home))
+    posts = [_summarized_long('1a')]
+
+    saved = tweet_summarizer.save_summarized_posts_agg(posts, tweet_summarizer.AggSnapshot([], 0), BASE_YMD)
+
+    assert saved == tweet_summarizer.AggSnapshot(posts, env.gcs.generation(AGG_PATH))
+    assert (moved_home / "data" / AGG_FILE).read_bytes() == env.gcs.raw()
+    assert not (env.data_dir / AGG_FILE).exists()
+
+
+# --- 작업 폴더 (data_dir) ---
+
+@pytest.mark.parametrize("gcs_mode", [True, False])
+def test_summarizer_reads_inputs_and_writes_outputs_in_given_data_dir(resume_env, tmp_path, gcs_mode):
+    """data_dir 를 주면 수집 파일을 그 폴더에서 읽고 결과도 그 폴더에만 쓴다. 기본 폴더의 예전 파일은 읽지도 바꾸지도 않는다."""
+    env = resume_env
+    stale = _make_post('stale', _mid_text('stale'))
+    env.write_user('u1', [stale])
+    env.write_user('u2', [stale])
+    default_files = {path.name: path.read_bytes() for path in env.data_dir.iterdir()}
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    p1 = _make_post('1a', _long_text('1a'))
+    (work_dir / "u1_posts.json").write_text(json.dumps({"data": [p1]}, ensure_ascii=False), encoding='utf-8')
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=gcs_mode, tweet_usernames=['u1', 'u2'], data_dir=str(work_dir))
+
+    expected = [_expected_long(p1)]
+    outputs = ['summarized_posts.json'] + ([AGG_FILE] if gcs_mode else [])
+    assert sorted(path.name for path in work_dir.iterdir()) == sorted(outputs + ['u1_posts.json'])
+    for file_name in outputs:
+        assert json.loads((work_dir / file_name).read_text(encoding='utf-8')) == expected
+    assert {path.name: path.read_bytes() for path in env.data_dir.iterdir()} == default_files
+    if gcs_mode:
+        assert env.gcs.get(BASE_YMD, AGG_FILE) == expected
+        assert (BASE_YMD, 'summarized_posts.json') not in env.gcs.store
+    else:
+        assert env.gcs.uploads == [] and env.gcs.downloads == []
 
 
 # --- 지연 초기화 · fork/스레드 안전성 · 의존성 주입 · 설정 오류 전파 ---
@@ -2503,12 +3293,12 @@ def test_client_dependency_injection_without_config_json(tmp_path, monkeypatch, 
     assert out_posts[0]["translated_text"] == "주입 번역 결과"
 
     # 3) main
-    gcs = FakeGcs(data_dir)
-    mocker.patch.object(tweet_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=gcs.download)
-    mocker.patch.object(tweet_summarizer.gcs_upload_json, "upload_local_file_to_gcs", side_effect=gcs.upload)
+    gcs = FakeGcs()
+    gcs.patch(mocker)
 
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=["u1"], client=fake_client)
-    assert gcs.get(BASE_YMD, "summarized_posts.json")[0]["translated_text"] == "주입 번역 결과"
+    mail_posts = json.loads((data_dir / "summarized_posts.json").read_text(encoding="utf-8"))
+    assert mail_posts[0]["translated_text"] == "주입 번역 결과"
     assert gcs.get(BASE_YMD, "summarized_posts_agg.json")[0]["translated_text"] == "주입 번역 결과"
 
 
@@ -2532,9 +3322,8 @@ def test_main_aborts_safely_on_config_error_without_saving_or_uploading(tmp_path
     monkeypatch.setattr(tweet_summarizer, "client", None)
     monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
 
-    gcs = FakeGcs(data_dir)
-    mocker.patch.object(tweet_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=gcs.download)
-    mocker.patch.object(tweet_summarizer.gcs_upload_json, "upload_local_file_to_gcs", side_effect=gcs.upload)
+    gcs = FakeGcs()
+    gcs.patch(mocker)
 
     post = _make_post("err1", _mid_text("err1"))
     (data_dir / "u1_posts.json").write_text(json.dumps({"data": [post]}, ensure_ascii=False), encoding="utf-8")
@@ -2557,11 +3346,10 @@ def test_main_succeeds_without_config_json_when_zero_gemini_calls_needed(tmp_pat
     monkeypatch.setattr(tweet_summarizer, "_gemini_blocked_until", 0.0)
     spy_get_client = mocker.spy(tweet_summarizer, "get_gemini_client")
 
-    gcs = FakeGcs(data_dir)
+    gcs = FakeGcs()
     reused_post = _summarized_long("reused1")
     gcs.put(BASE_YMD, "summarized_posts_agg.json", [reused_post])
-    mocker.patch.object(tweet_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=gcs.download)
-    mocker.patch.object(tweet_summarizer.gcs_upload_json, "upload_local_file_to_gcs", side_effect=gcs.upload)
+    gcs.patch(mocker)
 
     raw_reused = _make_post("reused1", _long_text("reused1"))
     korean_short = _make_post("ko1", "한국어로 작성된 짧은 기술 뉴스 트윗입니다.")
@@ -2573,7 +3361,7 @@ def test_main_succeeds_without_config_json_when_zero_gemini_calls_needed(tmp_pat
     tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=["u1"])
 
     spy_get_client.assert_not_called()
-    saved_posts = gcs.get(BASE_YMD, "summarized_posts.json")
+    saved_posts = json.loads((data_dir / "summarized_posts.json").read_text(encoding="utf-8"))
     assert len(saved_posts) == 2
     assert saved_posts[0] == reused_post
     assert saved_posts[1]["translated_text"] == ""

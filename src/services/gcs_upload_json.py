@@ -5,6 +5,7 @@ import traceback
 import datetime as dt
 
 import pytz
+from google.api_core.exceptions import PreconditionFailed
 from google.cloud import storage
 
 src_path = os.path.dirname(__file__)
@@ -20,6 +21,9 @@ stream_log.setFormatter(formatter)
 logger.addHandler(stream_log)
 
 kst_timezone = pytz.timezone('Asia/Seoul')
+
+class GcsGenerationConflict(Exception):
+    """조건부 쓰기의 generation 조건이 맞지 않아(읽은 뒤 다른 실행이 파일을 바꾸거나 만들어) 올리지 않았을 때의 예외"""
 
 def upload_local_file_to_gcs(local_file_path: str, 
                              bucket_name: str ='gcs-private-pjt-data', 
@@ -65,6 +69,50 @@ def upload_local_file_to_gcs(local_file_path: str,
     
     return 0
             
+def upload_bytes_if_generation_match(content: bytes,
+                                     file_name: str,
+                                     generation: int,
+                                     bucket_name: str = 'gcs-private-pjt-data',
+                                     gcs_base_path: str = 'news_data',
+                                     date_str: str = '20000101',
+                                     content_type: str = 'application/json') -> int:
+    """
+    GCS 파일의 지금 generation 이 읽을 때와 같을 때만 내용을 올립니다. (다른 실행의 변경을 덮어쓰지 않는 조건부 쓰기)
+
+    Args:
+        content (bytes): 올릴 내용.
+        file_name (str): GCS 내의 파일 이름 (예: 'summarized_posts_agg.json').
+        generation (int): 읽을 때의 generation (gcs_download_json.download_bytes_with_generation 의 반환값, 또는 이 함수가
+                          직전에 돌려준 값). 0 은 "파일이 없을 때만 만든다"입니다.
+        bucket_name (str): GCS 버킷 이름.
+        gcs_base_path (str): GCS 버킷 내의 기본 경로 (예: 'news_data').
+        date_str (str, optional): GCS 경로에 사용할 날짜 문자열 (YYYYMMDD 형식).
+                                  지정하지 않으면 과거 날짜 (20000101) 를 사용합니다.
+        content_type (str): 올릴 파일의 content type.
+
+    Returns:
+        int: 올린 파일의 새 generation (이어서 다시 쓸 때의 조건)
+
+    Raises:
+        GcsGenerationConflict: 조건이 맞지 않아 올리지 않았을 때
+        Exception: 그 밖의 GCS 예외는 그대로 올립니다.
+    """
+    blob_name = f"{gcs_base_path}/{date_str}/{file_name}"
+
+    try:
+        blob = storage.Client().bucket(bucket_name).blob(blob_name)
+        blob.upload_from_string(content, content_type=content_type, if_generation_match=generation)
+    except PreconditionFailed as e:
+        raise GcsGenerationConflict(f"'gs://{bucket_name}/{blob_name}' 이 읽은 뒤 바뀌어 올리지 않았습니다 "
+                                    f"(조건 generation {generation})") from e
+    except Exception as e:
+        logger.error(f"'{file_name}' upload fail!!! => {e}")
+        raise
+
+    logger.info(f"finish to upload '{file_name}' to 'gs://{bucket_name}/{blob_name}' "
+                f"(generation {generation} -> {blob.generation})")
+    return blob.generation
+
 def main(target_news_site: str, base_ymd: str):
     """
     articles.json 파일 GCS 업로드 메인 배치

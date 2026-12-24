@@ -64,6 +64,10 @@ KIND_LABELS = {
 _OBJECT_PARTICLES = {KIND_DATA: "를"}   # 예외 메시지의 목적격 조사 (나머지는 "을")
 OUTSIDE_TEST = "(수집 단계 또는 테스트 밖)"
 
+# 테스트를 돌리는 셸에 BATCH_WORK_DIR 가 있으면(로컬 서버에서 결과를 data/ 에 남길 때 쓰는 값) run_tweet_batch 등을 부르는 테스트가
+# 임시 폴더 대신 그 폴더(실제 data/ 일 수 있음)를 쓰려 하므로, 테스트 프로세스에서는 없는 것으로 둔다.
+os.environ.pop("BATCH_WORK_DIR", None)
+
 LOCAL_HOST_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
 BROWSER_EXECUTABLES = frozenset({
     "chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",

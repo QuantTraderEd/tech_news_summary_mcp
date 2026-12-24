@@ -3,6 +3,8 @@ import site
 import logging
 import pytest
 
+from google.api_core.exceptions import Forbidden, PreconditionFailed
+
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
@@ -194,6 +196,70 @@ def test_default_date_string(mock_gcs, mock_os_path, caplog_setup):
 
     # 로그 메시지에서도 기본 날짜가 사용되었는지 확인합니다.
     assert f"start upload '{local_file}' file to 'gs://{bucket_name}/{gcs_base}/20000101/'..." in caplog_setup.text
+
+# --- upload_bytes_if_generation_match (generation 조건부 쓰기) ---
+
+def _set_generation_on_upload(mock_blob, generation):
+    """업로드가 끝난 뒤에만 blob.generation 이 새 값이 되게 한다 (실제 라이브러리는 업로드 응답으로 속성을 채움)"""
+    mock_blob.generation = None
+
+    def upload(*args, **kwargs):
+        mock_blob.generation = generation
+
+    mock_blob.upload_from_string.side_effect = upload
+
+
+def test_upload_bytes_if_generation_match_passes_condition_and_returns_new_generation(mock_gcs):
+    """읽을 때의 generation 을 조건으로 올리고, 다음 저장의 조건으로 쓸 새 generation 을 돌려준다."""
+    mock_client, mock_bucket, mock_blob = mock_gcs
+    _set_generation_on_upload(mock_blob, 8)
+    content = "[\"한글 🚀\"]".encode("utf-8")
+
+    ret = gcs_upload_json.upload_bytes_if_generation_match(content, 'summarized_posts_agg.json', 7, date_str='20261115')
+
+    assert ret == 8
+    mock_client.bucket.assert_called_once_with('gcs-private-pjt-data')
+    mock_bucket.blob.assert_called_once_with('news_data/20261115/summarized_posts_agg.json')
+    mock_blob.upload_from_string.assert_called_once_with(content, content_type='application/json', if_generation_match=7)
+
+
+def test_upload_bytes_generation_zero_creates_only_when_absent(mock_gcs):
+    """generation 0 은 빠뜨리지 않고 그대로 조건(파일이 없을 때만 만들기)으로 넘긴다."""
+    _, mock_bucket, mock_blob = mock_gcs
+    _set_generation_on_upload(mock_blob, 1)
+
+    ret = gcs_upload_json.upload_bytes_if_generation_match(b"[]", 'x.json', 0, bucket_name='b', gcs_base_path='base',
+                                                           date_str='20261115', content_type='text/plain')
+
+    assert ret == 1
+    mock_bucket.blob.assert_called_once_with('base/20261115/x.json')
+    mock_blob.upload_from_string.assert_called_once_with(b"[]", content_type='text/plain', if_generation_match=0)
+
+
+@pytest.mark.parametrize("generation", [0, 7])
+def test_upload_bytes_precondition_failed_raises_generation_conflict(mock_gcs, generation):
+    """그 사이 다른 실행이 파일을 바꿨으면(또는 먼저 만들었으면) GcsGenerationConflict 를 올리고 다시 올리지 않는다."""
+    _, _, mock_blob = mock_gcs
+    mock_blob.upload_from_string.side_effect = PreconditionFailed("conditionNotMet")
+
+    with pytest.raises(gcs_upload_json.GcsGenerationConflict) as exc_info:
+        gcs_upload_json.upload_bytes_if_generation_match(b"[]", 'x.json', generation, date_str='20261115')
+
+    assert 'news_data/20261115/x.json' in str(exc_info.value)
+    mock_blob.upload_from_string.assert_called_once()
+
+
+def test_upload_bytes_other_gcs_errors_are_not_treated_as_conflict(mock_gcs):
+    """조건 불일치(412)가 아닌 GCS 예외는 충돌로 바꾸지 않고 그대로 올린다."""
+    _, _, mock_blob = mock_gcs
+    error = Forbidden("no access")
+    mock_blob.upload_from_string.side_effect = error
+
+    with pytest.raises(Forbidden) as exc_info:
+        gcs_upload_json.upload_bytes_if_generation_match(b"[]", 'x.json', 7, date_str='20261115')
+
+    assert exc_info.value is error
+
 
 # --- main 함수 테스트 케이스들 ---
 
