@@ -13,7 +13,13 @@
     - 이메일 발송 모듈: 요약된 뉴스를 **SMTP(Simple Mail Transfer Protocol)** 를 통해 지정된 수신자에게 이메일로 발송
 
 ## 뉴스 수집·요약
-- **수집·요약 대상**: ZDNet Korea(반도체·자동차·배터리·컴퓨팅), 디일렉(반도체·자동차·배터리), ETNEWS(전자·SW·IT) 3개 매체 10개 섹션입니다. 섹션마다 `data/{섹션}_articles.json` 에 저장하며(`{섹션}` 값은 `src/services/news_summarizer.py` 의 `NEWS_SOURCE_LIST`), 자동차·배터리 4개 섹션도 요약합니다.
+- **수집·요약 대상**: ZDNet Korea(반도체·자동차·배터리·컴퓨팅), 디일렉(반도체·배터리·방산‧에너지), ETNEWS(전자·SW·IT) 3개 매체 10개 섹션입니다. 섹션마다 `data/{섹션}_articles.json` 에 저장하며(`{섹션}` 값은 `src/services/news_summarizer.py` 의 `NEWS_SOURCE_LIST`), 자동차·배터리·방산‧에너지 4개 섹션도 요약합니다.
+- **User-Agent**: 데스크톱 브라우저 값만 무작위로 골라 씁니다(3개 매체 공통). 모바일 User-Agent 에는 사이트가 다른 구조의 화면을 줘서 같은 기사가 다른 형태로 저장되기 때문입니다.
+- **수집 기간과 쪽 넘김 (ZDNet·디일렉)**: 기준 일자의 전전일 00:00 ~ 당일 24:00(달력 3일) 기사를 모읍니다. 목록은 수집 기간 안의 새 기사가 없는 쪽을 만날 때까지 넘기며, 상한은 ZDNet 8쪽, 디일렉 3쪽입니다. 상한 쪽에도 기간 안의 새 기사가 있으면 `쪽수 상한(N쪽)에 닿았습니다…` WARNING 을 남깁니다.
+- **재시도와 연속 실패 차단 (ZDNet·디일렉)**: 타임아웃·연결 오류와 HTTP 429·500·502·503·504 는 2초·4초를 쉬고 최대 3번 시도합니다. 재시도까지 실패한 기사 요청이 3번 이어지면 그 섹션의 남은 기사는 요청하지 않습니다.
+- **수집 집계 로그 (ZDNet·디일렉)**: 섹션 파일을 쓴 뒤 `[수집 집계] {파일 이름}: 기간 내 기사 N건, 본문 빈 기사 M건` 한 줄을 남기며, 0건이면 WARNING 입니다. 본문 대신 수집 실패 문구가 저장된 기사는 `본문 빈 기사` 에 세지 않습니다.
+- **기자 이름 (ZDNet·디일렉)**: 수집 파일(`{섹션}_articles.json`) 항목에 `author` 키가 있습니다(기자 이름이 없으면 빈 값).
+- **디일렉**: 목록 화면 제목이 요청한 섹션과 다르면 ERROR 로그를 남기고 목록 읽기를 멈춥니다(1쪽에서 다르면 그 섹션은 0건). 회원 전용 기사는 본문이 비어 요약되지 않습니다.
 - **결과 파일**: `summarized_news.json` 을 GCS `news_data/{yyyymmdd}/`(뉴스 기준 일자. 배치에서는 KST 당일)에 올립니다. 항목 키는 `title`, `date`, `url`, `summary` 4개입니다.
 - **요약 재사용**: 요약 전에 GCS 의 당일·전일 `summarized_news.json` 을 읽어, 같은 URL 의 요약이 있으면 Gemini 를 부르지 않고 글자 그대로 다시 씁니다(당일 우선). 기사가 고쳐져도 URL 이 같으면 다시 요약하지 않습니다.
   - `요약 실패:` 로 시작하는 실패 문구, 불렛(`-`, `*`, `•` + 공백)으로 시작하지 않는 요약, 원문이 없다는 안내 문구가 든 요약은 재사용하지 않습니다.
@@ -458,6 +464,7 @@ tech_news_summary_mcp/
 │       ├── gcs_download_json.py       # GCS -> 로컬 다운로드
 │       ├── gcs_upload_json.py         # 로컬 -> GCS 업로드
 │       ├── gemini_config.py           # Gemini API 설정(config.json) 공통 로더
+│       ├── news_crawler_common.py     # 뉴스 크롤러 공통 도우미(요청 헤더·재시도·본문 글 추출)
 │       ├── news_crawler_etnews.py     # ETNEWS 뉴스 크롤러
 │       ├── news_crawler_thelec.py     # 디일렉 뉴스 크롤러
 │       ├── news_crawler_zdnet.py      # ZDNet Korea 뉴스 크롤러
