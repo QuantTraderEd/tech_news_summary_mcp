@@ -11,15 +11,18 @@ import datetime as dt
 import pytz
 import pandas as pd
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Request, Response
 from fastapi import BackgroundTasks
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
+
+from src.batch_request import BACKGROUND_BATCH_TYPES, BatchRequest
 
 from src.services import gcs_upload_json
 from src.services import gcs_download_json
@@ -53,10 +56,15 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Pydantic 모델을 사용하여 요청 본문 유효성 검사
-class BatchParams(BaseModel):
-    batch_type: str
-    params: dict = Field(default_factory=dict)
+@app.exception_handler(RequestValidationError)
+async def handle_invalid_batch_request(request: Request, exc: RequestValidationError):
+    """
+    요청 본문이 요청 모델(src/batch_request.py)에 맞지 않을 때 원인을 로그에 남기고, FastAPI 기본 응답(422)을 그대로 돌려준다.
+    로그에는 오류마다 종류와 위치만 적는다. (요청이 보낸 값은 옮기지 않는다)
+    """
+    errors = ", ".join(f"type={error['type']} loc={error['loc']}" for error in exc.errors())
+    logger.warning(f"[배치 요청 거부] {errors}")
+    return await request_validation_exception_handler(request, exc)
 
 @app.get("/")
 async def health_check():
@@ -113,42 +121,42 @@ def run_batch_and_respond(batch_type: str, batch_func):
 # async def 로 바꾸지 않는다: 배치가 이벤트 루프를 막아 GET / (활성 검사)가 답하지 못하면 컨테이너가 재시작된다.
 # (def 엔드포인트는 스레드 풀에서 돈다)
 @app.post("/execute-batch")
-def execute_batch(payload: BatchParams, backgroundtasks: BackgroundTasks):
+def execute_batch(payload: BatchRequest, backgroundtasks: BackgroundTasks):
     """
     워커 엔드포인트.
     정기 배치(news, tweet, tweet_2nd)는 응답 전에 끝까지 실행하고, 끝나면 200·실패하면 500 을 JSON 본문으로 돌려준다.
-    나머지(tweet_rerun, tweet_single_user, tweet_daily_dup)는 background 로 넘기고 바로 200(빈 본문)을 돌려준다.
+    나머지(BACKGROUND_BATCH_TYPES)는 background 로 넘기고 바로 200(빈 본문)을 돌려준다.
+    모르는 batch_type 이나 정기 배치에 정의되지 않은 키는 본문 검증에서 422 가 되어 여기까지 오지 않는다.
     """
     
     batch_type = payload.batch_type
-    params = payload.params
+    is_background = batch_type in BACKGROUND_BATCH_TYPES
+    params = payload.params if is_background else payload.params.model_dump()
     logger.info(f"Worker received task for batch_type: {batch_type} with params: {params}")
     
-    if batch_type == 'news':
-        return run_batch_and_respond(batch_type, run_news_batch)
-    elif batch_type == 'tweet':
-        return run_batch_and_respond(batch_type, run_tweet_batch)
-    elif batch_type == 'tweet_2nd':
-        return run_batch_and_respond(batch_type, run_tweet_2nd_batch)
-    elif batch_type == 'tweet_rerun':
-        base_ymd = params.get('base_ymd', None)
-        backgroundtasks.add_task(run_tweet_rerun_batch, base_ymd)
-    elif batch_type == "tweet_single_user":
-        base_ymd = params.get('base_ymd', None)
-        tweet_username = params.get('tweet_username', None)
-        backgroundtasks.add_task(run_tweet_single_user_batch, base_ymd, tweet_username)
-    elif batch_type == "tweet_daily_dup":
-        base_ymd = params.get('base_ymd', None)
-        mode = params.get('mode', 'default')
-        backgroundtasks.add_task(run_tweet_daily_dup_batch, base_ymd, mode)
-    else:
-        msg = f"Error: Unknown batch type '{batch_type}'."
-        logger.warning(msg)
-        # 호출 측(Cloud Scheduler 등)이 재시도하지 않도록 성공(2xx) 응답을 반환하는 것이 중요
-        return Response(status_code=204)
+    if is_background:
+        if batch_type == 'tweet_rerun':
+            base_ymd = params.get('base_ymd', None)
+            backgroundtasks.add_task(run_tweet_rerun_batch, base_ymd)
+        elif batch_type == "tweet_single_user":
+            base_ymd = params.get('base_ymd', None)
+            tweet_username = params.get('tweet_username', None)
+            backgroundtasks.add_task(run_tweet_single_user_batch, base_ymd, tweet_username)
+        elif batch_type == "tweet_daily_dup":
+            base_ymd = params.get('base_ymd', None)
+            mode = params.get('mode', 'default')
+            backgroundtasks.add_task(run_tweet_daily_dup_batch, base_ymd, mode)
 
-    logger.info(f"Successfully run batch.. batch will run background..: {batch_type}")
-    return Response(status_code=200) # background 로 넘겼으면 200 OK (배치의 성공 여부는 알 수 없음)
+        logger.info(f"Successfully run batch.. batch will run background..: {batch_type}")
+        return Response(status_code=200) # background 로 넘겼으면 200 OK (배치의 성공 여부는 알 수 없음)
+
+    if batch_type == 'news':
+        batch_func = run_news_batch
+    elif batch_type == 'tweet':
+        batch_func = run_tweet_batch
+    elif batch_type == 'tweet_2nd':
+        batch_func = run_tweet_2nd_batch
+    return run_batch_and_respond(batch_type, batch_func)
 
 def run_news_batch():
     base_ymd = dt.datetime.now(kst_timezone).strftime("%Y%m%d")
