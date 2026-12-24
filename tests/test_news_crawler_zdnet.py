@@ -1,5 +1,6 @@
 import os
 import site
+import importlib.util
 import pytest
 import requests
 import datetime as dt
@@ -1279,3 +1280,70 @@ def test_main_waits_once_per_request(mock_get, mock_sleep, run_main):
 
     assert mock_get.call_count == 4
     assert mock_sleep.call_args_list == [call(0.5)] * 4
+
+def test_interval_wait_uses_module_constant(mocker, mock_get, mock_sleep, ranged_crawler):
+    """간격은 0.5초이고, 목록·기사 대기는 모두 ZDNET_REQUEST_INTERVAL_SEC 값을 쓴다."""
+    assert news_crawler_zdnet.ZDNET_REQUEST_INTERVAL_SEC == 0.5
+    mocker.patch.object(news_crawler_zdnet, "ZDNET_REQUEST_INTERVAL_SEC", 7)
+    mock_get.side_effect = [make_response(list_page(news_post(101))), make_response(DESKTOP_ARTICLE_HTML)]
+
+    ranged_crawler.fetch_articles(max_pages=1)
+    ranged_crawler.fetch_article_content(ARTICLE_URL)
+
+    assert mock_sleep.call_args_list == [call(7), call(7)]
+
+def test_first_request_of_fresh_module_waits(mocker, mock_get, mock_sleep, mock_user_agent):
+    """
+    프로세스의 첫 요청(배치 첫 섹션의 첫 요청) 앞에서도 쉰다.
+    앞선 테스트가 남긴 모듈·클래스 상태가 끼지 않도록 모듈을 새 이름으로 다시 읽어 확인한다.
+    """
+    handlers = list(news_crawler_zdnet.logger.handlers)
+    spec = importlib.util.spec_from_file_location("news_crawler_zdnet_fresh", news_crawler_zdnet.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(fresh)
+    finally:
+        news_crawler_zdnet.logger.handlers[:] = handlers   # 같은 로거에 더해진 핸들러를 되돌린다
+    mocker.patch.object(fresh, "UserAgent", mock_user_agent)
+    mock_get.return_value = make_response(DESKTOP_ARTICLE_HTML)
+
+    fresh.NewsCrawler_ZDNet(BASE_URL).fetch_article_content(ARTICLE_URL)
+
+    assert mock_sleep.call_args_list == [call(0.5)]
+
+def test_main_wait_order_over_pages_with_failures(mock_get, mock_sleep, run_main):
+    """
+    main 한 번에서 목록 쪽과 기사마다 요청 직전에 0.5초를 한 번 쉰다.
+    재시도까지 실패해 건너뛰는 목록 쪽은 재시도 사이에 2초·4초만 쉬고, 재시도하지 않는 404 기사도 요청 전 한 번만 쉰다.
+    """
+    page2, page3, page4 = (f"{BASE_URL}&page={page}" for page in (2, 3, 4))
+    pages = {
+        BASE_URL: list_page(news_post(101)),
+        page3: list_page(news_post(102)),
+        page4: list_page(news_post(103, OUT_OF_RANGE)),
+        VIEW_URL + "102": DESKTOP_ARTICLE_HTML,
+    }
+    events = []
+    mock_sleep.side_effect = lambda seconds: events.append(("sleep", seconds))
+
+    def fake_get(url, **kwargs):
+        events.append(("get", url))
+        if url == page2:
+            raise requests.exceptions.ConnectionError("connection refused")
+        if url == VIEW_URL + "101":
+            return make_response(status_code=404)
+        return make_response(pages[url])
+
+    mock_get.side_effect = fake_get
+
+    saved = run_main()
+
+    def once(url):
+        return [("sleep", 0.5), ("get", url)]
+
+    assert events == (
+        once(BASE_URL)
+        + once(page2) + [("sleep", 2), ("get", page2), ("sleep", 4), ("get", page2)]
+        + once(page3) + once(page4)
+        + once(VIEW_URL + "101") + once(VIEW_URL + "102"))
+    assert article_nos(saved) == [101, 102]
