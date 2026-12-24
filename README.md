@@ -402,7 +402,7 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
 
 | batch_type | params | 실행 방식 | 내용 |
 |---|---|---|---|
-| `news` | - | 끝난 뒤 응답 | 뉴스 수집(ZDNet/디일렉/ETNEWS) → GCS 업로드 → 요약 → 메일 발송 |
+| `news` | - | 끝난 뒤 응답 | 뉴스 수집(ZDNet/디일렉/ETNEWS) → GCS 업로드 → 요약 (메일 발송은 임시 중단) |
 | `tweet` | - | 끝난 뒤 응답 | `TARGET_USERNAMES` 게시글 수집 → 번역/요약 |
 | `tweet_2nd` | - | 끝난 뒤 응답 | `TARGET_USERNAMES_2ND` 게시글 수집 → 번역/요약 |
 | `tweet_rerun` | `base_ymd` | 응답 뒤 백그라운드 | `TARGET_USERNAMES`·`TARGET_USERNAMES_2ND` 중 해당 일자 GCS 에 posts.json 이 있는 사용자만 내려받아 번역/요약 재실행 (이미 요약된 게시글은 재사용하므로 남은 것만 요약) |
@@ -422,7 +422,7 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
 
 - **200 의 뜻**: `news`·`tweet`·`tweet_2nd` 의 200 은 배치가 끝까지 돌았다는 뜻이고, 모든 계정·기사가 성공했다는 뜻은 아닙니다(일부 계정 수집 실패 등은 200). `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup` 은 배치의 성공 여부를 응답으로 알 수 없습니다.
 - **500 이 되는 경우**: 예외, 서비스의 `sys.exit(1)`, `tweet`·`tweet_2nd` 의 쿠키 파일 내려받기 실패. `error` 는 예외 이름과 메시지의 앞 200자이고, 전체 traceback 은 로그에만 남습니다.
-- **422 가 되는 경우**: 모르는 `batch_type`(예전의 204 가 아님), `batch_type` 없음, `news`·`tweet`·`tweet_2nd` 의 정의되지 않은 키, JSON 이 아닌 `Content-Type`.
+- **422 가 되는 경우**: 모르는 `batch_type`(예전의 204 가 아님. 대문자나 앞뒤 공백이 있어도 다른 값으로 봄), `batch_type` 없음, `news`·`tweet`·`tweet_2nd` 의 정의되지 않은 키, `params` 가 객체가 아님(6종 모두), 본문이 객체가 아니거나 깨진 JSON·빈 본문, JSON 이 아닌 `Content-Type`. 드물게 UTF-8 이 아닌 바이트처럼 읽을 수 없는 본문은 400, 응답에 되돌려 적을 수 없는 값(`NaN` 등)이 든 거절 본문은 500 이 됩니다. 어느 경우든 배치는 실행되지 않습니다.
 - **시간 한도**: `news`·`tweet`·`tweet_2nd` 는 요청 30분(Cloud Run 요청 타임아웃 1800초, Cloud Scheduler 응답 대기 1800초) 안에 끝나야 합니다. `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup` 은 응답 뒤 약 15분의 유휴 인스턴스 한계를 받습니다. 실적 시즌에는 트윗 게시글이 늘어 배치가 길어집니다.
 - **로그**: `news`·`tweet`·`tweet_2nd` 는 끝날 때 `[배치 종료] batch_type=… status=completed elapsed=…s`(INFO) 또는 `[배치 실패] …`(ERROR) 한 줄이 남습니다.
 - **수동 호출**: `Content-Type: application/json` 헤더와 `--max-time 1800` 을 붙입니다. 서비스는 인증된 호출만 받으므로 호출 권한(`roles/run.invoker`)이 있는 계정의 ID 토큰을 `Authorization` 헤더로 보냅니다(지금은 Cloud Scheduler 용 서비스 계정에만 호출 권한이 있습니다). `news`·`tweet`·`tweet_2nd` 는 배치가 끝날 때 응답이 옵니다. 호출 쪽이 먼저 끊어도 배치는 끝까지 돌지만, 끊긴 순간부터 인스턴스는 유휴 상태가 됩니다.
