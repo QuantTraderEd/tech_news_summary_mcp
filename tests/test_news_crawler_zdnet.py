@@ -983,3 +983,131 @@ def test_new_crawler_requests_again_after_another_was_blocked(mock_get, crawler)
 
     assert NewsCrawler_ZDNet(BASE_URL).fetch_article_content(ARTICLE_URL) == "\n".join(ARTICLE_LINES)
     assert mock_get.call_count == 10
+
+# --- I3-2 단계 4 보완: 1쪽 맨 위의 회전 목록 ---
+# newskey 화면은 가장 새 기사를 회전 목록에만 싣고, /news/ 화면은 회전 목록의 기사를 newsPost 에도 싣는다.
+
+NEWSKEY_URL = "https://zdnet.co.kr/newskey/?lstcode=%EB%B0%B0%ED%84%B0%EB%A6%AC"
+
+def carousel_item(no, title="지어낸 회전 목록 제목", reporter="김윤희 기자", href=None, story_link=True):
+    """
+    회전 목록 항목 하나. 날짜 글은 없고 a.story-link 와 내용 칸의 a 가 같은 곳을 가리킨다.
+    href 는 링크를 바꿀 때 쓰고 "" 이면 href 없는 a 만 둔다. title·reporter 가 None 이면 그 요소가 없다.
+    """
+    href = f"/view/?no={no}" if href is None else href
+    attr = f'href="{href}"' if href else ""
+    title_link = f'<a class="story-link hide-text" {attr}>{title or ""}</a>' if story_link else ""
+    heading = "" if title is None else f"<h3>{title}</h3>"
+    reporter_line = "" if reporter is None else f'<p class="top_reporter">{reporter}</p>'
+    return f"""
+    <div class="item item-size-medium">
+      {title_link}
+      <div class="bg-image"><figure class="img"><span class="img"><img alt="" src="thumb.jpg"></span></figure></div>
+      <div class="content-overlay"><div class="overlay-bg"></div>
+        <div class="content">
+          <a {attr}><span class="tab_box">배터리</span>{heading}<p class="top_summary">지어낸 요약 한 줄.</p>{reporter_line}</a>
+        </div>
+      </div>
+    </div>
+    """
+
+def carousel(*items):
+    """목록 화면 맨 위의 회전 목록"""
+    return f"""
+    <div class="flexslider featured-carousel hero-carousel" id="top_slider">
+      <ul class="slides"><li><div class="page">{''.join(items)}</div></li></ul>
+    </div>
+    """
+
+def test_newskey_carousel_only_articles_are_collected(mock_user_agent, mock_get):
+    """newskey 화면에서 회전 목록에만 있는 기간 안의 기사가 newsPost 기사 뒤에 담긴다."""
+    crawler = NewsCrawler_ZDNet(NEWSKEY_URL)
+    crawler.set_target_date_range(KST.localize(dt.datetime(2026, 12, 22)), KST.localize(dt.datetime(2026, 12, 25)))
+    mock_get.side_effect = [
+        make_response(carousel(carousel_item("20261224085155", title="지어낸 새 기사 하나"),
+                               carousel_item("20261222182806", title="지어낸 새 기사 둘", reporter="이기종 기자"))
+                      + list_page(news_post("20261222100000", "2026.12.22 AM 10:00"))),
+        make_response(list_page(news_post(101, OUT_OF_RANGE))),
+    ]
+
+    articles = crawler.fetch_articles()
+
+    assert article_nos(articles) == [20261222100000, 20261224085155, 20261222182806]
+    assert articles[1:] == [
+        {"title": "지어낸 새 기사 하나", "url": VIEW_URL + "20261224085155", "published_date": "2026-12-24",
+         "author": "김윤희", "content": ""},
+        {"title": "지어낸 새 기사 둘", "url": VIEW_URL + "20261222182806", "published_date": "2026-12-22",
+         "author": "이기종", "content": ""},
+    ]
+
+def test_carousel_duplicate_keeps_news_post_with_byline_date(mock_get, ranged_crawler):
+    """회전 목록과 newsPost 의 URL 이 같으면 한 번만 남고, 날짜는 주소 번호가 아니라 newsPost 의 바이라인 날짜다."""
+    no = "20261223235500"
+    mock_get.side_effect = [
+        make_response(carousel(carousel_item(no))
+                      + list_page(news_post(no, "2026.12.24 AM 12:05", title="지어낸 목록 제목"))),
+        make_response(list_page(news_post(101, OUT_OF_RANGE))),
+    ]
+
+    assert ranged_crawler.fetch_articles() == [
+        {"title": "지어낸 목록 제목", "url": VIEW_URL + no, "published_date": "2026-12-24",
+         "author": "홍길동", "content": ""}]
+
+def test_out_of_range_carousel_items_are_skipped(mock_get, ranged_crawler):
+    """주소 번호의 날짜가 수집 기간 앞뒤로 벗어난 회전 목록 항목은 빠진다."""
+    # 회전 목록만 있는 화면은 읽지 않으므로 기간 밖 newsPost 하나를 둔다.
+    mock_get.return_value = make_response(
+        carousel(carousel_item("20261225000001"), carousel_item("20261224085155"), carousel_item("20261221235959"))
+        + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [20261224085155]
+
+def test_carousel_is_read_only_on_first_page(mock_get, ranged_crawler):
+    """2쪽 화면에 회전 목록이 있어도 읽지 않는다."""
+    mock_get.side_effect = [
+        make_response(list_page(news_post(101))),
+        make_response(carousel(carousel_item("20261224085155")) + list_page(news_post(102))),
+        make_response(list_page(news_post(103, OUT_OF_RANGE))),
+    ]
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [101, 102]
+    assert mock_get.call_count == 3
+
+def test_carousel_is_not_read_without_list_items(mock_get, ranged_crawler, crawler_log):
+    """1쪽에 newsPost·sub_news 가 없으면 회전 목록도 읽지 않고 WARNING 을 남긴다."""
+    mock_get.return_value = make_response(carousel(carousel_item("20261224085155")))
+
+    assert ranged_crawler.fetch_articles() == []
+    assert messages(crawler_log, "WARNING") == [
+        "Not Found both news_posts and sub_news", f"No news items found on {BASE_URL}"]
+
+def test_broken_carousel_items_are_skipped(mock_get, ranged_crawler, crawler_log):
+    """링크·제목이 없거나 no= 를 읽지 못하는 항목은 예외 없이 건너뛰고 나머지를 돌려준다."""
+    mock_get.return_value = make_response(
+        carousel(carousel_item("20261224000001", href=""),
+                 carousel_item("20261224000002", href="/view/?id=20261224000002"),
+                 carousel_item("20261224000003", title=None),
+                 carousel_item("20261224000004", title=""),
+                 carousel_item("20261224000005"))
+        + list_page(news_post(101)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [101, 20261224000005]
+    assert not [m for m in messages(crawler_log, "ERROR") if m.startswith("Error fetching page")]
+
+def test_carousel_item_without_story_link_uses_first_link(mock_get, ranged_crawler):
+    """a.story-link 가 없으면 항목 안의 첫 a[href] 를 링크로 쓴다."""
+    mock_get.return_value = make_response(
+        carousel(carousel_item("20261224085155", story_link=False)) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [20261224085155]
+
+@pytest.mark.parametrize("reporter, expected", [
+    ("김동원 기자 외 1명", "김동원"),
+    (None, ""),
+], ids=["co_reporters", "no_reporter"])
+def test_carousel_author(mock_get, ranged_crawler, reporter, expected):
+    """기자 이름은 p.top_reporter 글에서 직함과 "외 N명" 을 뗀 것이고, 칸이 없으면 "" 다."""
+    mock_get.return_value = make_response(
+        carousel(carousel_item("20261224085155", reporter=reporter)) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert [a['author'] for a in ranged_crawler.fetch_articles(max_pages=1)] == [expected]

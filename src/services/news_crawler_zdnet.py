@@ -130,6 +130,7 @@ class NewsCrawler_ZDNet:
         """
         목록 화면에서 수집 기간(start_date ~ end_date) 안의 기사를 뽑습니다.
         sub_news·top_news 는 모바일 화면에만 있는 영역이고 1쪽에서만 읽습니다.
+        1쪽의 회전 목록(div.featured-carousel)도 읽습니다. newskey 화면은 가장 새 기사를 여기에만 싣습니다.
         """
         page_articles = []
 
@@ -214,7 +215,42 @@ class NewsCrawler_ZDNet:
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
-            
+
+        # 1쪽 맨 위의 회전 목록. 같은 URL 이면 dedupe_by_url 이 바이라인 날짜를 쓴 newsPost 항목을 남기도록 맨 뒤에 붙인다.
+        carousel_items = soup.select('div.featured-carousel div.item') if page == 1 else []
+        for item in carousel_items:
+            link_tag = item.select_one('a.story-link[href]') or item.select_one('a[href]')
+            article_link = link_tag.get('href') if link_tag else None
+            title_tag = item.find('h3')
+            title = title_tag.get_text(strip=True) if title_tag else None
+            author_tag = item.select_one('p.top_reporter')
+            author = author_tag.get_text() if author_tag else ""
+            # 회전 목록에는 날짜 글이 없어 주소의 no= 에서 읽는다.
+            article_datetime = self._parse_date_from_link(article_link) if article_link else None
+
+            logger.info("=========================")
+            logger.info(f'title: {title}')
+            logger.info(f'link: {article_link}')
+            logger.info(f'article_datetime: {article_datetime}')
+
+            if not title or not article_link:
+                logger.debug(f"news item: {item.prettify()}")
+                logger.info("skip article post...")
+                continue
+
+            # Check if the article is within from start_date to end_date
+            published_datetime = kst_timezone.localize(article_datetime)
+            if published_datetime >= self.start_date and published_datetime <= self.end_date:
+                page_articles.append({
+                    "title": title,
+                    "url": base_domain + article_link,
+                    "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "author": news_crawler_common.strip_reporter_suffix(author),
+                    "content": ""  # 내용은 fetch_article_content에서 채움
+                })
+            else:
+                logger.debug(f"Skipping old article: {title} ({published_datetime})")
+
         return page_articles
 
     def fetch_articles(self, max_pages: int = ZDNET_MAX_PAGES) -> List[Dict[str, str]]:
