@@ -264,6 +264,61 @@ def test_no_limit_warning_when_last_page_adds_nothing(crawler, crawler_log, last
     assert fetch_pages(crawler, [list_page(list_item(101)), last_page], target_page_num=2)[0] == [101]
     assert limit_warnings(crawler_log) == []
 
+# --- 목록 파싱 예외: 읽지 못한 쪽으로 센다 ---
+
+BROKEN_ITEM = list_item(199).replace('href="/199"', '')   # 링크에 href 가 없어 파싱하다 KeyError 가 난다
+BROKEN_PAGE = list_page(BROKEN_ITEM)
+LAST_PAGE = list_page(list_item(109, OUT_OF_RANGE))
+
+def parse_errors(crawler_log):
+    return [m for m in messages(crawler_log, "ERROR") if m.startswith("Error parsing page")]
+
+def test_first_page_that_cannot_be_parsed_is_skipped(crawler, crawler_log):
+    """1쪽을 파싱하다 예외가 나도 2쪽을 읽는다. 스택 추적과 어느 쪽인지를 ERROR 로 남긴다."""
+    pages = [BROKEN_PAGE, list_page(list_item(101)), LAST_PAGE]
+
+    assert fetch_pages(crawler, pages) == ([101], [page_url(1), page_url(2), page_url(3)])
+    trace, summary = messages(crawler_log, "ERROR")
+    assert trace.startswith("Traceback") and "KeyError" in trace
+    assert summary == "Error parsing page 1: 'href'"
+
+@pytest.mark.parametrize("failed_pages", [
+    [BROKEN_PAGE, BROKEN_PAGE],
+    [None, BROKEN_PAGE],
+    [BROKEN_PAGE, None],
+    [MISSING_LIST_HTML, BROKEN_PAGE],
+], ids=["parse_error_twice", "request_failure_first", "parse_error_first", "missing_list_first"])
+def test_parse_error_counts_with_other_page_failures(crawler, failed_pages):
+    """파싱 예외도 요청 실패·목록 없음과 같은 횟수로 세어, 두 쪽 이어지면 3쪽을 요청하지 않는다."""
+    assert fetch_pages(crawler, [*failed_pages, list_page(list_item(101))]) == ([], [page_url(1), page_url(2)])
+
+def test_page_with_parse_error_adds_nothing(crawler, crawler_log):
+    """뒤 항목에서 예외가 나면 같은 쪽의 앞 항목도 결과에 없다. 앞서 읽은 쪽의 기사는 남는다."""
+    pages = [list_page(list_item(101)), list_page(list_item(102), list_item(103), BROKEN_ITEM), LAST_PAGE]
+
+    assert fetch_pages(crawler, pages) == ([101], [page_url(1), page_url(2), page_url(3)])
+    assert parse_errors(crawler_log) == ["Error parsing page 2: 'href'"]
+
+def test_urls_of_page_with_parse_error_are_not_seen(crawler):
+    """파싱하지 못한 쪽의 주소는 본 것으로 치지 않는다. 다음 쪽에 같은 기사가 나오면 새 기사로 받고 계속 읽는다."""
+    pages = [list_page(list_item(101), BROKEN_ITEM), list_page(list_item(101)), list_page(list_item(102)), LAST_PAGE]
+
+    assert fetch_pages(crawler, pages) == ([101, 102], [page_url(page) for page in range(1, 5)])
+
+def test_parsed_page_resets_failure_count(crawler, crawler_log):
+    """파싱 예외 사이에 정상 쪽이 있으면 연속 횟수가 0으로 돌아가 계속 읽는다."""
+    pages = [BROKEN_PAGE, list_page(list_item(101)), BROKEN_PAGE, list_page(list_item(102)), LAST_PAGE]
+
+    assert fetch_pages(crawler, pages) == ([101, 102], [page_url(page) for page in range(1, 6)])
+    assert parse_errors(crawler_log) == ["Error parsing page 1: 'href'", "Error parsing page 3: 'href'"]
+
+def test_no_limit_warning_when_last_page_cannot_be_parsed(crawler, crawler_log):
+    """마지막 쪽을 파싱하지 못했으면 상한 WARNING 을 남기지 않는다."""
+    pages = [list_page(list_item(101)), list_page(list_item(102), BROKEN_ITEM)]
+
+    assert fetch_pages(crawler, pages, target_page_num=2)[0] == [101]
+    assert limit_warnings(crawler_log) == []
+
 # --- E-5: URL 중복 제거 ---
 
 def test_same_url_keeps_first_item(crawler):
@@ -362,6 +417,21 @@ def test_main_warns_when_no_article(mock_get, run_main, crawler_log):
 
     assert messages(crawler_log, "WARNING") == [
         "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 0건, 본문 빈 기사 0건"]
+
+def test_main_continues_when_list_page_cannot_be_parsed(mock_get, run_main, crawler_log):
+    """목록 한 쪽에서 파싱 예외가 나도 SystemExit 없이 나머지 기사를 저장하고 집계 로그를 남긴다."""
+    pages = {
+        page_url(1): list_page(list_item(101), BROKEN_ITEM),
+        page_url(2): list_page(list_item(102)),
+        page_url(3): LAST_PAGE,
+        SITE_URL + "102": ARTICLE_HTML,
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    assert run_main() == ("etnews_electronics_articles.json", [
+        {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-28", "content": ARTICLE_TEXT}])
+    assert parse_errors(crawler_log) == ["Error parsing page 1: 'href'"]
+    assert "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건" in messages(crawler_log, "INFO")
 
 # --- E-8: 연속 실패 차단 ---
 

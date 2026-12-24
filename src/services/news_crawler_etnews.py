@@ -8,7 +8,7 @@ import time
 import random
 import datetime as dt
 
-from typing import List, Dict
+from typing import List, Dict, Set, Tuple
 
 import pytz
 import requests
@@ -108,11 +108,68 @@ class NewsCrawlerEtnews:
         response.encoding = 'utf-8' # 인코딩 설정
         return response.text
         
+    def _extract_articles_from_page(self, article_list_ul) -> Tuple[List[Dict[str, str]], Set[str]]:
+        """
+        목록 화면의 기사 목록(ul.news_list)에서 수집 기간(start_date ~ end_date) 안의 기사를 뽑습니다.
+        :return: (결과에 넣을 기사 목록, 수집 기간 안의 기사 주소). 주소에는 결과에 넣지 않는 '[포토]' 기사도 들어갑니다.
+        """
+        page_articles = []
+        page_urls = set()
+
+        for item in article_list_ul.find_all('li'):
+            link_tag = item.find('a')
+            div_text_tag = item.find('div', class_="text")
+            if not link_tag or not div_text_tag:
+                continue
+
+            title_tag = div_text_tag.find('strong')
+            date_tag = div_text_tag.find('span', class_='date')
+            if not title_tag or not date_tag:
+                continue            
+            
+            article_link = link_tag['href']
+            # 상대 경로 URL을 절대 경로로 변환
+            # base_url이 'https://etnews.com/news/section.html?id1=06' 이면
+            # 'https://etnews.com' 부분만 추출하여 합칩니다.
+            base_domain = self.base_url.split('/news')[0]
+            article_url = base_domain + article_link
+            
+            title = title_tag.get_text(strip=True)
+            article_datetime = date_tag.get_text(strip=True)
+            
+            # '[포토]'로 시작하는 제목은 결과에 넣지 않는다. 쪽 넘김을 이어 갈지 정할 때는 쓴다.
+            is_photo = title.startswith('[포토]')
+            
+            if not is_photo:
+                logger.info("=========================")
+                logger.info(f'title: {title}')
+                logger.info(f'link: {article_link}')
+                logger.info(f'article_datetime: {article_datetime}')
+                        
+            published_datetime = self._parse_date(article_datetime)
+            
+            # Check if the article is within from start_date to end_date
+            published_datetime = kst_timezone.localize(published_datetime)
+            if published_datetime >= self.start_date and published_datetime <= self.end_date:            
+                page_urls.add(article_url)
+                if is_photo:
+                    continue
+                page_articles.append({
+                    'title': title,
+                    'url': article_url, 
+                    "published_date": published_datetime.strftime('%Y-%m-%d'),                
+                    "content": ""  # 내용은 fetch_article_content에서 채움               
+                })
+            else:
+                logger.debug(f"Skipping old article: {title} ({published_datetime})")
+
+        return page_articles, page_urls
+
     def fetch_articles(self, target_page_num: int = 1) -> List[Dict[str, str]]:
         """
         뉴스 목록을 1쪽부터 최대 target_page_num 쪽까지 읽어 설정된 일자 (디폴트 최근 3일) 이내 뉴스만 돌려줍니다.
         수집 기간 안의 새 기사가 없는 쪽을 만나면 거기서 멈춥니다. '[포토]' 기사는 결과에 넣지 않지만 이때는 함께 셉니다.
-        읽지 못한 쪽은 건너뛰고(1쪽 포함), 이어서 MAX_CONSECUTIVE_PAGE_FAILURES 쪽을 읽지 못하면 멈춥니다.
+        읽지 못한 쪽(요청 실패, 목록 없음, 파싱 예외)은 건너뛰고(1쪽 포함), 이어서 MAX_CONSECUTIVE_PAGE_FAILURES 쪽을 읽지 못하면 멈춥니다.
         ETNews 의 HTML 구조에 맞춰져 있습니다.
         """
         news_list = []
@@ -132,66 +189,28 @@ class NewsCrawlerEtnews:
                 logger.warning(f"Skip page {page_num}: failed to fetch list page.")
                 consecutive_failures += 1
                 continue
-            soup = BeautifulSoup(html, 'html.parser')
-            
-            # 데스크탑 페이지 구조: 기사 목록은 'div' 태그와 'class=list_news' 안에 'ul > li' 형태로 존재        
-            article_list_ul = soup.find('ul', class_='news_list')
-            if not article_list_ul:
-                # 해당 페이지만 건너뛴다. (return [] 로 이전 페이지 결과까지 버리지 않도록)
-                logger.warning(f"Skip page {page_num}: could not find 'ul' inside the news_list container.")
+
+            try:
+                soup = BeautifulSoup(html, 'html.parser')
+                
+                # 데스크탑 페이지 구조: 기사 목록은 'div' 태그와 'class=list_news' 안에 'ul > li' 형태로 존재        
+                article_list_ul = soup.find('ul', class_='news_list')
+                if not article_list_ul:
+                    # 해당 페이지만 건너뛴다. (return [] 로 이전 페이지 결과까지 버리지 않도록)
+                    logger.warning(f"Skip page {page_num}: could not find 'ul' inside the news_list container.")
+                    consecutive_failures += 1
+                    continue
+                page_articles, page_urls = self._extract_articles_from_page(article_list_ul)
+            except Exception as e:
+                # 파싱하다 예외가 나면 배치를 종료하지 않고, 그 쪽의 기사를 모두 버린 뒤 읽지 못한 쪽으로 센다.
+                msg = traceback.format_exc()
+                logger.error(msg)
+                logger.error(f"Error parsing page {page_num}: {e}")
                 consecutive_failures += 1
                 continue
 
             consecutive_failures = 0
-            page_urls = set()  # 이 쪽에서 본 수집 기간 안의 기사 주소 ('[포토]' 기사 포함)
-            list_items = article_list_ul.find_all('li')
-
-            for item in list_items:
-                link_tag = item.find('a')
-                div_text_tag = item.find('div', class_="text")
-                if not link_tag or not div_text_tag:
-                    continue
-
-                title_tag = div_text_tag.find('strong')
-                date_tag = div_text_tag.find('span', class_='date')
-                if not title_tag or not date_tag:
-                    continue            
-                
-                article_link = link_tag['href']
-                # 상대 경로 URL을 절대 경로로 변환
-                # base_url이 'https://etnews.com/news/section.html?id1=06' 이면
-                # 'https://etnews.com' 부분만 추출하여 합칩니다.
-                base_domain = self.base_url.split('/news')[0]
-                article_url = base_domain + article_link
-                
-                title = title_tag.get_text(strip=True)
-                article_datetime = date_tag.get_text(strip=True)
-                
-                # '[포토]'로 시작하는 제목은 결과에 넣지 않는다. 쪽 넘김을 이어 갈지 정할 때는 쓴다.
-                is_photo = title.startswith('[포토]')
-                
-                if not is_photo:
-                    logger.info("=========================")
-                    logger.info(f'title: {title}')
-                    logger.info(f'link: {article_link}')
-                    logger.info(f'article_datetime: {article_datetime}')
-                            
-                published_datetime = self._parse_date(article_datetime)
-                
-                # Check if the article is within from start_date to end_date
-                published_datetime = kst_timezone.localize(published_datetime)
-                if published_datetime >= self.start_date and published_datetime <= self.end_date:            
-                    page_urls.add(article_url)
-                    if is_photo:
-                        continue
-                    news_list.append({
-                        'title': title,
-                        'url': article_url, 
-                        "published_date": published_datetime.strftime('%Y-%m-%d'),                
-                        "content": ""  # 내용은 fetch_article_content에서 채움               
-                    })
-                else:
-                    logger.debug(f"Skipping old article: {title} ({published_datetime})")
+            news_list.extend(page_articles)
 
             # 기간 안의 기사가 없거나, 모두 앞 쪽에서 본 기사면(쪽 번호를 무시하는 목록 등) 더 읽지 않는다.
             if page_urls <= seen_urls:
