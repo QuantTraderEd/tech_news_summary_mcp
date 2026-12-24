@@ -28,6 +28,7 @@ pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
 from src import main as app_main
+from src.batch_request import batch_request_adapter
 
 BATCH_FUNCTIONS = [
     "run_news_batch",
@@ -784,3 +785,223 @@ def test_rejection_log_stays_on_one_line_for_unprintable_key(fake_batches, utf8_
     lines = utf8_log().splitlines()
     assert len(lines) == 1
     assert "[WARNING]" in lines[0] and lines[0].endswith(logged)
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증 보강(단계 3): 실제로 들어오는 모양의 요청
+# ---------------------------------------------------------------------------
+
+JSON_HEADERS = {"Content-Type": "application/json"}
+
+
+def _post_raw(client, content, headers=JSON_HEADERS):
+    return client.post("/execute-batch", content=content, headers=headers)
+
+
+def _assert_nothing_started(fake_batches, caplog):
+    assert not any(fake.called for fake in fake_batches.values())
+    assert not any("Worker received task" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("content_type", ["application/json", "application/json; charset=utf-8"],
+                         ids=["plain", "charset"])
+@pytest.mark.parametrize("raw, batch_name, expected_call", [
+    # 2026-12-24 에 켜져 있는 3개: 지금 본문은 거절된다
+    (b'{"batch_type": "tweet", "params": {"key": "value"}}', None, None),
+    (b'{"batch_type": "tweet_2nd", "params": {"key": "value"}}', None, None),
+    (b'{"batch_type": "news", "params": {"key": "value"}}', None, None),
+    # 배포 뒤 고칠 본문
+    (b'{"batch_type": "tweet", "params": {}}', "run_tweet_batch", call()),
+    (b'{"batch_type": "tweet_2nd", "params": {}}', "run_tweet_2nd_batch", call()),
+    (b'{"batch_type": "news", "params": {}}', "run_news_batch", call()),
+    # 일시 중지 3개: 그대로 통과한다
+    (b'{"batch_type": "tweet_daily_dup", "params": {"base_ymd": "20261017", "mode": "mix"}}',
+     "run_tweet_daily_dup_batch", call("20261017", "mix")),
+    (b'{"batch_type": "tweet_rerun", "params": {"base_ymd": "20261129"}}',
+     "run_tweet_rerun_batch", call("20261129")),
+    (b'{"batch_type": "tweet_single_user", "params": {"base_ymd": "20261129", "tweet_username": "wallstengine"}}',
+     "run_tweet_single_user_batch", call("20261129", "wallstengine")),
+], ids=["tweet_old", "tweet_2nd_old", "news_old", "tweet_new", "tweet_2nd_new", "news_new",
+        "daily_dup", "rerun", "single_user"])
+def test_scheduler_bytes_and_content_type(client, fake_batches, caplog, raw, batch_name, expected_call, content_type):
+    response = _post_raw(client, raw, {"Content-Type": content_type})
+
+    if batch_name is None:
+        _assert_rejected(response, fake_batches, caplog)
+    else:
+        assert response.status_code == 200
+        _assert_only_called(fake_batches, batch_name, expected_call)
+
+
+@pytest.mark.parametrize("headers", [{}, {"Content-Type": "text/plain"},
+                                     {"Content-Type": "application/x-www-form-urlencoded"}],
+                         ids=["no_content_type", "text_plain", "form"])
+def test_body_without_json_content_type_returns_422(client, fake_batches, caplog, headers):
+    response = _post_raw(client, b'{"batch_type": "tweet"}', headers)
+
+    _assert_rejected(response, fake_batches, caplog)
+
+
+@pytest.mark.parametrize("raw", [b"[]", b'[{"batch_type": "news"}]', b'"news"', b"null", b"1"],
+                         ids=["empty_array", "array_of_request", "string", "null", "number"])
+def test_body_that_is_not_an_object_returns_422(client, fake_batches, caplog, raw):
+    _assert_rejected(_post_raw(client, raw), fake_batches, caplog)
+
+
+@pytest.mark.parametrize("params", [None, [], [["base_ymd", "20261129"]]], ids=["null", "empty_array", "pairs"])
+@pytest.mark.parametrize("batch_type", [t for t, _ in SYNC_TYPES + BACKGROUND_TYPES])
+def test_params_null_or_array_returns_422(client, fake_batches, caplog, batch_type, params):
+    response = client.post("/execute-batch", json={"batch_type": batch_type, "params": params})
+
+    _assert_rejected(response, fake_batches, caplog)
+
+
+@pytest.mark.parametrize("batch_type", ["TWEET", "Tweet_2nd", " tweet", "news ", "tweet_rerun\n"])
+def test_batch_type_must_match_exactly(client, fake_batches, caplog, batch_type):
+    response = client.post("/execute-batch", json={"batch_type": batch_type})
+
+    _assert_rejected(response, fake_batches, caplog)
+
+
+@pytest.mark.parametrize("batch_type, batch_name", SYNC_TYPES)
+def test_top_level_argument_is_rejected_for_sync_types(client, fake_batches, caplog, batch_type, batch_name):
+    response = client.post("/execute-batch", json={"batch_type": batch_type, "base_ymd": "20261129"})
+
+    _assert_rejected(response, fake_batches, caplog)
+
+
+@pytest.mark.parametrize("batch_type, batch_name, expected_call", [
+    ("tweet_rerun", "run_tweet_rerun_batch", call(None)),
+    ("tweet_single_user", "run_tweet_single_user_batch", call(None, None)),
+    ("tweet_daily_dup", "run_tweet_daily_dup_batch", call(None, "default")),
+])
+def test_top_level_argument_is_ignored_for_background_types(client, fake_batches, batch_type, batch_name, expected_call):
+    response = client.post("/execute-batch", json={"batch_type": batch_type, "base_ymd": "20261129"})
+
+    assert response.status_code == 200
+    _assert_only_called(fake_batches, batch_name, expected_call)
+
+
+@pytest.mark.parametrize("params, batch_type, batch_name, expected_call", [
+    ({"base_ymd": ""}, "tweet_rerun", "run_tweet_rerun_batch", call("")),
+    ({"base_ymd": "", "tweet_username": ""}, "tweet_single_user", "run_tweet_single_user_batch", call("", "")),
+    ({"base_ymd": 0, "mode": ""}, "tweet_daily_dup", "run_tweet_daily_dup_batch", call(0, "")),
+], ids=["rerun", "single_user", "daily_dup"])
+def test_background_batch_types_pass_empty_values_unchanged(client, fake_batches, params, batch_type, batch_name,
+                                                            expected_call):
+    """빈 값을 None 이나 기본값으로 바꾸지 않고 그대로 넘긴다. (바꾸는 것은 배치 함수의 몫)"""
+    response = client.post("/execute-batch", json={"batch_type": batch_type, "params": params})
+
+    assert response.status_code == 200
+    _assert_only_called(fake_batches, batch_name, expected_call)
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT", "PATCH", "DELETE"])
+def test_other_methods_do_not_run_batch(client, fake_batches, caplog, method):
+    response = client.request(method, "/execute-batch", content=b'{"batch_type": "tweet"}', headers=JSON_HEADERS)
+
+    assert response.status_code == 405
+    _assert_nothing_started(fake_batches, caplog)
+
+
+def test_large_rejected_value_is_not_copied_to_log(client, fake_batches, caplog):
+    body = json.dumps({"batch_type": "tweet", "params": {"key": "v" * 5_000_000}}).encode()
+
+    message = _assert_rejected(_post_raw(client, body), fake_batches, caplog)
+
+    assert message == "[배치 요청 거부] type=extra_forbidden loc=('body', 'tweet', 'params', 'key')"
+    assert len(caplog.text) < 2000
+
+
+def test_many_undefined_keys_are_rejected_in_one_warning(client, fake_batches, caplog):
+    body = json.dumps({"batch_type": "news", "params": {f"k{i}": 1 for i in range(1000)}}).encode()
+
+    response = _post_raw(client, body)
+
+    message = _assert_rejected(response, fake_batches, caplog)
+    assert len(response.json()["detail"]) == 1000
+    assert message.count("type=extra_forbidden") == 1000
+
+
+def test_large_background_body_is_accepted(client, fake_batches):
+    body = json.dumps({"batch_type": "tweet_rerun",
+                       "params": {"base_ymd": "20261129", "pad": "v" * 1_000_000}}).encode()
+
+    response = _post_raw(client, body)
+
+    assert response.status_code == 200
+    _assert_only_called(fake_batches, "run_tweet_rerun_batch", call("20261129"))
+
+
+@pytest.mark.parametrize("content, headers", [
+    (b'{"batch_type": "tweet", "params": {"key": "sent-value"}', JSON_HEADERS),       # 닫는 괄호가 없는 JSON
+    (b'{"batch_type": "sent-value"}', {"Content-Type": "application/octet-stream"}),
+    (b'["sent-value"]', JSON_HEADERS),
+], ids=["broken_json", "non_json_content_type", "array"])
+def test_rejection_log_has_no_body_of_unreadable_request(client, fake_batches, caplog, content, headers):
+    _assert_rejected(_post_raw(client, content, headers), fake_batches, caplog)
+
+    assert "sent-value" not in caplog.text
+
+
+def test_rejection_log_has_no_header_or_query_value(client, fake_batches, caplog):
+    """Cloud Scheduler 는 Authorization 헤더에 ID 토큰을 싣는다. 헤더와 쿼리 값은 로그에 남지 않아야 한다."""
+    response = client.post("/execute-batch?token=sent-query", json={"batch_type": "nws"},
+                           headers={"Authorization": "Bearer sent-token", "X-Note": "sent-header"})
+
+    _assert_rejected(response, fake_batches, caplog)
+    assert "sent-" not in caplog.text
+
+
+@pytest.mark.parametrize("content", [
+    b'{"batch_type": "tweet", "params": {"key": "a\\ud83d"}}',    # 짝 없는 서로게이트 값
+    b'{"batch_type": "\\ud83d"}',
+    b'{"batch_type": "tweet", "params": {"key": NaN}}',
+    b'{"batch_type": "news", "params": {"key": 1e999}}',          # 올바른 JSON 이지만 무한대로 읽힌다
+], ids=["surrogate_value", "surrogate_batch_type", "nan", "huge_float"])
+def test_rejected_value_that_cannot_be_echoed_never_runs_batch(fake_batches, caplog, content):
+    """
+    FastAPI 기본 422 응답은 거절한 값을 되돌려 적는데, 이 값들은 JSON 으로 다시 쓸 수 없어 지금은 500 이 된다.
+    어느 코드든 성공(2xx)으로 알리지 않고, 배치를 돌리지 않으며, 거절 WARNING 은 남아야 한다.
+    """
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+
+    response = _post_raw(client, content)
+
+    assert response.status_code >= 400
+    _assert_nothing_started(fake_batches, caplog)
+    assert len([m for m in _messages(caplog, logging.WARNING) if m.startswith("[배치 요청 거부]")]) == 1
+
+
+@pytest.mark.parametrize("content", [
+    b'{"batch_type": "tweet", "x": "\xff"}',                      # UTF-8 이 아닌 바이트
+    b'{"batch_type": "tweet", "x": ' + b"9" * 10_000 + b"}",      # 파이썬이 읽지 않는 긴 정수
+    b"[" * 100_000 + b"]" * 100_000,                              # 너무 깊은 중첩
+], ids=["invalid_utf8", "huge_int", "too_deep"])
+def test_unparsable_body_is_client_error_and_runs_nothing(client, fake_batches, caplog, content):
+    """
+    JSON 문법 오류가 아닌 파싱 실패는 FastAPI 가 검증 전에 400 으로 끝낸다. (422 도 [배치 요청 거부] 로그도 아니다)
+    """
+    response = _post_raw(client, content)
+
+    assert 400 <= response.status_code < 500
+    _assert_nothing_started(fake_batches, caplog)
+
+
+def test_every_batch_type_of_the_schema_is_dispatched(client, fake_batches):
+    """
+    요청 모델에 종류를 더하고 execute_batch 의 분기를 빠뜨리면 실패한다.
+    (백그라운드 종류는 분기가 없어도 200 이 나가므로 응답 코드만으로는 드러나지 않는다)
+    """
+    batch_types = sorted(batch_request_adapter.json_schema()["discriminator"]["mapping"])
+    assert batch_types
+
+    for batch_type in batch_types:
+        for fake in fake_batches.values():
+            fake.reset_mock()
+
+        response = client.post("/execute-batch", json={"batch_type": batch_type})
+
+        assert response.status_code == 200, batch_type
+        called = {name: fake.call_count for name, fake in fake_batches.items() if fake.called}
+        assert called == {f"run_{batch_type}_batch": 1}, batch_type
