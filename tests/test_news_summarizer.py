@@ -1938,12 +1938,6 @@ MEMBERS_ONLY_THELEC_HTML = ('<html><body><article id="article-view-content-div">
                             '<p>로그인 또는 회원가입을 해주세요.</p><a href="/member/login.html">로그인</a></article></body></html>')
 
 
-@pytest.fixture(autouse=True)
-def session_get_to_requests_get(mocker):
-    """ZDNet 크롤러의 세션 요청을 requests.get 으로 넘겨, 테스트가 건 requests.get 대역이 같은 인자로 불리게 한다."""
-    mocker.patch('requests.Session.get', lambda self, url, **kwargs: requests.get(url, **kwargs))
-
-
 def _http_page(html):
     """requests.get 대역이 정상 응답(HTML)을 돌려주게 하는 mocker.patch 인자"""
     response = MagicMock()

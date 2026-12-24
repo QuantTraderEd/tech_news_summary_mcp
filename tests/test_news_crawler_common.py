@@ -38,11 +38,6 @@ def mock_sleep(mocker):
     """재시도 대기(time.sleep)로 테스트가 느려지지 않도록 목 처리한다."""
     return mocker.patch('src.services.news_crawler_common.time.sleep')
 
-@pytest.fixture(autouse=True)
-def session_get_to_requests_get(mocker):
-    """ZDNet 크롤러의 세션 요청을 requests.get 으로 넘겨, 테스트가 건 requests.get 대역이 같은 인자로 불리게 한다."""
-    mocker.patch('requests.Session.get', lambda self, url, **kwargs: requests.get(url, **kwargs))
-
 @pytest.fixture
 def mock_get(mocker):
     """requests.get 대역"""
@@ -280,74 +275,6 @@ def test_get_with_retry_sends_same_header_values_on_every_attempt(mock_get):
 
     assert sent == [common.build_headers("UA-X")] * 3
     assert headers == common.build_headers("UA-X")
-
-# get_with_retry 의 session 인자: 보내는 곳만 다르고 재시도 방식은 같다
-
-@pytest.fixture(params=["requests.get", "session.get"])
-def sender(request, mock_get):
-    """(응답을 정할 대역, 불리면 안 되는 대역, get_with_retry 에 더할 인자). 같은 테스트를 두 경로로 돌린다."""
-    session = MagicMock(spec=requests.Session)
-    if request.param == "session.get":
-        return session.get, mock_get, {"session": session}
-    return mock_get, session.get, {}
-
-@pytest.mark.parametrize("timeout_args, expected_timeout", [({}, 10), ({"timeout": 15}, 15)], ids=["default", "given"])
-def test_sender_receives_same_arguments(sender, mock_sleep, timeout_args, expected_timeout):
-    """session 이 있으면 session.get, 없으면 requests.get 만 같은 인자로 한 번 부른다."""
-    send, unused, session_args = sender
-    response = make_response(200)
-    send.return_value = response
-
-    assert common.get_with_retry(URL, HEADERS, **timeout_args, **session_args) is response
-
-    send.assert_called_once_with(URL, headers=HEADERS, timeout=expected_timeout)
-    unused.assert_not_called()
-    mock_sleep.assert_not_called()
-
-@pytest.mark.parametrize("failure", [
-    requests.exceptions.ReadTimeout("read timed out"), requests.exceptions.ConnectTimeout("connect timed out"),
-    requests.exceptions.ConnectionError("connection refused"), 429, 500, 502, 503, 504,
-], ids=["read_timeout", "connect_timeout", "connection_error", "429", "500", "502", "503", "504"])
-def test_sender_retries_and_raises_last_failure(sender, mock_sleep, failure):
-    """재시도 대상이 이어지면 같은 곳으로 3번 보내고(대기 2초, 4초) 마지막 예외를 그대로 던진다."""
-    send, unused, session_args = sender
-    is_status = isinstance(failure, int)
-    outcomes = [make_response(failure) if is_status else type(failure)(f"{failure} {i}") for i in range(3)]
-    send.side_effect = outcomes
-
-    with pytest.raises(requests.exceptions.HTTPError if is_status else type(failure)) as exc_info:
-        common.get_with_retry(URL, HEADERS, **session_args)
-
-    assert (exc_info.value.response if is_status else exc_info.value) is outcomes[-1]
-    assert send.call_args_list == [call(URL, headers=HEADERS, timeout=10)] * 3
-    assert mock_sleep.call_args_list == [call(2), call(4)]
-    unused.assert_not_called()
-
-def test_sender_succeeds_on_last_attempt(sender, mock_sleep):
-    """앞의 두 번이 실패해도 세 번째 응답을 돌려준다."""
-    send, unused, session_args = sender
-    response = make_response(200)
-    send.side_effect = [requests.exceptions.ConnectTimeout("connect timed out"), make_response(503), response]
-
-    assert common.get_with_retry(URL, HEADERS, **session_args) is response
-
-    assert mock_sleep.call_args_list == [call(2), call(4)]
-    unused.assert_not_called()
-
-@pytest.mark.parametrize("outcome", [404, requests.exceptions.TooManyRedirects("too many redirects")],
-                         ids=["404", "too_many_redirects"])
-def test_sender_does_not_retry_other_failures(sender, mock_sleep, outcome):
-    """재시도 대상이 아닌 실패는 한 번만 보내고 바로 던진다."""
-    send, unused, session_args = sender
-    is_status = isinstance(outcome, int)
-    send.side_effect = [make_response(outcome) if is_status else outcome]
-
-    with pytest.raises(requests.exceptions.HTTPError if is_status else type(outcome)):
-        common.get_with_retry(URL, HEADERS, **session_args)
-
-    send.assert_called_once()
-    mock_sleep.assert_not_called()
-    unused.assert_not_called()
 
 # --- K-3: extract_block_texts ---
 

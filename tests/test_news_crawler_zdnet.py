@@ -1,13 +1,10 @@
-import gc
-import http.server
 import os
 import site
-import threading
 import pytest
 import requests
 import datetime as dt
 
-from unittest.mock import patch, MagicMock, PropertyMock, mock_open
+from unittest.mock import patch, MagicMock, mock_open
 
 import pytz
 
@@ -17,7 +14,6 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-from src.services import news_crawler_common
 from src.services import news_crawler_zdnet
 from src.services.news_crawler_zdnet import (
     NewsCrawler_ZDNet, PARSE_FAILED_DATETIME, MAX_REQUEST_ATTEMPTS, ZDNET_MAX_PAGES, main as zdnet_main,
@@ -26,7 +22,6 @@ from src.services.news_crawler_zdnet import (
 # Constants
 BASE_URL = "https://zdnet.co.kr/news/?lstcode=0050"
 KST = pytz.timezone('Asia/Seoul')
-REAL_SESSION_GET = requests.Session.get   # 아래 자동 적용 픽스처가 바꾸기 전의 것
 
 # --- Fixtures ---
 
@@ -41,11 +36,6 @@ def mock_user_agent(mocker):
 def mock_sleep(mocker):
     """재시도 대기(time.sleep)로 테스트가 느려지지 않도록 목 처리한다."""
     return mocker.patch('src.services.news_crawler_zdnet.time.sleep')
-
-@pytest.fixture(autouse=True)
-def session_get_to_requests_get(mocker):
-    """ZDNet 크롤러의 세션 요청을 requests.get 으로 넘겨, 테스트가 건 requests.get 대역이 같은 인자로 불리게 한다."""
-    mocker.patch('requests.Session.get', lambda self, url, **kwargs: requests.get(url, **kwargs))
 
 @pytest.fixture
 def crawler(mock_user_agent):
@@ -1223,242 +1213,3 @@ def test_limit_warning_with_carousel_only_page(mock_get, ranged_crawler, crawler
     ranged_crawler.fetch_articles(max_pages=1)
 
     assert any(LIMIT_WARNING in m for m in messages(crawler_log, "WARNING")) is warned
-
-# --- 접속 다시 쓰기: 크롤러마다 세션 하나 ---
-
-@pytest.fixture
-def session_get(mocker):
-    """requests.Session.get 대역. requests.get 으로 넘기는 자동 적용 픽스처를 덮는다. 첫 인자가 요청을 보낸 세션이다."""
-    return mocker.patch('requests.Session.get', autospec=True)
-
-@pytest.fixture
-def numbered_user_agent(mock_user_agent):
-    """읽을 때마다 UA-1, UA-2, ... 로 달라지는 UserAgent 대역"""
-    type(mock_user_agent.return_value).random = PropertyMock(side_effect=[f"UA-{i}" for i in range(1, 21)])
-
-def test_all_requests_use_one_session(mocker, mock_get, session_get, mock_user_agent):
-    """목록·기사 요청과 그 재시도가 모두 크롤러의 세션 하나로 나가고 requests.get 은 불리지 않는다."""
-    new_session = mocker.patch('src.services.news_crawler_zdnet.requests.Session', wraps=requests.Session)
-    session_get.side_effect = [
-        requests.exceptions.ConnectTimeout("connect timed out"), make_response(list_page(news_post(101))),
-        make_response(list_page(news_post(102, OUT_OF_RANGE))),
-        make_response(status_code=503), make_response(DESKTOP_ARTICLE_HTML), make_response(MOBILE_ARTICLE_HTML),
-    ]
-    crawler = NewsCrawler_ZDNet(BASE_URL)
-    crawler.set_target_date_range(KST.localize(dt.datetime(2026, 12, 22)), KST.localize(dt.datetime(2026, 12, 25)))
-
-    assert article_nos(crawler.fetch_articles()) == [101]
-    assert crawler.fetch_article_content(VIEW_URL + "101") == "\n".join(ARTICLE_LINES)
-    assert crawler.fetch_article_content(VIEW_URL + "102") == "\n".join(ARTICLE_LINES)
-
-    new_session.assert_called_once_with()
-    assert [c.args[1] for c in session_get.call_args_list] == [
-        BASE_URL, BASE_URL, BASE_URL + "&page=2", VIEW_URL + "101", VIEW_URL + "101", VIEW_URL + "102"]
-    assert all(c.args[0] is crawler.session for c in session_get.call_args_list)
-    mock_get.assert_not_called()
-
-def test_headers_are_passed_per_request_not_fixed_on_session(session_get, numbered_user_agent):
-    """요청마다 새로 뽑은 User-Agent 를 넘기고(재시도는 같은 값), 세션의 기본 헤더는 건드리지 않는다."""
-    session_get.side_effect = [
-        make_response(list_page(news_post(101, OUT_OF_RANGE))),
-        requests.exceptions.ReadTimeout("read timed out"), make_response(DESKTOP_ARTICLE_HTML),
-        make_response(DESKTOP_ARTICLE_HTML),
-    ]
-    crawler = NewsCrawler_ZDNet(BASE_URL)                   # UA-1
-
-    crawler.fetch_articles(max_pages=1)                     # UA-2
-    crawler.fetch_article_content(VIEW_URL + "101")         # UA-3 (재시도 포함)
-    crawler.fetch_article_content(VIEW_URL + "102")         # UA-4
-
-    assert [c.kwargs for c in session_get.call_args_list] == [
-        {"headers": news_crawler_common.build_headers(user_agent), "timeout": 10}
-        for user_agent in ("UA-2", "UA-3", "UA-3", "UA-4")]
-    assert crawler.session.headers == requests.Session().headers
-
-def test_each_crawler_has_its_own_session(mock_user_agent):
-    """크롤러(섹션)마다 세션을 새로 만든다."""
-    assert NewsCrawler_ZDNet(BASE_URL).session is not NewsCrawler_ZDNet(BASE_URL).session
-
-@pytest.fixture
-def local_site(mocker):
-    """
-    루프백에 띄운 HTTP 서버. 응답마다 쿠키를 주고, 받은 접속(connections)과 요청 헤더(requests)를 기록한다.
-    세션이 실제로 접속을 다시 쓰는지 보려고 Session.get 을 원래 구현으로 되돌린다.
-    /redirect 는 쿠키를 주며 기사 화면으로 넘기고, drop_reused 를 켜면 이미 한 번 쓴 접속의 요청에는 답하지 않고 끊는다.
-    """
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"   # 응답 뒤에도 접속을 열어 둔다
-
-        def setup(self):
-            super().setup()
-            self.server.connections.append(self.client_address)
-            self.served = 0
-
-        def do_GET(self):
-            self.server.requests.append((self.path, dict(self.headers)))
-            self.served += 1
-            if self.server.drop_reused and self.served > 1:
-                self.close_connection = True
-                return
-            if self.path == "/redirect":
-                self.send_response(302)
-                self.send_header("Location", "/view/?no=101")
-                self.send_header("Content-Length", "0")
-                self.send_header("Set-Cookie", "hop=1; Path=/")
-                self.end_headers()
-                return
-            html = list_page(news_post(101), news_post(102)) if self.path == "/news/?lstcode=0050" else DESKTOP_ARTICLE_HTML
-            body = html.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=UTF-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Set-Cookie", f"visit{len(self.server.requests)}=1; Path=/")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    mocker.patch('requests.Session.get', REAL_SESSION_GET)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    server.connections, server.requests = [], []
-    server.drop_reused = False
-    server.url = f"http://127.0.0.1:{server.server_address[1]}"
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server
-    # 연결 오류가 났던 세션은 close() 만으로 소켓이 바로 닫히지 않을 수 있어(urllib3 는 접속 풀을 수거할 때 닫는다) 수거해 둔다.
-    gc.collect()
-    server.shutdown()
-    server.server_close()
-
-def test_connection_is_reused_without_keeping_cookies(local_site, numbered_user_agent):
-    """실제 접속으로 확인한다. 요청 4번이 접속 하나로 나가고, 받은 쿠키는 세션에 남거나 다음 요청에 실리지 않는다."""
-    crawler = NewsCrawler_ZDNet(local_site.url + "/news/?lstcode=0050")
-    crawler.set_target_date_range(KST.localize(dt.datetime(2026, 12, 22)), KST.localize(dt.datetime(2026, 12, 25)))
-    try:
-        articles = crawler.fetch_articles()
-        contents = [crawler.fetch_article_content(article['url']) for article in articles]
-    finally:
-        crawler.close()
-
-    assert contents == ["\n".join(ARTICLE_LINES)] * 2
-    assert [path for path, _ in local_site.requests] == [
-        "/news/?lstcode=0050", "/news/?lstcode=0050&page=2", "/view/?no=101", "/view/?no=102"]
-    assert len(local_site.connections) == 1
-    assert [headers["User-Agent"] for _, headers in local_site.requests] == ["UA-2", "UA-3", "UA-4", "UA-5"]
-    assert [headers for _, headers in local_site.requests if "Cookie" in headers] == []
-    assert len(crawler.session.cookies) == 0
-
-@pytest.fixture
-def session_events(mocker, mock_get):
-    """요청("get")과 세션 닫기(닫은 세션)를 일어난 순서대로 기록한다. 목록·기사 요청에는 기간 내 기사가 없는 화면을 준다."""
-    events = []
-
-    def fake_get(url, **kwargs):
-        events.append("get")
-        return make_response(list_page(news_post(101)) if url == BASE_URL else DESKTOP_ARTICLE_HTML)
-
-    mock_get.side_effect = fake_get
-    mocker.patch('requests.Session.close', autospec=True, side_effect=events.append)
-    return events
-
-def test_main_closes_session_after_last_request(session_events, run_main):
-    """정상으로 끝나면 마지막 요청 뒤에 세션을 한 번 닫는다."""
-    assert [article['content'] for article in run_main()] == ["\n".join(ARTICLE_LINES)]
-
-    *requests_sent, closed = session_events
-    assert requests_sent == ["get"] * 3   # 목록 2쪽, 기사 1건
-    assert isinstance(closed, requests.Session)
-
-@pytest.mark.parametrize("target", ["NewsCrawler_ZDNet.fetch_articles", "NewsCrawler_ZDNet.fetch_article_content", "json.dump"],
-                         ids=["list", "article", "write"])
-def test_main_closes_session_when_it_exits_with_error(mocker, session_events, run_main, target):
-    """목록·본문·파일 쓰기 어디서 예외가 나도 종료 코드는 1 이고 세션을 한 번 닫는다."""
-    mocker.patch(f'src.services.news_crawler_zdnet.{target}', side_effect=RuntimeError("지어낸 오류"))
-
-    with pytest.raises(SystemExit) as exc_info:
-        run_main()
-
-    assert exc_info.value.code == 1
-    assert [type(event) for event in session_events if event != "get"] == [requests.Session]
-
-# --- 접속 다시 쓰기: 바뀐 것은 접속 재사용뿐인지, 끊긴 접속과 실패 경로 ---
-
-def test_session_differs_from_default_only_in_cookie_policy(crawler):
-    """접속 확인·프록시 환경 변수·리디렉트·자동 재시도 같은 세션 설정은 requests.get 이 쓰는 기본값 그대로다."""
-    default = requests.Session()
-
-    for name in ("headers", "auth", "proxies", "params", "hooks", "verify", "cert", "stream", "trust_env", "max_redirects"):
-        assert getattr(crawler.session, name) == getattr(default, name), name
-    assert list(crawler.session.adapters) == list(default.adapters)
-    for prefix, adapter in crawler.session.adapters.items():
-        assert repr(adapter.max_retries) == repr(default.adapters[prefix].max_retries), prefix
-
-@pytest.mark.parametrize("failure", [requests.exceptions.ConnectionError("connection aborted"),
-                                     requests.exceptions.ConnectTimeout("connect timed out"), 503, 404],
-                         ids=["connection_error", "connect_timeout", "503", "404"])
-def test_session_is_kept_after_failed_request(session_get, crawler, failure):
-    """기사 요청이 실패해도 세션을 바꾸지 않고, 그 뒤의 요청도 같은 세션으로 나간다."""
-    original = crawler.session
-    failed = make_response(status_code=failure) if isinstance(failure, int) else failure
-    attempts = 1 if failure == 404 else MAX_REQUEST_ATTEMPTS
-    session_get.side_effect = [failed] * attempts + [make_response(DESKTOP_ARTICLE_HTML)]
-
-    crawler.fetch_article_content(VIEW_URL + "101")
-    assert crawler.fetch_article_content(VIEW_URL + "102") == "\n".join(ARTICLE_LINES)
-
-    assert crawler.session is original
-    assert [c.args[0] is original for c in session_get.call_args_list] == [True] * (attempts + 1)
-
-def test_dropped_reused_connection_is_retried_on_new_connection(local_site, mock_user_agent, mock_sleep):
-    """
-    서버가 열어 둔 접속을 응답 없이 끊으면 연결 오류로 보고 2초 뒤 새 접속으로 다시 보낸다.
-    재시도에서 성공한 요청은 연속 실패로 세지 않아, 차단 기준(3번)보다 많이 끊겨도 본문을 모두 받는다.
-    """
-    local_site.drop_reused = True
-    crawler = NewsCrawler_ZDNet(local_site.url + "/news/?lstcode=0050")
-    try:
-        contents = [crawler.fetch_article_content(f"{local_site.url}/view/?no={no}") for no in range(101, 106)]
-    finally:
-        crawler.close()
-
-    assert contents == ["\n".join(ARTICLE_LINES)] * 5
-    assert [path for path, _ in local_site.requests] == (
-        ["/view/?no=101"] + [f"/view/?no={no}" for no in range(102, 106) for _ in range(2)])
-    assert len(local_site.connections) == 5
-    assert [c.args for c in mock_sleep.call_args_list] == [(2,)] * 4
-    assert not crawler._guard.blocked
-
-def test_cookie_from_redirect_is_not_kept_for_next_request(local_site, mock_user_agent):
-    """리디렉트 도중에 받은 쿠키는 requests.get 처럼 그 요청 안에서만 쓰고 다음 요청에는 싣지 않는다."""
-    crawler = NewsCrawler_ZDNet(local_site.url + "/news/?lstcode=0050")
-    try:
-        assert crawler.fetch_article_content(local_site.url + "/redirect") == "\n".join(ARTICLE_LINES)
-        assert crawler.fetch_article_content(local_site.url + "/view/?no=102") == "\n".join(ARTICLE_LINES)
-    finally:
-        crawler.close()
-
-    assert [(path, headers.get("Cookie")) for path, headers in local_site.requests] == [
-        ("/redirect", None), ("/view/?no=101", "hop=1"), ("/view/?no=102", None)]
-    assert len(crawler.session.cookies) == 0
-    assert len(local_site.connections) == 1
-
-def test_main_closes_the_session_that_sent_the_requests(mocker, run_main):
-    """main 이 닫는 것은 요청을 보낸 바로 그 세션이다."""
-    session_get = mocker.patch('requests.Session.get', autospec=True, side_effect=lambda self, url, **kwargs:
-                               make_response(list_page(news_post(101)) if url == BASE_URL else DESKTOP_ARTICLE_HTML))
-    session_close = mocker.patch('requests.Session.close', autospec=True)
-
-    run_main()
-
-    used = session_get.call_args.args[0]
-    assert all(c.args[0] is used for c in session_get.call_args_list)
-    session_close.assert_called_once_with(used)
-
-def test_main_raises_original_error_when_crawler_cannot_be_created(mocker, run_main):
-    """크롤러를 만들다 난 예외는 정리 단계의 NameError 나 SystemExit 로 바뀌지 않고 그대로 나온다."""
-    mocker.patch.object(NewsCrawler_ZDNet, "__init__", side_effect=RuntimeError("지어낸 오류"))
-
-    with pytest.raises(RuntimeError, match="지어낸 오류"):
-        run_main()
