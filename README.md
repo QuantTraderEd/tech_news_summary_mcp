@@ -77,7 +77,7 @@
 | `with_replies=1` 필수 | 없으면 500(검토 문서 D.3). 답글이 많은 계정은 18시간을 덮는 데 쪽이 더 든다. 5쪽에서 끊기면 그 계정은 일부만 받는다 |
 | 제3자 의존 | 개인·커뮤니티 운영 서비스다. 막히면 폴백도 멈추고 대체 경로가 없다(공식 API 는 쓰지 않기로 함) |
 | 하루 요청 수 | 배치 한 번 = Σ(계정별 쪽 수). 계정 30명(16 + 14), 평균 1 ~ 2쪽, 트윗 배치 하루 6회(KST 00:40·07:40·11:40·13:40·19:40·21:40, 계정 목록 배분 확인 전)를 두 목록이 나눠 맡는다고 보면 하루 약 90 ~ 180회, 최악(모든 계정 5쪽) 약 450회(추정) |
-| 실행 시간 | 계정 16명 × 1 ~ 2쪽 × 3 ~ 5초 ≈ 1 ~ 3분, 최악 16 × 5 × 5초 ≈ 7분(추정). 쿠키 경로는 2026-12-19 19:40 배치(16명, 요약 포함)가 6분 42초였다(`TWEET_HISTORY_COLLECTION_STATUS_20261212.md` 866행). 최악이면 수집만으로 그와 비슷해지므로, Cloud Run 응답 뒤 약 15분 유휴 종료(ROADMAP I1-1)를 생각해 `FALLBACK_MAX_PAGES_PER_USER` 를 5 보다 키우지 않는다 |
+| 실행 시간 | 계정 16명 × 1 ~ 2쪽 × 3 ~ 5초 ≈ 1 ~ 3분, 최악 16 × 5 × 5초 ≈ 7분(추정). 쿠키 경로는 2026-12-19 19:40 배치(16명, 요약 포함)가 6분 42초였다(`TWEET_HISTORY_COLLECTION_STATUS_20261212.md` 866행). 최악이면 수집만으로 그와 비슷해지므로, `tweet`·`tweet_2nd` 배치의 요청 30분 한도(아래 **배치 실행**)를 생각해 `FALLBACK_MAX_PAGES_PER_USER` 를 5 보다 키우지 않는다 |
 | 전환 비용 | Cloud Run 환경 변수를 바꾸면 새 리비전이 생긴다. 배치가 도는 중에 바꾸면 그 배치가 끊길 수 있다(배치 시간대를 피해 바꾼다) |
 
 - **검증 범위**: 2026-12-19 에 저장한 목록 응답(`semi_journal_jp` 6쪽, `mems6934` 2쪽)을 가짜 조회기로 재생해, 기준 일자 20261218(지금 12-18 12:00Z)에 `semi_journal_jp` 1쪽만 요청하고 구간 안 본인 글 4건을 고르며 그중 12-17 글 3건이 정답과 다섯 필드가 같음을 확인했습니다. 실제 FxTwitter 요청으로는 아직 돌려 보지 않았습니다.
@@ -398,23 +398,49 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_url_summarizer.py -q` (FxTwitter·Gemini·GCS 에 실제로 접속하지 않으며 `config.json` 이 없어도 실행됩니다)
 
 ## 배치 실행 (POST /execute-batch)
-요청 본문: `{"batch_type": "<type>", "params": {...}}` — 배치는 응답 반환 후 백그라운드로 실행됩니다.
+요청 본문: `{"batch_type": "<type>", "params": {...}}` — 실행 방식은 `batch_type` 에 따라 다릅니다. **끝난 뒤 응답**은 배치를 끝까지 돌린 뒤 결과를 돌려주고, **응답 뒤 백그라운드**는 바로 200(빈 본문)을 돌려준 뒤 배치를 실행합니다.
 
-| batch_type | params | 내용 |
+| batch_type | params | 실행 방식 | 내용 |
+|---|---|---|---|
+| `news` | - | 끝난 뒤 응답 | 뉴스 수집(ZDNet/디일렉/ETNEWS) → GCS 업로드 → 요약 (메일 발송은 임시 중단) |
+| `tweet` | - | 끝난 뒤 응답 | `TARGET_USERNAMES` 게시글 수집 → 번역/요약 |
+| `tweet_2nd` | - | 끝난 뒤 응답 | `TARGET_USERNAMES_2ND` 게시글 수집 → 번역/요약 |
+| `tweet_rerun` | `base_ymd` | 응답 뒤 백그라운드 | `TARGET_USERNAMES`·`TARGET_USERNAMES_2ND` 중 해당 일자 GCS 에 posts.json 이 있는 사용자만 내려받아 번역/요약 재실행 (이미 요약된 게시글은 재사용하므로 남은 것만 요약) |
+| `tweet_single_user` | `base_ymd`, `tweet_username` | 응답 뒤 백그라운드 | 한 사용자의 게시글만 수집 |
+| `tweet_daily_dup` | `base_ymd`, `mode`(`default`/`mix`) | 응답 뒤 백그라운드 | 일자별 중복 정리 후 Tweet 요약 메일 발송 (일일 보고서 용도였으나 `tech_news_search` 로 대체돼 정기 스케줄을 쓰지 않음) |
+
+- **`params`**:
+  - `news`·`tweet`·`tweet_2nd`: 받는 값이 없습니다. 생략하거나 `{}` 로 보내며, 정의되지 않은 키가 있으면 422 입니다.
+  - `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup`: 내용을 검증하지 않으므로 키 이름을 잘못 써도 조용히 무시됩니다. `tweet_single_user` 에서 `tweet_username` 을 빼면 1차 목록(`TARGET_USERNAMES`) 전체를 수집합니다.
+
+| 경우 | 코드 | 본문 |
 |---|---|---|
-| `news` | - | 뉴스 수집(ZDNet/디일렉/ETNEWS) → GCS 업로드 → 요약 → 메일 발송 |
-| `tweet` | - | `TARGET_USERNAMES` 게시글 수집 → 번역/요약 |
-| `tweet_2nd` | - | `TARGET_USERNAMES_2ND` 게시글 수집 → 번역/요약 |
-| `tweet_rerun` | `base_ymd` | `TARGET_USERNAMES`·`TARGET_USERNAMES_2ND` 중 해당 일자 GCS 에 posts.json 이 있는 사용자만 내려받아 번역/요약 재실행 (이미 요약된 게시글은 재사용하므로 남은 것만 요약) |
-| `tweet_single_user` | `base_ymd`, `tweet_username` | 한 사용자의 게시글만 수집 |
-| `tweet_daily_dup` | `base_ymd`, `mode`(`default`/`mix`) | 일자별 중복 정리 후 Tweet 요약 메일 발송 |
+| `news`·`tweet`·`tweet_2nd`: 배치가 끝까지 돎 | 200 | `{"batch_type": "tweet", "status": "completed", "elapsed_sec": 463.2}` |
+| `news`·`tweet`·`tweet_2nd`: 배치 실패 | 500 | `{"batch_type": "tweet", "status": "failed", "elapsed_sec": 12.3, "error": "SystemExit: 1"}` |
+| `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup` | 200 | 빈 본문 |
+| 요청 검증 실패 | 422 | FastAPI 기본 `{"detail": [...]}` |
+
+- **200 의 뜻**: `news`·`tweet`·`tweet_2nd` 의 200 은 배치가 끝까지 돌았다는 뜻이고, 모든 계정·기사가 성공했다는 뜻은 아닙니다(일부 계정 수집 실패 등은 200). `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup` 은 배치의 성공 여부를 응답으로 알 수 없습니다.
+- **500 이 되는 경우**: 예외, 서비스의 `sys.exit(1)`, `tweet`·`tweet_2nd` 의 쿠키 파일 내려받기 실패. `error` 는 예외 이름과 메시지의 앞 200자이고, 전체 traceback 은 로그에만 남습니다.
+- **422 가 되는 경우**: 모르는 `batch_type`(예전의 204 가 아님. 대문자나 앞뒤 공백이 있어도 다른 값으로 봄), `batch_type` 없음, `news`·`tweet`·`tweet_2nd` 의 정의되지 않은 키, `params` 가 객체가 아님(6종 모두), 본문이 객체가 아니거나 깨진 JSON·빈 본문, JSON 이 아닌 `Content-Type`. 드물게 UTF-8 이 아닌 바이트처럼 읽을 수 없는 본문은 400, 응답에 되돌려 적을 수 없는 값(`NaN` 등)이 든 거절 본문은 500 이 됩니다. 어느 경우든 배치는 실행되지 않습니다.
+- **시간 한도**: `news`·`tweet`·`tweet_2nd` 는 요청 30분(Cloud Run 요청 타임아웃 1800초, Cloud Scheduler 응답 대기 1800초) 안에 끝나야 합니다. `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup` 은 응답 뒤 약 15분의 유휴 인스턴스 한계를 받습니다. 실적 시즌에는 트윗 게시글이 늘어 배치가 길어집니다.
+- **로그**: `news`·`tweet`·`tweet_2nd` 는 끝날 때 `[배치 종료] batch_type=… status=completed elapsed=…s`(INFO) 또는 `[배치 실패] …`(ERROR) 한 줄이 남습니다.
+- **수동 호출**: `Content-Type: application/json` 헤더와 `--max-time 1800` 을 붙입니다. 서비스는 인증된 호출만 받으므로 호출 권한(`roles/run.invoker`)이 있는 계정의 ID 토큰을 `Authorization` 헤더로 보냅니다(지금은 Cloud Scheduler 용 서비스 계정에만 호출 권한이 있습니다). `news`·`tweet`·`tweet_2nd` 는 배치가 끝날 때 응답이 옵니다. 호출 쪽이 먼저 끊어도 배치는 끝까지 돌지만, 끊긴 순간부터 인스턴스는 유휴 상태가 됩니다.
+
+  ```bash
+  SERVICE_URL="https://<서비스 주소>"
+  # 끝난 뒤 응답 (배치가 끝날 때 응답)
+  curl -X POST "$SERVICE_URL/execute-batch" -H "Authorization: Bearer $(gcloud auth print-identity-token)" -H "Content-Type: application/json" --max-time 1800 -d '{"batch_type": "tweet"}'
+  # 응답 뒤 백그라운드 (바로 200·빈 본문)
+  curl -X POST "$SERVICE_URL/execute-batch" -H "Authorization: Bearer $(gcloud auth print-identity-token)" -H "Content-Type: application/json" --max-time 1800 -d '{"batch_type": "tweet_rerun", "params": {"base_ymd": "20261219"}}'
+  ```
 
 ## GCP Cloud Run Service + Cloud Scheduler 활용
 - Cloud Run Service (with Cloud Scheduler trigger):
     - 목적: HTTP 요청 처리.
     - 종료 조건: 요청 처리가 완료되고 일정 유휴 시간(Idle Timeout)이 지나면 인스턴스가 0으로 스케일 다운
     - 장점: 웹 서비스 및 배치 작업 겸용 가능. 기존 서비스 활용 가능.
-    - 단점: 배치 작업의 명확한 종료 시점을 파악하기 어려울 수 있고, 긴 백그라운드 작업의 경우 인스턴스가 종료될 위험 있음.
+    - 단점: 요청 처리 중에 도는 `news`·`tweet`·`tweet_2nd` 는 요청 30분 안에 끝나야 함(유휴 종료에는 해당하지 않음). 응답 뒤 백그라운드로 도는 `tweet_rerun`·`tweet_single_user`·`tweet_daily_dup` 은 배치 작업의 명확한 종료 시점을 파악하기 어렵고, 긴 작업의 경우 인스턴스가 종료될 위험 있음.
 
 ## 실행 환경 및 테스트
 
