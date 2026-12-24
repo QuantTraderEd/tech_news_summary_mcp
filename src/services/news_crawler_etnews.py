@@ -36,6 +36,11 @@ kst_timezone = pytz.timezone('Asia/Seoul')
 # (dt.datetime.min 은 kst_timezone.localize() 에서 OverflowError 를 일으켜 사용할 수 없음)
 PARSE_FAILED_DATETIME = dt.datetime(1970, 1, 1)
 
+# 목록을 읽는 최대 쪽수
+ETNEWS_MAX_PAGES = 12
+# 목록 쪽을 이만큼 이어서 읽지 못하면 목록 읽기를 멈춘다.
+MAX_CONSECUTIVE_PAGE_FAILURES = 2
+
 class NewsCrawlerEtnews:
     """
     etnews.com의 '전자', 'SW', 'IT' 섹션에서 뉴스 기사 목록과 본문을 수집하는 크롤러 클래스.
@@ -49,6 +54,7 @@ class NewsCrawlerEtnews:
         # 랜덤 User-Agent 생성 (데스크톱만)
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
+        self._guard = news_crawler_common.FailureGuard()  # 요청의 연속 실패 차단 (목록 요청도 함께 센다)
         
         self.end_date = dt.datetime.now(kst_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
@@ -83,33 +89,48 @@ class NewsCrawlerEtnews:
     def _fetch_html(self, url: str):
         """
         주어진 URL의 HTML 콘텐츠를 가져옵니다.
+        요청마다 헤더를 새로 만들고(한 요청의 재시도는 같은 헤더), 결과를 연속 실패 차단 장치에 넣습니다.
+        재시도까지 하고도 실패한 요청만 실패로 셉니다. 403·404 처럼 재시도하지 않는 오류는 곧바로 돌아와 세지 않습니다.
         :param url: HTML을 가져올 URL
         :return: 성공 시 HTML 문자열, 실패 시 None
         """
+        self._update_headers()
         try:
-            response = requests.get(url, headers=self.headers, timeout=10)
-            response.raise_for_status()  # HTTP 오류 발생 시 예외 발생
-            response.encoding = 'utf-8' # 인코딩 설정
-            return response.text
+            response = news_crawler_common.get_with_retry(url, self.headers)
         except requests.exceptions.RequestException as e:
             logger.error(f"Error fetching URL {url}: {e}")
+            was_blocked = self._guard.blocked
+            self._guard.record(not news_crawler_common.is_retryable_failure(e))
+            if self._guard.blocked and not was_blocked:
+                logger.error(f"기사 요청이 {self._guard.limit}번 이어서 실패해 이 섹션의 남은 기사는 요청하지 않습니다: {self.base_url}")
             return None
+        self._guard.record(True)
+        response.encoding = 'utf-8' # 인코딩 설정
+        return response.text
         
     def fetch_articles(self, target_page_num: int = 1) -> List[Dict[str, str]]:
         """
-        뉴스 목록 페이지에서 기사 제목, URL, 날짜를 가져와 설정된 일자 (디폴트 최근 3일) 이내 뉴스만 필터링합니다.
+        뉴스 목록을 1쪽부터 최대 target_page_num 쪽까지 읽어 설정된 일자 (디폴트 최근 3일) 이내 뉴스만 돌려줍니다.
+        수집 기간 안의 새 기사가 없는 쪽을 만나면 거기서 멈춥니다. '[포토]' 기사는 결과에 넣지 않지만 이때는 함께 셉니다.
+        읽지 못한 쪽은 건너뛰고(1쪽 포함), 이어서 MAX_CONSECUTIVE_PAGE_FAILURES 쪽을 읽지 못하면 멈춥니다.
         ETNews 의 HTML 구조에 맞춰져 있습니다.
         """
         news_list = []
+        seen_urls = set()
+        consecutive_failures = 0
         
         for page_num in range(1, target_page_num + 1):
+            if consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                break
             
-            logger.info(f"Fetching articles from {self.base_url + f'&page={page_num}'} published from {self.start_date} to {self.end_date}")
+            page_url = self.base_url + f'&page={page_num}'
+            logger.info(f"Fetching articles from {page_url} published from {self.start_date} to {self.end_date}")
         
-            html = self._fetch_html(self.base_url + f'&page={page_num}')
+            html = self._fetch_html(page_url)
             if html is None:
                 # 요청 실패 시 해당 페이지만 건너뛰고, 이미 수집한 기사는 유지한다.
                 logger.warning(f"Skip page {page_num}: failed to fetch list page.")
+                consecutive_failures += 1
                 continue
             soup = BeautifulSoup(html, 'html.parser')
             
@@ -118,8 +139,11 @@ class NewsCrawlerEtnews:
             if not article_list_ul:
                 # 해당 페이지만 건너뛴다. (return [] 로 이전 페이지 결과까지 버리지 않도록)
                 logger.warning(f"Skip page {page_num}: could not find 'ul' inside the news_list container.")
+                consecutive_failures += 1
                 continue
 
+            consecutive_failures = 0
+            page_urls = set()  # 이 쪽에서 본 수집 기간 안의 기사 주소 ('[포토]' 기사 포함)
             list_items = article_list_ul.find_all('li')
 
             for item in list_items:
@@ -143,20 +167,23 @@ class NewsCrawlerEtnews:
                 title = title_tag.get_text(strip=True)
                 article_datetime = date_tag.get_text(strip=True)
                 
-                # '[포토]'로 시작하는 제목은 건너뜀
-                if title.startswith('[포토]'):
-                    continue
+                # '[포토]'로 시작하는 제목은 결과에 넣지 않는다. 쪽 넘김을 이어 갈지 정할 때는 쓴다.
+                is_photo = title.startswith('[포토]')
                 
-                logger.info("=========================")
-                logger.info(f'title: {title}')
-                logger.info(f'link: {article_link}')
-                logger.info(f'article_datetime: {article_datetime}')
+                if not is_photo:
+                    logger.info("=========================")
+                    logger.info(f'title: {title}')
+                    logger.info(f'link: {article_link}')
+                    logger.info(f'article_datetime: {article_datetime}')
                             
                 published_datetime = self._parse_date(article_datetime)
                 
                 # Check if the article is within from start_date to end_date
                 published_datetime = kst_timezone.localize(published_datetime)
                 if published_datetime >= self.start_date and published_datetime <= self.end_date:            
+                    page_urls.add(article_url)
+                    if is_photo:
+                        continue
                     news_list.append({
                         'title': title,
                         'url': article_url, 
@@ -165,18 +192,29 @@ class NewsCrawlerEtnews:
                     })
                 else:
                     logger.debug(f"Skipping old article: {title} ({published_datetime})")
+
+            # 기간 안의 기사가 없거나, 모두 앞 쪽에서 본 기사면(쪽 번호를 무시하는 목록 등) 더 읽지 않는다.
+            if page_urls <= seen_urls:
+                break
+            seen_urls |= page_urls
+
+            if page_num == target_page_num:
+                logger.warning(f"쪽수 상한({target_page_num}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {page_url}")
             
-        return news_list
+        return news_crawler_common.dedupe_by_url(news_list)
     
     def fetch_article_content(self, article_url: str) -> str:
         """
-        개별 기사 페이지를 가져와 본문 텍스트를 파싱합니다.
+        개별 기사 페이지를 가져와 본문 텍스트를 파싱합니다. 요청이 이어서 실패해 차단된 뒤에는 요청하지 않습니다.
+        (실패 문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
         :param article_url: 기사 페이지 URL
-        :return: 기사 본문 텍스트
+        :return: 기사 본문 텍스트. 본문을 받지 못하면 그 이유를 적은 문구
         """
+        if self._guard.blocked:
+            return "Content not found. (request fail!!)"
+
         logger.info(f"Fetching content for article: {article_url}")
         
-        self._update_headers()
         html = self._fetch_html(article_url)
         if html is None:
             return "Content not found. (request fail!!)"
@@ -202,7 +240,7 @@ def main(target_section: str, base_ymd: str):
     """
     etnews 뉴스 수집 메인 배치 함수
     :param str target_section: 뉴스 수집 대상 색션 (전자, SW, IT)
-    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 뉴스 수집 기본 일자 범위는 [T-3, T]
+    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전일 00:00 ~ 당일 24:00 (달력 2일)
     """
     
     section_url_dict = {
@@ -230,7 +268,7 @@ def main(target_section: str, base_ymd: str):
     
     try:
         logger.info(f"--- Fetching recent articles from {ETNEWS_URL} ---")
-        articles = crawler.fetch_articles(target_page_num=4)
+        articles = crawler.fetch_articles(target_page_num=ETNEWS_MAX_PAGES)
         
         if articles:
             logger.info(f"Found {len(articles)} recent articles.")
@@ -245,13 +283,12 @@ def main(target_section: str, base_ymd: str):
                 article['content'] = content
                 time.sleep(random.randint(1, 3))
                 
-        else:
-            logger.warning("No recent articles found or an error occurred.")
-        
         # 뉴스 데이터 json 파일로 저장 
-        with open(f'{pjt_home_path}/data/etnews_{target_section_en}_articles.json', 'w', encoding='utf-8') as f:
+        file_name = f'etnews_{target_section_en}_articles.json'
+        with open(f'{pjt_home_path}/data/{file_name}', 'w', encoding='utf-8') as f:
             json.dump(articles, f, ensure_ascii=False, indent=2)
-        logger.info(f"Articles saved to etnews_{target_section_en}_articles.json")
+        logger.info(f"Articles saved to {file_name}")
+        news_crawler_common.log_collect_summary(logger, file_name, articles)
         
     except Exception:
         msg = traceback.format_exc()

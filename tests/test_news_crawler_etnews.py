@@ -2,10 +2,11 @@ import os
 import site
 import datetime as dt
 
-from unittest.mock import patch, mock_open
+from unittest.mock import call, patch, mock_open
 
 import pytest
 import pytz
+import requests
 
 # Add project root to the Python path
 src_path = os.path.dirname(__file__)
@@ -13,7 +14,8 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-from src.services.news_crawler_etnews import NewsCrawlerEtnews, PARSE_FAILED_DATETIME
+from src.services import news_crawler_etnews
+from src.services.news_crawler_etnews import ETNEWS_MAX_PAGES, NewsCrawlerEtnews, PARSE_FAILED_DATETIME
 
 # Constants
 BASE_URL = "https://etnews.com/news/section.html?id1=06"
@@ -53,6 +55,11 @@ def crawler(mocker):
     instance.set_target_date_range(KST.localize(dt.datetime(2025, 6, 27)),
                                    KST.localize(dt.datetime(2025, 6, 29)))
     return instance
+
+@pytest.fixture(autouse=True)
+def mock_sleep(mocker):
+    """재시도와 기사 사이의 대기로 테스트가 느려지지 않도록 time.sleep 을 막는다."""
+    return mocker.patch('src.services.news_crawler_etnews.time.sleep')
 
 # --- Test Cases ---
 
@@ -107,3 +114,317 @@ def test_main_content_snippet_log_is_first_100_chars(mocker, caplog):
     assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
     assert mock_json_dump.call_args.args[0][0]['content'] == content
     mock_sleep.assert_called_once()
+
+# --- I3-2 단계 6: 공통 도우미 ---
+# 화면은 ETNews 실제 화면의 태그·id·class 구조만 옮기고 글은 지어낸 것이다.
+# crawler 픽스처의 수집 기간은 2025-06-27 00:00 ~ 06-29 00:00 이다.
+
+SITE_URL = "https://etnews.com/"
+ARTICLE_URL = SITE_URL + "20250628000101"
+REQUEST_FAIL_TEXT = "Content not found. (request fail!!)"
+OUT_OF_RANGE = "2025-06-26 23:59"
+MISSING_LIST_HTML = "<html><body><p>목록이 없는 화면</p></body></html>"
+ARTICLE_HTML = """
+<html><body>
+  <div class="article_body" id="articleBody">
+    <figure><img src="photo.jpg" alt=""><figcaption>지어낸 사진 설명</figcaption></figure>
+    <p>첫째 문단이다.</p>
+    <p>둘째 문단이다.</p>
+    <div class="ad">광고 글</div>
+  </div>
+</body></html>
+"""
+ARTICLE_TEXT = "첫째 문단이다.\n둘째 문단이다."
+
+@pytest.fixture
+def mock_get(mocker):
+    """requests.get 대역"""
+    return mocker.patch('src.services.news_crawler_etnews.requests.get')
+
+@pytest.fixture
+def crawler_log(caplog):
+    """크롤러 로그를 INFO 부터 받는 caplog"""
+    caplog.set_level("INFO", logger=news_crawler_etnews.logger.name)
+    return caplog
+
+def list_item(no, date="2025-06-28 10:00", title=None):
+    """목록 항목 하나. 주소는 사이트 주소 뒤에 번호가 붙는다."""
+    return f"""
+    <li>
+      <figure><a href="/{no}"><img src="thumb.jpg" alt="기사 썸네일"></a></figure>
+      <div class="text">
+        <strong><a href="/{no}">{title or f"지어낸 기사 제목 {no}"}</a></strong>
+        <p class="summary">지어낸 요약 문장이다.</p>
+        <div class="flex"><span class="date">{date}</span></div>
+      </div>
+    </li>
+    """
+
+def list_page(*items):
+    """목록 화면"""
+    return f'<html><body><ul class="news_list ">{"".join(items)}</ul></body></html>'
+
+def make_response(html="", status_code=200):
+    """본문과 상태 코드를 채운 진짜 Response. 인코딩은 크롤러가 정한다."""
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = html.encode('utf-8')
+    return response
+
+def page_url(page):
+    return f"{BASE_URL}&page={page}"
+
+def fetch_pages(crawler, pages, target_page_num=5):
+    """_fetch_html 이 pages 를 차례로 돌려주게 하고 목록을 읽는다. (결과의 기사 번호, 요청한 주소) 를 돌려준다."""
+    with patch.object(crawler, '_fetch_html', side_effect=pages) as mock_fetch:
+        articles = crawler.fetch_articles(target_page_num=target_page_num)
+    return ([int(a['url'].removeprefix(SITE_URL)) for a in articles],
+            [c.args[0] for c in mock_fetch.call_args_list])
+
+def requested_urls(mock_get):
+    return [c.args[0] for c in mock_get.call_args_list]
+
+def messages(crawler_log, level):
+    return [r.getMessage() for r in crawler_log.records if r.levelname == level]
+
+def limit_warnings(crawler_log):
+    return [m for m in messages(crawler_log, "WARNING") if m.startswith("쪽수 상한")]
+
+def block_errors(crawler_log):
+    return [m for m in messages(crawler_log, "ERROR") if "남은 기사는 요청하지 않습니다" in m]
+
+# --- E-1 ~ E-3: 쪽 넘김을 멈추는 자리 ---
+
+@pytest.mark.parametrize("first_page", [
+    list_page(list_item(101, OUT_OF_RANGE), list_item(102, "2025-06-29 00:01")),
+    list_page(list_item(101, OUT_OF_RANGE, title="[포토] 기간 밖 사진")),
+    list_page(),
+], ids=["out_of_range", "photo_out_of_range", "no_item"])
+def test_paging_stops_at_first_page_without_article_in_range(crawler, crawler_log, first_page):
+    """1쪽에 기간 안 항목이 없으면 한 번만 요청하고 상한 WARNING 도 없다."""
+    assert fetch_pages(crawler, [first_page]) == ([], [page_url(1)])
+    assert limit_warnings(crawler_log) == []
+
+def test_paging_stops_at_page_without_article_in_range(crawler, crawler_log):
+    """기간 밖 항목만 있는 쪽을 만나면 멈춘다."""
+    pages = [list_page(list_item(101), list_item(102, "2025-06-27 00:00")), list_page(list_item(103, OUT_OF_RANGE))]
+
+    assert fetch_pages(crawler, pages) == ([101, 102], [page_url(1), page_url(2)])
+    assert limit_warnings(crawler_log) == []
+
+def test_photo_in_range_continues_paging(crawler):
+    """기간 안 항목이 포토뿐인 쪽에서도 다음 쪽을 읽는다. 포토는 결과에 넣지 않는다."""
+    pages = [
+        list_page(list_item(101, title="[포토] 지어낸 사진 제목")),
+        list_page(list_item(102)),
+        list_page(list_item(103, OUT_OF_RANGE)),
+    ]
+
+    assert fetch_pages(crawler, pages) == ([102], [page_url(1), page_url(2), page_url(3)])
+
+@pytest.mark.parametrize("title", [None, "[포토] 지어낸 사진 제목"], ids=["article", "photo"])
+def test_paging_stops_when_page_repeats(crawler, title):
+    """쪽 번호를 무시하고 같은 화면을 주는 목록은 2쪽에서 멈춘다."""
+    numbers, urls = fetch_pages(crawler, [list_page(list_item(101, title=title))] * 5)
+
+    assert numbers == ([101] if title is None else [])
+    assert urls == [page_url(1), page_url(2)]
+
+# --- E-4: 읽지 못한 쪽과 쪽수 상한 ---
+
+@pytest.mark.parametrize("failed_pages", [
+    [None, None],
+    [MISSING_LIST_HTML, MISSING_LIST_HTML],
+    [None, MISSING_LIST_HTML],
+], ids=["request_failure", "missing_list", "mixed"])
+def test_paging_stops_after_two_failed_pages(crawler, failed_pages):
+    """요청 실패나 목록 없음이 두 쪽 이어지면 멈춘다."""
+    assert fetch_pages(crawler, [*failed_pages, list_page(list_item(101))]) == ([], [page_url(1), page_url(2)])
+
+def test_paging_continues_when_failed_pages_are_not_consecutive(crawler):
+    """실패가 이어지지 않으면 그 쪽만 건너뛴다. 1쪽이 실패해도 2쪽을 읽는다."""
+    pages = [None, list_page(list_item(101)), MISSING_LIST_HTML, list_page(list_item(102)),
+             list_page(list_item(103, OUT_OF_RANGE))]
+
+    assert fetch_pages(crawler, pages) == ([101, 102], [page_url(page) for page in range(1, 6)])
+
+def test_paging_warns_at_limit(crawler, crawler_log):
+    """마지막 쪽에서도 새 기간 안 항목을 얻었으면 상한 WARNING 을 남긴다."""
+    pages = [list_page(list_item(101)), list_page(list_item(102))]
+
+    assert fetch_pages(crawler, pages, target_page_num=2) == ([101, 102], [page_url(1), page_url(2)])
+    assert limit_warnings(crawler_log) == [
+        f"쪽수 상한(2쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {page_url(2)}"]
+
+@pytest.mark.parametrize("last_page", [
+    None, MISSING_LIST_HTML, list_page(list_item(101)), list_page(list_item(102, OUT_OF_RANGE)),
+], ids=["request_failure", "missing_list", "same_as_first_page", "out_of_range"])
+def test_no_limit_warning_when_last_page_adds_nothing(crawler, crawler_log, last_page):
+    """마지막 쪽을 읽지 못했거나 새 기간 안 항목이 없으면 상한 WARNING 을 남기지 않는다."""
+    assert fetch_pages(crawler, [list_page(list_item(101)), last_page], target_page_num=2)[0] == [101]
+    assert limit_warnings(crawler_log) == []
+
+# --- E-5: URL 중복 제거 ---
+
+def test_same_url_keeps_first_item(crawler):
+    """같은 URL 은 한 화면 안에서도, 쪽이 달라도 먼저 나온 항목만 남긴다."""
+    pages = [
+        list_page(list_item(101, title="먼저 나온 제목"), list_item(101, title="같은 쪽의 뒤 제목"), list_item(102)),
+        list_page(list_item(101, title="다음 쪽의 제목"), list_item(103)),
+        list_page(),
+    ]
+    with patch.object(crawler, '_fetch_html', side_effect=pages):
+        articles = crawler.fetch_articles(target_page_num=5)
+
+    assert [a['title'] for a in articles] == ["먼저 나온 제목", "지어낸 기사 제목 102", "지어낸 기사 제목 103"]
+
+# --- E-6: 요청 재시도 ---
+
+def test_fetch_html_retries_after_timeout(mock_get, crawler, mock_sleep):
+    """타임아웃 뒤에 다시 요청해 글을 돌려준다. 응답은 utf-8 로 읽는다."""
+    mock_get.side_effect = [requests.exceptions.ReadTimeout("read timed out"), make_response("<p>한글 본문</p>")]
+
+    assert crawler._fetch_html(ARTICLE_URL) == "<p>한글 본문</p>"
+
+    assert mock_get.call_args_list == [call(ARTICLE_URL, headers=crawler.headers, timeout=10)] * 2
+    assert mock_sleep.call_args_list == [call(2)]
+
+def test_fetch_html_returns_none_after_all_retries_fail(mock_get, crawler, mock_sleep):
+    """연결 오류가 3번 이어지면 None 을 돌려준다."""
+    mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
+
+    assert crawler._fetch_html(ARTICLE_URL) is None
+
+    assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(2), call(4)]
+
+def test_list_request_draws_new_user_agent(mocker, mock_get):
+    """목록 쪽을 요청할 때마다 User-Agent 를 새로 뽑는다."""
+    ua = mocker.patch('src.services.news_crawler_etnews.UserAgent').return_value
+    type(ua).random = mocker.PropertyMock(side_effect=["UA-1", "UA-2", "UA-3"])
+    mock_get.side_effect = [make_response(status_code=404)] * 2
+
+    NewsCrawlerEtnews(BASE_URL).fetch_articles(target_page_num=5)   # 생성자가 UA-1 을 쓴다
+
+    assert [c.kwargs['headers']['User-Agent'] for c in mock_get.call_args_list] == ["UA-2", "UA-3"]
+
+# --- E-7: main ---
+
+@pytest.fixture
+def run_main(mocker, crawler):
+    """파일 쓰기를 대역으로 바꾸고 main("전자", "20250628") 을 부른 뒤 (쓴 파일 이름, 저장하려던 항목) 을 돌려준다."""
+    mock_file_open = mocker.patch('src.services.news_crawler_etnews.open', mock_open())
+    mock_json_dump = mocker.patch('src.services.news_crawler_etnews.json.dump')
+
+    def run():
+        news_crawler_etnews.main(target_section="전자", base_ymd="20250628")
+        return os.path.basename(mock_file_open.call_args.args[0]), mock_json_dump.call_args.args[0]
+    return run
+
+def test_main_reads_up_to_max_pages(mocker, run_main):
+    """쪽수 상한(12)을 넘겨 부르고, 수집 기간은 전일 00:00 ~ 당일 24:00 이다."""
+    MockCrawler = mocker.patch('src.services.news_crawler_etnews.NewsCrawlerEtnews')
+    MockCrawler.return_value.fetch_articles.return_value = []
+
+    run_main()
+
+    assert ETNEWS_MAX_PAGES == 12
+    MockCrawler.return_value.fetch_articles.assert_called_once_with(target_page_num=ETNEWS_MAX_PAGES)
+    MockCrawler.return_value.set_target_date_range.assert_called_once_with(
+        KST.localize(dt.datetime(2025, 6, 27)), KST.localize(dt.datetime(2025, 6, 29)))
+
+def test_main_saves_articles_and_logs_summary(mocker, mock_get, run_main, crawler_log, mock_sleep):
+    """목록부터 본문까지 채운 항목을 저장하고 집계 로그를 남긴다. 기사마다 1~3초를 쉰다."""
+    pages = {
+        page_url(1): list_page(list_item(101), list_item(102, "2025-06-27 00:00")),
+        page_url(2): list_page(list_item(103, OUT_OF_RANGE)),
+        SITE_URL + "101": ARTICLE_HTML,
+        SITE_URL + "102": '<html><body><div class="article_body"></div></body></html>',
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+    mock_randint = mocker.patch('src.services.news_crawler_etnews.random.randint', side_effect=[1, 3])
+
+    assert run_main() == ("etnews_electronics_articles.json", [
+        {"title": "지어낸 기사 제목 101", "url": SITE_URL + "101", "published_date": "2025-06-28", "content": ARTICLE_TEXT},
+        {"title": "지어낸 기사 제목 102", "url": SITE_URL + "102", "published_date": "2025-06-27", "content": ""},
+    ])
+    assert mock_randint.call_args_list == [call(1, 3)] * 2
+    assert mock_sleep.call_args_list == [call(1), call(3)]
+    summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
+    assert summaries == [
+        ("INFO", "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 2건, 본문 빈 기사 1건")]
+
+def test_main_warns_when_no_article(mock_get, run_main, crawler_log):
+    """기간 내 기사가 없으면 빈 목록을 저장하고 집계 로그를 WARNING 으로 남긴다. 파일 이름이 없던 예전 문구는 쓰지 않는다."""
+    mock_get.return_value = make_response(list_page(list_item(101, OUT_OF_RANGE)))
+
+    assert run_main() == ("etnews_electronics_articles.json", [])
+
+    assert messages(crawler_log, "WARNING") == [
+        "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 0건, 본문 빈 기사 0건"]
+
+# --- E-8: 연속 실패 차단 ---
+
+@pytest.mark.parametrize("outcome", [
+    requests.exceptions.ConnectionError("connection refused"),
+    make_response(status_code=503),
+], ids=["connection_error", "http_503"])
+def test_article_requests_stop_after_three_failures(mock_get, crawler, crawler_log, outcome):
+    """재시도까지 실패한 기사가 3건 이어지면 그 뒤로는 요청하지 않고, 차단했다는 ERROR 는 한 번만 남긴다."""
+    mock_get.side_effect = [outcome] * 9
+
+    assert [crawler.fetch_article_content(ARTICLE_URL) for _ in range(3)] == [REQUEST_FAIL_TEXT] * 3
+    assert mock_get.call_count == 9   # 기사마다 3번 시도
+
+    assert [crawler.fetch_article_content(ARTICLE_URL) for _ in range(2)] == [REQUEST_FAIL_TEXT] * 2
+    assert mock_get.call_count == 9
+    assert block_errors(crawler_log) == [
+        f"기사 요청이 3번 이어서 실패해 이 섹션의 남은 기사는 요청하지 않습니다: {BASE_URL}"]
+
+def test_article_success_resets_failure_count(mock_get, crawler):
+    """실패 2건 뒤에 성공하면 다시 3건이 이어져야 차단한다."""
+    failures = [requests.exceptions.ConnectionError("connection refused")] * 6
+    mock_get.side_effect = [*failures, make_response(ARTICLE_HTML), *failures, make_response(ARTICLE_HTML)]
+
+    contents = [crawler.fetch_article_content(ARTICLE_URL) for _ in range(6)]
+
+    assert contents == [REQUEST_FAIL_TEXT, REQUEST_FAIL_TEXT, ARTICLE_TEXT] * 2
+
+def test_http_404_does_not_block_article_requests(mock_get, crawler, crawler_log):
+    """재시도하지 않는 오류(404)는 3건이 이어져도 다음 기사를 요청한다."""
+    mock_get.side_effect = [make_response(status_code=404)] * 3 + [make_response(ARTICLE_HTML)]
+
+    contents = [crawler.fetch_article_content(ARTICLE_URL) for _ in range(4)]
+
+    assert contents == [REQUEST_FAIL_TEXT] * 3 + [ARTICLE_TEXT]
+    assert block_errors(crawler_log) == []
+
+def test_list_failures_count_toward_block(mock_get, run_main, crawler_log):
+    """목록 요청의 실패도 함께 센다. 2·3쪽에 이어 첫 기사까지 실패하면 나머지 기사는 요청하지 않는다."""
+    first_page = list_page(*[list_item(no) for no in range(101, 106)])
+
+    def fake_get(url, **kwargs):
+        if url == page_url(1):
+            return make_response(first_page)
+        raise requests.exceptions.ConnectionError("connection refused")
+
+    mock_get.side_effect = fake_get
+
+    _, saved = run_main()
+
+    assert requested_urls(mock_get) == [
+        page_url(1), *[page_url(2)] * 3, *[page_url(3)] * 3, *[SITE_URL + "101"] * 3]
+    assert [a['content'] for a in saved] == [REQUEST_FAIL_TEXT] * 5
+    assert len(block_errors(crawler_log)) == 1
+
+def test_list_requests_are_not_blocked(mock_get, crawler, crawler_log):
+    """차단은 기사 요청에만 건다. 차단된 뒤에도 목록은 요청하고, 거기서 또 실패해도 ERROR 를 되풀이하지 않는다."""
+    mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
+    for _ in range(3):
+        crawler.fetch_article_content(ARTICLE_URL)
+    mock_get.reset_mock()
+
+    assert crawler.fetch_articles(target_page_num=5) == []
+
+    assert requested_urls(mock_get) == [page_url(1)] * 3 + [page_url(2)] * 3
+    assert len(block_errors(crawler_log)) == 1
