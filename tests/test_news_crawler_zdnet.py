@@ -1111,3 +1111,105 @@ def test_carousel_author(mock_get, ranged_crawler, reporter, expected):
         carousel(carousel_item("20261224085155", reporter=reporter)) + list_page(news_post(101, OUT_OF_RANGE)))
 
     assert [a['author'] for a in ranged_crawler.fetch_articles(max_pages=1)] == [expected]
+
+# --- I3-2 단계 4 보완: 회전 목록 독립 검증 ---
+
+def test_carousel_follows_sub_news_and_top_news(mock_get, ranged_crawler):
+    """회전 목록 항목은 newsPost 뿐 아니라 sub_news·top_news 항목보다도 뒤에 담긴다."""
+    mock_get.return_value = make_response(
+        carousel(carousel_item("20261224000004"))
+        + mobile_item("top_news", "20261224000003", "지어낸 상단 기사")
+        + mobile_item("sub_news", "20261224000002", "지어낸 하단 기사")
+        + list_page(news_post("20261224000001")))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [
+        20261224000001, 20261224000002, 20261224000003, 20261224000004]
+
+def test_carousel_story_link_wins_over_earlier_link(mock_get, ranged_crawler):
+    """항목 안에서 다른 a[href] 가 앞에 있어도 a.story-link 의 href 를 쓴다."""
+    item = carousel_item("20261224085155").replace(
+        '<a class="story-link', '<a href="/news/?lstcode=0050">지어낸 분류</a><a class="story-link', 1)
+    mock_get.return_value = make_response(carousel(item) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [20261224085155]
+
+def test_carousel_fallback_skips_anchor_without_href(mock_get, ranged_crawler):
+    """a.story-link 가 없을 때 href 없는 a 는 지나치고 첫 a[href] 를 쓴다."""
+    item = carousel_item("20261224085155", story_link=False).replace(
+        '<div class="bg-image">', '<a name="anchor"></a><div class="bg-image">', 1)
+    mock_get.return_value = make_response(carousel(item) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [20261224085155]
+
+def test_carousel_title_is_stripped_h3_text(mock_get, ranged_crawler):
+    """제목은 a.story-link 의 글이 아니라 h3 의 글이고 앞뒤 공백을 뗀다."""
+    item = carousel_item("20261224085155", title="지어낸 h3 제목")
+    item = item.replace('hide-text" href="/view/?no=20261224085155">지어낸 h3 제목</a>',
+                        'hide-text" href="/view/?no=20261224085155">지어낸 링크 글</a>')
+    item = item.replace("<h3>지어낸 h3 제목</h3>", "<h3>\n   지어낸 h3 제목  \n</h3>")
+    assert "지어낸 링크 글" in item and "<h3>\n" in item
+    mock_get.return_value = make_response(carousel(item) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert [a['title'] for a in ranged_crawler.fetch_articles(max_pages=1)] == ["지어낸 h3 제목"]
+
+def test_items_outside_carousel_are_not_read(mock_get, ranged_crawler):
+    """회전 목록 밖의 div.item 은 읽지 않는다."""
+    mock_get.return_value = make_response(
+        f'<div class="other_slider">{carousel_item("20261224000009")}</div>'
+        + carousel(carousel_item("20261224000005")) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [20261224000005]
+
+def test_carousel_date_range_is_inclusive(mock_get, ranged_crawler):
+    """수집 기간의 시작·끝 시각과 같은 항목은 다른 영역처럼 담는다."""
+    mock_get.return_value = make_response(
+        carousel(carousel_item("20261225000000"), carousel_item("20261222000000"))
+        + list_page(news_post(101, OUT_OF_RANGE)))
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=1)) == [20261225000000, 20261222000000]
+
+def test_paging_continues_when_only_carousel_is_in_range(mock_get, ranged_crawler, crawler_log):
+    """1쪽의 기간 안 항목이 회전 목록뿐이어도 2쪽을 읽고, 2쪽의 기사가 뒤에 붙는다."""
+    mock_get.side_effect = [
+        make_response(carousel(carousel_item("20261224085155")) + list_page(news_post(101, OUT_OF_RANGE))),
+        make_response(list_page(news_post(102))),
+        make_response(list_page(news_post(103, OUT_OF_RANGE))),
+    ]
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [20261224085155, 102]
+    assert requested_urls(mock_get) == [BASE_URL, BASE_URL + "&page=2", BASE_URL + "&page=3"]
+    assert messages(crawler_log, "WARNING") == []
+
+def test_carousel_url_repeated_on_second_page_appears_once(mock_get, ranged_crawler):
+    """회전 목록의 기사가 2쪽 newsPost 에 다시 나와도 한 번만 남고, 새 기사가 없는 그 쪽에서 멈춘다."""
+    no = "20261224085155"
+    mock_get.side_effect = [
+        make_response(carousel(carousel_item(no)) + list_page(news_post(101, OUT_OF_RANGE))),
+        make_response(list_page(news_post(no))),
+        make_response(list_page(news_post(102))),
+    ]
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [20261224085155]
+    assert mock_get.call_count == 2
+
+def test_paging_stops_when_page_with_carousel_repeats(mock_get, ranged_crawler, crawler_log):
+    """회전 목록이 있어도 같은 화면이 되풀이되면 2쪽에서 멈추고, 상한 WARNING 은 남기지 않는다."""
+    page = carousel(carousel_item("20261224085155")) + list_page(news_post(101))
+    mock_get.side_effect = [make_response(page) for _ in range(3)]
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=2)) == [101, 20261224085155]
+    assert mock_get.call_count == 2
+    # 2쪽에서 새 기사가 없어 멈춘 것이므로 상한에 닿았다는 WARNING 이 없어야 한다.
+    assert messages(crawler_log, "WARNING") == []
+
+@pytest.mark.parametrize("no, warned", [
+    ("20261224085155", True),
+    ("20261221235959", False),
+], ids=["in_range", "out_of_range"])
+def test_limit_warning_with_carousel_only_page(mock_get, ranged_crawler, crawler_log, no, warned):
+    """상한 WARNING 조건은 그대로다. 상한 쪽에 새로 얻은 기간 안 기사(회전 목록 포함)가 있을 때만 남긴다."""
+    mock_get.return_value = make_response(carousel(carousel_item(no)) + list_page(news_post(101, OUT_OF_RANGE)))
+
+    ranged_crawler.fetch_articles(max_pages=1)
+
+    assert any(LIMIT_WARNING in m for m in messages(crawler_log, "WARNING")) is warned
