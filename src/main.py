@@ -91,8 +91,18 @@ def run_batch_and_respond(batch_type: str, batch_func):
     elapsed_sec = round(time.monotonic() - started, 1)
 
     if failure is not None:
-        error = f"{type(failure).__name__}: {failure}"[:ERROR_TEXT_MAX]
-        logger.error(f"[배치 실패] batch_type={batch_type} elapsed={elapsed_sec}s error={error}", exc_info=failure)
+        # UTF-8 로 쓸 수 없는 문자(짝 없는 서로게이트)가 있으면 응답 본문도 로그도 나가지 않으므로 역슬래시 표기로 바꾼다.
+        # 바꾸면 길어지므로 자르기 전에 바꾼다.
+        error = f"{type(failure).__name__}: {failure}".encode("utf-8", "backslashreplace").decode("utf-8")[:ERROR_TEXT_MAX]
+        message = f"[배치 실패] batch_type={batch_type} elapsed={elapsed_sec}s error={error}"
+        # 같은 문자가 traceback 에도 들어 있다 (error 에서 잘린 뒷부분이나 원인 예외에만 있을 수도 있음)
+        trace = formatter.formatException((type(failure), failure, failure.__traceback__))
+        writable_trace = trace.encode("utf-8", "backslashreplace").decode("utf-8")
+        if writable_trace == trace:
+            logger.error(message, exc_info=failure)
+        else:
+            # exc_info 로 넘기면 핸들러가 원래 문자로 traceback 을 다시 만들므로, 바꾼 traceback 을 메시지에 붙인다
+            logger.error(f"{message}\n{writable_trace}")
         return JSONResponse(status_code=500, content={"batch_type": batch_type, "status": "failed",
                                                       "elapsed_sec": elapsed_sec, "error": error})
 

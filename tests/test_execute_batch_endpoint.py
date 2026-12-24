@@ -544,7 +544,7 @@ LONE_SURROGATE_MESSAGE = "bad \ud83d end"
 
 
 def test_lone_surrogate_in_error_still_returns_500(fake_batches):
-    """본문이 약속한 모양이 아니어도 Scheduler 는 실패(500)로 알고, 워커는 다음 요청에 답한다."""
+    """Scheduler 는 실패(500)로 알고, 워커는 다음 요청에 답한다."""
     fake_batches["run_tweet_batch"].side_effect = RuntimeError(LONE_SURROGATE_MESSAGE)
     client = TestClient(app_main.app, raise_server_exceptions=False)
 
@@ -554,8 +554,6 @@ def test_lone_surrogate_in_error_still_returns_500(fake_batches):
     assert client.get("/").status_code == 200
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason="알려진 결함: JSONResponse 가 UnicodeEncodeError 를 내 본문이 'Internal Server Error'(text/plain) 다")
 def test_lone_surrogate_in_error_keeps_json_body(fake_batches):
     fake_batches["run_tweet_batch"].side_effect = RuntimeError(LONE_SURROGATE_MESSAGE)
     client = TestClient(app_main.app, raise_server_exceptions=False)
@@ -565,8 +563,6 @@ def test_lone_surrogate_in_error_keeps_json_body(fake_batches):
     assert response.json()["status"] == "failed"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="알려진 결함: UTF-8 stdout 에 쓰지 못해 [배치 실패] 로그와 traceback 이 사라진다")
 def test_lone_surrogate_in_error_keeps_failure_log(fake_batches, monkeypatch):
     """운영의 stdout 처럼 UTF-8 로 인코딩하는 핸들러에 [배치 실패] 줄이 남아야 한다."""
     buffer = io.BytesIO()
@@ -584,3 +580,89 @@ def test_lone_surrogate_in_error_keeps_failure_log(fake_batches, monkeypatch):
         app_main.logger.removeHandler(handler)
 
     assert "[배치 실패]" in buffer.getvalue().decode("utf-8")
+
+
+@pytest.fixture
+def utf8_log():
+    """운영의 stdout 처럼 UTF-8 로 인코딩하는 핸들러를 src.main 의 로거에 붙인다. 지금까지 남은 출력을 돌려주는 함수를 내줌"""
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="utf-8")
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(app_main.formatter)
+    lost = []
+    handler.handleError = lambda record: lost.append(record.getMessage())
+
+    def read():
+        stream.flush()
+        assert lost == [], "핸들러가 쓰지 못한 로그가 있습니다"
+        return buffer.getvalue().decode("utf-8")
+
+    app_main.logger.addHandler(handler)
+    yield read
+    app_main.logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("failure, error", [
+    (RuntimeError(LONE_SURROGATE_MESSAGE), "RuntimeError: bad \\ud83d end"),
+    (SystemExit(LONE_SURROGATE_MESSAGE), "SystemExit: bad \\ud83d end"),
+], ids=["exception", "system_exit"])
+def test_lone_surrogate_in_error_is_escaped_in_json_body(client, fake_batches, failure, error):
+    """인코딩할 수 없는 문자는 사라지지 않고 역슬래시 표기로 보인다."""
+    fake_batches["run_tweet_batch"].side_effect = failure
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.status_code == 500
+    assert response.headers["content-type"] == "application/json"
+    response.content.decode("utf-8")
+    result = response.json()
+    assert set(result) == {"batch_type", "status", "elapsed_sec", "error"}
+    assert (result["batch_type"], result["status"], result["error"]) == ("tweet", "failed", error)
+
+
+@pytest.mark.parametrize("message, escaped", [
+    ("\ud83d" * 100, "\\ud83d" * 100),                          # 원래는 200자보다 짧고, 바꾼 뒤에 200자를 넘는다
+    ("가" * 185 + "\ud83d" * 10, "가" * 185 + "\\ud83d" * 10),    # 역슬래시 표기의 중간에서 잘린다
+], ids=["longer_only_after_escape", "cut_inside_escape"])
+def test_error_text_is_escaped_before_truncation(client, fake_batches, message, escaped):
+    fake_batches["run_tweet_batch"].side_effect = RuntimeError(message)
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    response.content.decode("utf-8")
+    error = response.json()["error"]
+    assert len(error) == 200
+    assert error == f"RuntimeError: {escaped}"[:200]
+
+
+def _raise_with_surrogate_only_in_cause():
+    try:
+        raise ValueError(LONE_SURROGATE_MESSAGE)
+    except ValueError as e:
+        raise RuntimeError("boom") from e
+
+
+@pytest.mark.parametrize("side_effect, error, last_lines", [
+    (RuntimeError("boom"), "RuntimeError: boom", ["RuntimeError: boom"]),
+    (RuntimeError(LONE_SURROGATE_MESSAGE), "RuntimeError: bad \\ud83d end", ["RuntimeError: bad \\ud83d end"]),
+    (SystemExit(LONE_SURROGATE_MESSAGE), "SystemExit: bad \\ud83d end", ["SystemExit: bad \\ud83d end"]),
+    # error 에는 없고 traceback 에만 있는 경우 두 가지
+    (RuntimeError("가" * 300 + "\ud83d"), "RuntimeError: " + "가" * 186, ["RuntimeError: " + "가" * 300 + "\\ud83d"]),
+    (_raise_with_surrogate_only_in_cause, "RuntimeError: boom", ["ValueError: bad \\ud83d end", "RuntimeError: boom"]),
+], ids=["encodable", "exception", "system_exit", "after_200_chars", "only_in_cause"])
+def test_failure_log_and_traceback_reach_utf8_stream(client, fake_batches, utf8_log, side_effect, error, last_lines):
+    """[배치 실패] 줄 바로 다음에 traceback 이 남는다. 인코딩할 수 있는 오류든 아니든 모양이 같다."""
+    fake_batches["run_tweet_batch"].side_effect = side_effect
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.json()["error"] == error
+    lines = utf8_log().splitlines()
+    failed = [i for i, line in enumerate(lines) if "[배치 실패]" in line]
+    assert len(failed) == 1
+    assert "[ERROR]" in lines[failed[0]] and lines[failed[0]].endswith(f" error={error}")
+    traceback_lines = lines[failed[0] + 1:]
+    assert traceback_lines[0] == "Traceback (most recent call last):"
+    assert traceback_lines.count("Traceback (most recent call last):") == len(last_lines)
+    assert [line for line in traceback_lines if line in last_lines] == last_lines
+    assert traceback_lines[-1] == last_lines[-1]
