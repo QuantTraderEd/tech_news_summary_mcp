@@ -12,6 +12,17 @@
     - 요약 모듈: 크롤링된 기사 내용을 요약합니다. 이 기능은 Gemini API를 호출하여 AI 기반 번역 요약을 수행
     - 이메일 발송 모듈: 요약된 뉴스를 **SMTP(Simple Mail Transfer Protocol)** 를 통해 지정된 수신자에게 이메일로 발송
 
+## 뉴스 수집·요약
+- **수집·요약 대상**: ZDNet Korea(반도체·자동차·배터리·컴퓨팅), 디일렉(반도체·자동차·배터리), ETNEWS(전자·SW·IT) 3개 매체 10개 섹션입니다. 섹션마다 `data/{섹션}_articles.json` 에 저장하며(`{섹션}` 값은 `src/services/news_summarizer.py` 의 `NEWS_SOURCE_LIST`), 자동차·배터리 4개 섹션도 요약합니다.
+- **결과 파일**: `summarized_news.json` 을 GCS `news_data/{yyyymmdd}/`(뉴스 기준 일자. 배치에서는 KST 당일)에 올립니다. 항목 키는 `title`, `date`, `url`, `summary` 4개입니다.
+- **요약 재사용**: 요약 전에 GCS 의 당일·전일 `summarized_news.json` 을 읽어, 같은 URL 의 요약이 있으면 Gemini 를 부르지 않고 글자 그대로 다시 씁니다(당일 우선). 기사가 고쳐져도 URL 이 같으면 다시 요약하지 않습니다.
+  - `요약 실패:` 로 시작하는 실패 문구, 불렛(`-`, `*`, `•` + 공백)으로 시작하지 않는 요약, 원문이 없다는 안내 문구가 든 요약은 재사용하지 않습니다.
+  - 읽지 못한 일자의 파일은 없는 것으로 보고 계속합니다(배치는 멈추지 않음). 두 일자 모두 읽지 못하면 재사용 없이 전부 새로 요약합니다.
+- **URL 중복 제거**: 한 실행에서 같은 URL 은 먼저 나온 항목 하나만 요약·저장합니다(본문이 없어 건너뛴 항목은 치지 않음).
+- **본문 없는 기사**: 본문이 비었거나 크롤러의 수집 실패 문구면 Gemini 에 보내지 않습니다. 재사용할 요약이 있으면 그것을 쓰고, 없으면 그 기사는 `summarized_news.json` 에 넣지 않습니다.
+- **집계 로그**: 실행 끝에 `뉴스 요약 집계 - 읽은 기사: N건, 중복 URL 제외: N건, 기존 요약 재사용: N건, 새로 요약: N건, 요약 실패: N건, 본문 없어 건너뜀: N건, Gemini 호출: N회` 한 줄을 남깁니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_news_summarizer.py -q` (Gemini·GCS 에 실제로 접속하지 않으며 `config.json` 이 없어도 실행됩니다)
+
 ## 트위터 게시글 수집 (Selenium 스크래핑)
 - **수집 대상**: `src/services/tweet_scrapper_post.py` 의 `TARGET_USERNAMES`, `TARGET_USERNAMES_2ND`
 - **수집 항목**: 게시글마다 `url`, `id`, `created_at`, `text`, `image_urls` 를 작업 폴더의 `{username}_posts.json` 에 저장합니다.
