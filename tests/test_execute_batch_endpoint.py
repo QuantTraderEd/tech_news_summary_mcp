@@ -6,10 +6,14 @@ POST /execute-batch 를 HTTP 로 부르는 테스트 (실행 방식과 응답 �
 
 배치 함수 6개는 autouse 픽스처가 모두 가짜로 바꿔 둔다. 실제 배치 함수를 거치는 테스트만 되돌려 쓰고, 그 안의 수집·요약은 가짜로 바꾼다.
 """
+import io
 import os
+import sys
 import site
 import inspect
 import logging
+import tempfile
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -283,3 +287,300 @@ def test_health_check_still_answers(client):
 
     assert response.status_code == 200
     assert response.json() == "Tech News Summary (FASTAPI) Good!!"
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증 보강: 실행 순서와 이벤트 루프
+# ---------------------------------------------------------------------------
+
+SYNC_TYPES = [("news", "run_news_batch"), ("tweet", "run_tweet_batch"), ("tweet_2nd", "run_tweet_2nd_batch")]
+BACKGROUND_TYPES = [
+    ("tweet_rerun", "run_tweet_rerun_batch"),
+    ("tweet_single_user", "run_tweet_single_user_batch"),
+    ("tweet_daily_dup", "run_tweet_daily_dup_batch"),
+]
+
+
+def _events_of_one_request(fake_batches, batch_type, batch_name):
+    """요청 하나에서 배치가 끝난 시점과 응답이 나가기 시작한 시점의 순서를 돌려줌"""
+    events = []
+    fake_batches[batch_name].side_effect = lambda *args: events.append("batch_end")
+
+    async def recording_app(scope, receive, send):
+        async def recording_send(message):
+            if message["type"] == "http.response.start":
+                events.append("response_start")
+            await send(message)
+
+        await app_main.app(scope, receive, recording_send)
+
+    TestClient(recording_app).post("/execute-batch", json={"batch_type": batch_type})
+    return events
+
+
+@pytest.mark.parametrize("batch_type, batch_name", SYNC_TYPES)
+def test_sync_batch_finishes_before_response_starts(fake_batches, batch_type, batch_name):
+    assert _events_of_one_request(fake_batches, batch_type, batch_name) == ["batch_end", "response_start"]
+
+
+@pytest.mark.parametrize("batch_type, batch_name", BACKGROUND_TYPES)
+def test_background_batch_runs_after_response_starts(fake_batches, batch_type, batch_name):
+    assert _events_of_one_request(fake_batches, batch_type, batch_name) == ["response_start", "batch_end"]
+
+
+@pytest.mark.parametrize("batch_type, batch_name", SYNC_TYPES)
+def test_health_check_answers_while_sync_batch_is_running(fake_batches, batch_type, batch_name):
+    """
+    배치가 도는 동안 같은 이벤트 루프가 GET / (활성 검사)에 답하고, 배치 응답은 배치가 끝날 때까지 나가지 않는다.
+    배치가 이벤트 루프를 막으면 GET / 는 가짜 배치의 대기 시간(5초)이 지난 뒤에야 답하므로 실패한다.
+    """
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def blocking_batch():
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+
+    fake_batches[batch_name].side_effect = blocking_batch
+    responses = []
+
+    # with 로 열어야 요청들이 이벤트 루프 하나를 같이 쓴다
+    with TestClient(app_main.app) as client:
+        worker = threading.Thread(
+            target=lambda: responses.append(client.post("/execute-batch", json={"batch_type": batch_type})), daemon=True)
+        worker.start()
+        try:
+            assert started.wait(timeout=5)
+            health = client.get("/")
+            running_when_health_answered = not finished.is_set()
+            answered_before_batch_end = bool(responses)
+        finally:
+            release.set()
+            worker.join(timeout=10)
+
+    assert health.status_code == 200
+    assert running_when_health_answered
+    assert not answered_before_batch_end
+    assert [r.status_code for r in responses] == [200]
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증 보강: 정기 배치의 그 밖의 입력
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("batch_type, batch_name", SYNC_TYPES)
+@pytest.mark.parametrize("failure, error", [
+    (SystemExit(1), "SystemExit: 1"),
+    (RuntimeError("boom"), "RuntimeError: boom"),
+], ids=["system_exit", "exception"])
+def test_each_sync_batch_type_reports_failure(client, fake_batches, batch_type, batch_name, failure, error):
+    fake_batches[batch_name].side_effect = failure
+
+    response = client.post("/execute-batch", json={"batch_type": batch_type})
+
+    assert response.status_code == 500
+    result = response.json()
+    assert (result["batch_type"], result["status"], result["error"]) == (batch_type, "failed", error)
+
+
+@pytest.mark.parametrize("batch_type, batch_name", SYNC_TYPES)
+@pytest.mark.parametrize("params", [
+    {"key": "value"},                                   # 2026-12-24 의 운영 Scheduler 본문
+    {"base_ymd": "20200101", "tweet_username": "x"},    # 정기 배치는 params 를 쓰지 않는다
+], ids=["scheduler_body", "ignored_params"])
+def test_sync_batch_types_ignore_params(client, fake_batches, batch_type, batch_name, params):
+    response = client.post("/execute-batch", json={"batch_type": batch_type, "params": params})
+
+    assert response.status_code == 200
+    _assert_only_called(fake_batches, batch_name, call())
+
+
+@pytest.mark.parametrize("exit_arg, error", [
+    (2, "SystemExit: 2"),
+    (-1, "SystemExit: -1"),
+    ("수집을 중단합니다", "SystemExit: 수집을 중단합니다"),
+    ("", "SystemExit: "),    # 빈 문자열도 0·None 이 아니다 (파이썬의 종료 코드로는 1)
+], ids=["two", "negative", "text", "empty_text"])
+def test_sys_exit_with_other_codes_returns_500(client, fake_batches, exit_arg, error):
+    fake_batches["run_tweet_batch"].side_effect = lambda: sys.exit(exit_arg)
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == error
+
+
+@pytest.mark.parametrize("failure, error", [
+    (RuntimeError(), "RuntimeError: "),
+    (KeyError(), "KeyError: "),
+    (KeyError("data"), "KeyError: 'data'"),
+], ids=["runtime_error", "key_error", "key_error_with_key"])
+def test_exception_without_message(client, fake_batches, failure, error):
+    fake_batches["run_tweet_batch"].side_effect = failure
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == error
+
+
+@pytest.mark.parametrize("total_length", [199, 200, 201])
+def test_error_text_boundary_with_korean(client, fake_batches, caplog, total_length):
+    """200자는 바이트가 아니라 글자 수다. 200자까지는 그대로이고 201자부터 자른다."""
+    message = "한" * (total_length - len("RuntimeError: ") - 1) + "끝"
+    full = f"RuntimeError: {message}"
+    assert len(full) == total_length
+    fake_batches["run_tweet_batch"].side_effect = RuntimeError(message)
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.json()["error"] == full[:200]
+    assert _failure_records(caplog)[0].getMessage().endswith(f" error={full[:200]}")
+
+
+@pytest.mark.parametrize("returned", [True, False, 0, 1, "failed", {"status": "failed"}])
+def test_return_value_of_batch_function_is_ignored(client, fake_batches, returned):
+    """성공·실패는 예외로만 가른다. 돌려준 값은 응답에 넣지 않는다."""
+    fake_batches["run_tweet_batch"].return_value = returned
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"batch_type", "status", "elapsed_sec"}
+    assert response.json()["status"] == "completed"
+
+
+def test_consecutive_requests_do_not_share_result(client, fake_batches, caplog):
+    """같은 종류를 이어서 불러도 앞 요청의 실패가 다음 응답에 남지 않는다."""
+    fake_batches["run_tweet_batch"].side_effect = [RuntimeError("first"), None, SystemExit(1)]
+
+    responses = [client.post("/execute-batch", json={"batch_type": "tweet"}) for _ in range(3)]
+
+    assert [r.status_code for r in responses] == [500, 200, 500]
+    assert [r.json().get("error") for r in responses] == ["RuntimeError: first", None, "SystemExit: 1"]
+    assert fake_batches["run_tweet_batch"].call_args_list == [call(), call(), call()]
+    assert len(_failure_records(caplog)) == 2
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증 보강: 실제 배치 함수를 거치는 실패 전달
+# ---------------------------------------------------------------------------
+
+NEWS_STEPS = ["news_crawler_zdnet", "news_crawler_thelec", "news_crawler_etnews", "gcs_upload_json", "news_summarizer"]
+
+
+@pytest.mark.parametrize("failing_step", NEWS_STEPS)
+def test_real_news_batch_sys_exit_returns_500(client, monkeypatch, failing_step):
+    """서비스 모듈의 sys.exit(1) 이 실제 run_news_batch 를 지나 500 이 되고, 뒤 단계는 돌지 않는다."""
+    monkeypatch.setattr(app_main, "run_news_batch", REAL_BATCH_FUNCTIONS["run_news_batch"])
+    steps = {name: MagicMock(name=name) for name in NEWS_STEPS}
+    steps[failing_step].side_effect = lambda *args: sys.exit(1)
+    for name, fake in steps.items():
+        monkeypatch.setattr(getattr(app_main, name), "main", fake)
+
+    response = client.post("/execute-batch", json={"batch_type": "news"})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "SystemExit: 1"
+    assert steps[failing_step].call_count == 1
+    assert not any(steps[name].called for name in NEWS_STEPS[NEWS_STEPS.index(failing_step) + 1:])
+
+
+@pytest.mark.parametrize("batch_type, batch_name", SYNC_TYPES[1:])
+@pytest.mark.parametrize("failing_step", ["collect", "summarize"])
+def test_real_tweet_batch_sys_exit_returns_500_and_removes_work_dir(client, monkeypatch, tmp_path,
+                                                                    batch_type, batch_name, failing_step):
+    monkeypatch.setattr(app_main, batch_name, REAL_BATCH_FUNCTIONS[batch_name])
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    work_dirs_during_batch = []
+
+    def stop(*args, **kwargs):
+        work_dirs_during_batch.append(len(os.listdir(tmp_path)))
+        sys.exit(1)
+
+    collector = MagicMock(name="collector")
+    summarize = MagicMock(name="summarize")
+    count = MagicMock(name="count")
+    (collector.collect if failing_step == "collect" else summarize).side_effect = stop
+    monkeypatch.setattr(app_main, "prepare_tweet_collector", MagicMock(return_value=collector))
+    monkeypatch.setattr(app_main.tweet_summarizer, "main", summarize)
+    monkeypatch.setattr(app_main, "count_tweet_posts", count)
+
+    response = client.post("/execute-batch", json={"batch_type": batch_type})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "SystemExit: 1"
+    assert work_dirs_during_batch == [1]
+    assert os.listdir(tmp_path) == []
+    count.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증 보강: 나머지 3종의 느슨한 params
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body, batch_name, expected_call", [
+    ({"batch_type": "tweet_single_user"}, "run_tweet_single_user_batch", call(None, None)),
+    ({"batch_type": "tweet_rerun", "params": {"base_ymd": 20261129, "extra": 1}}, "run_tweet_rerun_batch", call(20261129)),
+    ({"batch_type": "tweet_single_user", "params": {"username": "x"}}, "run_tweet_single_user_batch", call(None, None)),
+    ({"batch_type": "tweet_daily_dup", "params": {"base_ymd": "", "mode": "abc", "extra": 1}},
+     "run_tweet_daily_dup_batch", call("", "abc")),
+    ({"batch_type": "tweet_daily_dup", "params": {"mode": None}}, "run_tweet_daily_dup_batch", call(None, None)),
+], ids=["single_user_no_params", "rerun_int_and_extra", "single_user_unknown_key", "daily_dup_unknown_mode",
+        "daily_dup_null_mode"])
+def test_background_batch_types_pass_params_as_before(client, fake_batches, body, batch_name, expected_call):
+    response = client.post("/execute-batch", json=body)
+
+    assert response.status_code == 200
+    assert response.content == b""
+    _assert_only_called(fake_batches, batch_name, expected_call)
+
+
+# ---------------------------------------------------------------------------
+# 독립 검증 보강: 오류 문구에 짝 없는 서로게이트 문자
+# ---------------------------------------------------------------------------
+
+LONE_SURROGATE_MESSAGE = "bad \ud83d end"
+
+
+def test_lone_surrogate_in_error_still_returns_500(fake_batches):
+    """본문이 약속한 모양이 아니어도 Scheduler 는 실패(500)로 알고, 워커는 다음 요청에 답한다."""
+    fake_batches["run_tweet_batch"].side_effect = RuntimeError(LONE_SURROGATE_MESSAGE)
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.status_code == 500
+    assert client.get("/").status_code == 200
+
+
+@pytest.mark.xfail(strict=True, raises=ValueError,
+                   reason="알려진 결함: JSONResponse 가 UnicodeEncodeError 를 내 본문이 'Internal Server Error'(text/plain) 다")
+def test_lone_surrogate_in_error_keeps_json_body(fake_batches):
+    fake_batches["run_tweet_batch"].side_effect = RuntimeError(LONE_SURROGATE_MESSAGE)
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+
+    response = client.post("/execute-batch", json={"batch_type": "tweet"})
+
+    assert response.json()["status"] == "failed"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="알려진 결함: UTF-8 stdout 에 쓰지 못해 [배치 실패] 로그와 traceback 이 사라진다")
+def test_lone_surrogate_in_error_keeps_failure_log(fake_batches, monkeypatch):
+    """운영의 stdout 처럼 UTF-8 로 인코딩하는 핸들러에 [배치 실패] 줄이 남아야 한다."""
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="utf-8")
+    handler = logging.StreamHandler(stream)
+    handler.handleError = lambda record: None    # 인코딩 실패 때 stderr 에 쓰는 "--- Logging error ---" 출력을 끈다
+    fake_batches["run_tweet_batch"].side_effect = RuntimeError(LONE_SURROGATE_MESSAGE)
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+
+    app_main.logger.addHandler(handler)
+    try:
+        client.post("/execute-batch", json={"batch_type": "tweet"})
+        stream.flush()
+    finally:
+        app_main.logger.removeHandler(handler)
+
+    assert "[배치 실패]" in buffer.getvalue().decode("utf-8")
