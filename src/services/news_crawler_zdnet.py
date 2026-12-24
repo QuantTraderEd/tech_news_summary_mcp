@@ -8,6 +8,7 @@ import json
 import time  # 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
 import datetime as dt
 
+from http.cookiejar import DefaultCookiePolicy
 from typing import List, Dict
 
 import pytz
@@ -50,6 +51,10 @@ class NewsCrawler_ZDNet:
     """
     지정된 뉴스 웹사이트에서 기사를 크롤링하는 클래스.
     현재 ZDNet Korea의 반도체 뉴스 섹션에 맞춰져 있습니다.
+
+    요청은 모두 세션 하나로 보내 접속을 다시 씁니다. 다 쓴 뒤에는 close() 로 닫습니다.
+    요청마다 접속을 새로 열면 사이트가 막는다. 2026-12-24 실제 확인에서 두 번 모두 약 120초 동안 접속 64번 뒤에
+    ConnectTimeout 이 이어졌고, 요청 사이를 0.5초 띄워도 같았다(관찰한 것이고 사이트 설정을 확인한 것은 아니다).
     """
 
     def __init__(self, base_url: str):
@@ -58,12 +63,20 @@ class NewsCrawler_ZDNet:
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
         self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
+
+        # 접속만 다시 쓴다. 받은 쿠키가 다음 요청에 실리지 않게 모든 도메인의 쿠키를 받지 않는다.
+        self.session = requests.Session()
+        self.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
         
         self.end_date = dt.datetime.now(kst_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
         
         logger.info(f"ZDNet NewsCrawler initialized for base URL: {self.base_url}")
         
+    def close(self):
+        """세션을 닫아 열어 둔 접속을 정리합니다."""
+        self.session.close()
+
     def set_target_date_range(self, start_date: dt.datetime, end_date: dt.datetime):
         """
         뉴스 기사 필터링 일자 설정 함수
@@ -80,11 +93,11 @@ class NewsCrawler_ZDNet:
 
     def _get_with_retry(self, url: str) -> requests.Response:
         """
-        헤더를 새로 만들어 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
+        헤더를 새로 만들어 크롤러의 세션으로 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
         재시도 대상과 실패 시 던지는 예외는 news_crawler_common.get_with_retry() 를 따릅니다.
         """
         self._update_headers()
-        return news_crawler_common.get_with_retry(url, self.headers)
+        return news_crawler_common.get_with_retry(url, self.headers, session=self.session)
 
     def _parse_date(self, datetime_str: str) -> dt.datetime:
         """
@@ -423,6 +436,9 @@ def main(target_section: str, base_ymd: str):
         msg = traceback.format_exc()
         logger.error(msg)
         sys.exit(1)
+
+    finally:
+        crawler.close()
 
 
 if __name__ == "__main__":

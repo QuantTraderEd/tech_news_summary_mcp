@@ -3,6 +3,7 @@
 
 requests, time 은 모듈로 import 하고 requests.get(...), time.sleep(...) 형태로 부른다.
 크롤러 테스트가 바꿔 끼우는 대역(<크롤러 모듈>.requests.get, <크롤러 모듈>.time.sleep)이 여기에도 그대로 듣게 하기 위해서다.
+세션을 넘기는 크롤러(ZDNet)의 요청은 requests.get 이 아니라 그 세션의 get 으로 나간다.
 """
 import re
 import sys
@@ -74,16 +75,19 @@ def build_headers(user_agent: str) -> dict:
     }
 
 
-def get_with_retry(url: str, headers: dict, timeout: int = REQUEST_TIMEOUT_SEC) -> requests.Response:
+def get_with_retry(url: str, headers: dict, timeout: int = REQUEST_TIMEOUT_SEC,
+                   session: requests.Session | None = None) -> requests.Response:
     """
     GET 요청을 보내고, 타임아웃·연결 오류나 RETRY_STATUS_CODES 응답이면 잠시 기다렸다가 같은 헤더로 다시 시도합니다.
     MAX_REQUEST_ATTEMPTS 번 모두 실패하면 마지막 예외를 그대로 던집니다(상태 코드로 실패했으면 HTTPError).
     그 밖의 HTTP 오류(403·404 등)는 재시도하지 않고 raise_for_status() 의 HTTPError 를 던집니다.
+    :param session: 접속을 다시 쓸 세션. 없으면 requests.get 으로 요청마다 새 접속을 연다. 재시도 방식은 같다.
     """
+    http = requests if session is None else session
     for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
         is_last_attempt = attempt == MAX_REQUEST_ATTEMPTS
         try:
-            response = requests.get(url, headers=headers, timeout=timeout)
+            response = http.get(url, headers=headers, timeout=timeout)
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             if is_last_attempt:
                 logger.error(f"Request failed after {attempt} attempts for {url}: {e}")
