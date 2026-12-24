@@ -61,6 +61,23 @@ def make_user_agent(*values):
     type(ua).random = random_property
     return ua, random_property
 
+# --- 상수 값 ---
+
+def test_common_constants_match_plan():
+    """요청·User-Agent 설정 값은 계획서 3.1 의 값이다 (다른 테스트가 상수를 상수 자신과 견주는 것을 보완)."""
+    assert common.UA_PLATFORMS == ("desktop",)
+    assert common.MOBILE_UA_PATTERN.pattern == r"Mobile|Android|iPhone|iPad|iPod|Tablet"
+    assert common.MAX_UA_DRAWS == 5
+    assert common.FALLBACK_USER_AGENT == ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                          "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
+    assert common.REQUEST_TIMEOUT_SEC == 10
+    assert common.MAX_REQUEST_ATTEMPTS == 3
+    assert common.RETRY_BACKOFF_SEC == 2
+    assert common.RETRY_STATUS_CODES == (429, 500, 502, 503, 504)
+    assert common.MAX_CONSECUTIVE_FAILURES == 3
+    assert common.BLOCK_TAGS == {'p', 'div', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
+                                 'table', 'tr', 'td', 'th', 'section', 'article', 'dl', 'dt', 'dd', 'pre', 'br', 'hr'}
+
 # --- K-1: build_headers ---
 
 def test_build_headers():
@@ -143,16 +160,18 @@ def test_get_with_retry_retries_after_retry_status(mock_get, mock_sleep, status_
     assert mock_get.call_count == 2
     mock_sleep.assert_called_once_with(2)
 
-@pytest.mark.parametrize("status_code", [429, 503])
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503, 504])
 def test_get_with_retry_raises_http_error_when_retry_status_continues(mock_get, mock_sleep, status_code):
     """429·5xx 가 최대 시도 횟수만큼 이어지면 HTTPError 를 올린다. 그 예외는 재시도 대상 실패로 판별된다."""
-    mock_get.side_effect = [make_response(status_code) for _ in range(3)]
+    responses = [make_response(status_code) for _ in range(3)]
+    mock_get.side_effect = responses
 
     with pytest.raises(requests.exceptions.HTTPError) as exc_info:
         common.get_with_retry(URL, HEADERS)
 
     assert mock_get.call_count == 3
     assert mock_sleep.call_args_list == [call(2), call(4)]
+    assert exc_info.value.response is responses[-1]
     assert common.is_retryable_failure(exc_info.value) is True
 
 def test_get_with_retry_does_not_retry_when_status_code_is_not_int(mock_get, mock_sleep):
@@ -167,6 +186,96 @@ def test_get_with_retry_does_not_retry_when_status_code_is_not_int(mock_get, moc
     mock_get.assert_called_once()
     mock_sleep.assert_not_called()
 
+def test_get_with_retry_succeeds_on_last_attempt(mock_get, mock_sleep):
+    """마지막(세 번째) 시도에서 성공해도 응답을 돌려준다. 예외 실패와 상태 코드 실패가 섞여도 횟수를 함께 센다."""
+    ok_response = make_response(200)
+    mock_get.side_effect = [requests.exceptions.ReadTimeout("read timed out"), make_response(503), ok_response]
+
+    assert common.get_with_retry(URL, HEADERS) is ok_response
+
+    assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(2), call(4)]
+
+@pytest.mark.parametrize("outcomes, expected_exc", [
+    ((requests.exceptions.ReadTimeout("t"), requests.exceptions.ConnectionError("c"), 503),
+     requests.exceptions.HTTPError),
+    ((503, 503, requests.exceptions.ReadTimeout("t")), requests.exceptions.ReadTimeout),
+    ((503, requests.exceptions.ReadTimeout("t"), requests.exceptions.ConnectionError("c")),
+     requests.exceptions.ConnectionError),
+    ((requests.exceptions.ConnectionError("c"), 429, 404), requests.exceptions.HTTPError),
+], ids=["ends_with_status", "ends_with_timeout", "ends_with_connection_error", "ends_with_404"])
+def test_get_with_retry_raises_exception_of_last_attempt(mock_get, mock_sleep, outcomes, expected_exc):
+    """실패 종류가 섞이면 마지막 시도의 예외가 올라온다."""
+    mock_get.side_effect = [make_response(o) if isinstance(o, int) else o for o in outcomes]
+
+    with pytest.raises(expected_exc) as exc_info:
+        common.get_with_retry(URL, HEADERS)
+
+    assert type(exc_info.value) is expected_exc
+    if isinstance(outcomes[-1], int):
+        assert exc_info.value.response.status_code == outcomes[-1]
+    else:
+        assert exc_info.value is outcomes[-1]
+    assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(2), call(4)]
+
+@pytest.mark.parametrize("status_code", [400, 401, 408, 410, 501, 505])
+def test_get_with_retry_does_not_retry_status_outside_list(mock_get, mock_sleep, status_code):
+    """RETRY_STATUS_CODES 에 없는 4xx·5xx 는 한 번만 요청한다."""
+    mock_get.return_value = make_response(status_code)
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        common.get_with_retry(URL, HEADERS)
+
+    mock_get.assert_called_once()
+    mock_sleep.assert_not_called()
+
+@pytest.mark.parametrize("error", [
+    requests.exceptions.TooManyRedirects("too many redirects"),
+    requests.exceptions.InvalidURL("invalid url"),
+    ValueError("unexpected"),
+], ids=["too_many_redirects", "invalid_url", "value_error"])
+def test_get_with_retry_does_not_retry_other_exceptions(mock_get, mock_sleep, error):
+    """타임아웃·연결 오류가 아닌 예외는 재시도 없이 그대로 올라온다."""
+    mock_get.side_effect = error
+
+    with pytest.raises(type(error)) as exc_info:
+        common.get_with_retry(URL, HEADERS)
+
+    assert exc_info.value is error
+    mock_get.assert_called_once()
+    mock_sleep.assert_not_called()
+
+def test_get_with_retry_ignores_retry_after_header(mock_get, mock_sleep):
+    """Retry-After 헤더는 보지 않고 정해진 시간만 쉰다."""
+    limited = make_response(429)
+    limited.headers['Retry-After'] = '120'
+    mock_get.side_effect = [limited, make_response(200)]
+
+    common.get_with_retry(URL, HEADERS)
+
+    mock_sleep.assert_called_once_with(2)
+
+def test_get_with_retry_sends_same_header_values_on_every_attempt(mock_get):
+    """재시도 사이에 헤더 dict 의 내용이 바뀌지 않는다 (보낼 때의 값을 복사해 견준다)."""
+    headers = common.build_headers("UA-X")
+    sent = []
+    outcomes = iter([make_response(503), requests.exceptions.ConnectionError("c"), make_response(200)])
+
+    def fake_get(url, headers, timeout):
+        sent.append(dict(headers))
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    mock_get.side_effect = fake_get
+
+    common.get_with_retry(URL, headers)
+
+    assert sent == [common.build_headers("UA-X")] * 3
+    assert headers == common.build_headers("UA-X")
+
 # --- K-3: extract_block_texts ---
 
 @pytest.mark.parametrize("html, expected", [
@@ -180,6 +289,28 @@ def test_get_with_retry_does_not_retry_when_status_code_is_not_int(mock_get, moc
 ], ids=["nested_div", "br", "inline_tag", "whitespace", "blank_and_comment", "list", "empty"])
 def test_extract_block_texts(html, expected):
     """블록 경계와 <br> 에서 줄을 나누고 같은 글을 두 번 내지 않는다."""
+    container = BeautifulSoup(html, 'html.parser').find()
+    assert common.extract_block_texts(container) == expected
+
+@pytest.mark.parametrize("tag", ['p', 'div', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
+                                 'table', 'tr', 'td', 'th', 'section', 'article', 'dl', 'dt', 'dd', 'pre'])
+def test_extract_block_texts_breaks_at_every_block_tag(tag):
+    """블록 태그의 앞뒤에서 줄이 나뉜다."""
+    container = BeautifulSoup(f"<div>앞<{tag}>가</{tag}>뒤</div>", 'html.parser').find()
+    assert common.extract_block_texts(container) == ['앞', '가', '뒤']
+
+@pytest.mark.parametrize("html, expected", [
+    ("<div>가<br/>나<hr/>다</div>", ['가', '나', '다']),
+    ("<div><!-- 주석만 --></div>", []),
+    ("<div>가<!-- 주석 -->나</div>", ['가나']),
+    ("<div><div><p> </p><br/></div><p>\xa0</p></div>", []),
+    ("<div><span>앞<p>가</p>뒤</span></div>", ['앞', '가', '뒤']),
+    ("<div><div>가<p>나</p><div><p>다</p></div>라</div></div>", ['가', '나', '다', '라']),
+    ("<div><a href='#'>링크</a>와 <em>강조</em></div>", ['링크와 강조']),
+], ids=["br_hr", "comment_only", "comment_inside_text", "empty_nested", "block_inside_inline",
+        "nested_with_direct_text", "inline_only"])
+def test_extract_block_texts_boundaries(html, expected):
+    """중첩·빈 요소·주석·인라인 태그에서도 글이 한 번씩만 나온다."""
     container = BeautifulSoup(html, 'html.parser').find()
     assert common.extract_block_texts(container) == expected
 
@@ -209,6 +340,28 @@ def test_strip_reporter_suffix(text, expected):
     """앞뒤 공백과 끝의 "기자" 를 뗀다."""
     assert common.strip_reporter_suffix(text) == expected
 
+def test_dedupe_by_url_handles_empty_list_and_none_url():
+    """빈 목록은 빈 목록이고, url 이 None 인 항목도 남긴다. 받은 목록은 바꾸지 않는다."""
+    assert common.dedupe_by_url([]) == []
+
+    articles = [{'url': None, 'n': 1}, {'url': None, 'n': 2}, {'url': 'u', 'n': 3}, {'url': 'u', 'n': 4}]
+    original = list(articles)
+
+    assert common.dedupe_by_url(articles) == original[:3]
+    assert articles == original
+
+@pytest.mark.parametrize("text, expected", [
+    ("기자", ""),
+    ("   ", ""),
+    (None, ""),
+    ("기자협회 홍길동", "기자협회 홍길동"),
+    ("홍기자 기자", "홍기자"),
+    ("문슬예 기자\n", "문슬예"),
+], ids=["only_suffix", "blank", "none", "suffix_word_in_middle", "strips_once", "trailing_newline"])
+def test_strip_reporter_suffix_boundaries(text, expected):
+    """끝의 "기자" 만 한 번 떼고, 값이 없으면 빈 문자열이다."""
+    assert common.strip_reporter_suffix(text) == expected
+
 # --- K-5: FailureGuard ---
 
 def test_failure_guard_blocks_at_third_consecutive_failure():
@@ -230,6 +383,46 @@ def test_failure_guard_success_resets_count():
     for ok in (False, False, True, False, False):
         guard.record(ok)
     assert guard.blocked is False
+
+def test_failure_guard_needs_three_failures_again_after_success():
+    """실패 2건 뒤 성공하면 다시 3건이 이어져야 차단된다."""
+    guard = common.FailureGuard()
+    for ok in (False, False, True, False, False):
+        guard.record(ok)
+    assert guard.blocked is False
+
+    guard.record(False)
+    assert guard.blocked is True
+
+def test_failure_guard_stays_blocked_whatever_follows():
+    """한 번 차단되면 성공과 실패가 어떤 순서로 들어와도 풀리지 않는다."""
+    guard = common.FailureGuard()
+    for _ in range(3):
+        guard.record(False)
+
+    for ok in (True, True, False, True, False, False, True):
+        guard.record(ok)
+        assert guard.blocked is True
+
+@pytest.mark.parametrize("limit", [1, 5])
+def test_failure_guard_uses_given_limit(limit):
+    """limit 를 주면 그 횟수에서 차단된다."""
+    guard = common.FailureGuard(limit=limit)
+    for _ in range(limit - 1):
+        guard.record(False)
+    assert guard.blocked is False
+
+    guard.record(False)
+    assert guard.blocked is True
+
+def test_failure_guard_instances_are_independent():
+    """크롤러마다 따로 갖는 장치라서 하나가 막혀도 다른 것은 막히지 않는다."""
+    blocked, fresh = common.FailureGuard(), common.FailureGuard()
+    for _ in range(3):
+        blocked.record(False)
+
+    assert blocked.blocked is True
+    assert fresh.blocked is False
 
 # --- K-6: pick_desktop_user_agent ---
 
@@ -257,6 +450,33 @@ def test_pick_desktop_user_agent_with_real_user_agent():
     ua = UserAgent(platforms=common.UA_PLATFORMS)
     picked = [common.pick_desktop_user_agent(ua) for _ in range(500)]
     assert [value for value in picked if common.MOBILE_UA_PATTERN.search(value)] == []
+
+@pytest.mark.parametrize("marker", ["Mobile", "Android", "iPhone", "iPad", "iPod", "Tablet"])
+def test_pick_desktop_user_agent_rejects_each_mobile_marker(marker):
+    """모바일 표지 여섯 가지를 각각 거른다."""
+    ua, random_property = make_user_agent(f"Mozilla/5.0 ({marker}) AppleWebKit/605.1.15", DESKTOP_UA)
+    assert common.pick_desktop_user_agent(ua) == DESKTOP_UA
+    assert random_property.call_count == 2
+
+def test_pick_desktop_user_agent_uses_value_from_last_draw():
+    """마지막 뽑기에서 데스크톱 값이 나오면 고정 값이 아니라 그 값을 쓴다."""
+    ua, random_property = make_user_agent(*[MOBILE_UA] * (common.MAX_UA_DRAWS - 1), DESKTOP_UA)
+    assert common.pick_desktop_user_agent(ua) == DESKTOP_UA
+    assert random_property.call_count == common.MAX_UA_DRAWS
+
+def test_pick_desktop_user_agent_with_real_user_agent_draws_from_desktop_data():
+    """
+    설치된 fake_useragent 에서 platforms 한정이 실제로 듣는지 확인한다.
+    걸러진 목록이 비면 라이브러리의 fallback 값 하나만, 모두 모바일 표지면 FALLBACK_USER_AGENT 만 나와
+    "모바일 표지가 없다"는 확인만으로는 드러나지 않는다.
+    """
+    ua = UserAgent(platforms=common.UA_PLATFORMS)
+    desktop_values = {entry["useragent"] for entry in ua.data_browsers if entry["type"] == "desktop"}
+
+    picked = {common.pick_desktop_user_agent(ua) for _ in range(500)}
+
+    assert len(picked) > 1
+    assert picked - {common.FALLBACK_USER_AGENT} <= desktop_values
 
 # --- K-7: 세 크롤러의 생성자와 _update_headers ---
 
@@ -309,9 +529,8 @@ def test_crawler_draws_user_agent_for_each_article_request(mocker, mock_get, mod
     crawler.fetch_article_content("http://fake.url/article/2")
 
     assert random_property.call_count >= 2
-    user_agents = sent_user_agents(mock_get)
-    assert len(user_agents) == 2
-    assert user_agents[0] != user_agents[1]
+    # UA-1 은 생성자에서 뽑은 값이다. 요청을 보낸 뒤에 바꾸면 UA-1, UA-2 가 나간다.
+    assert sent_user_agents(mock_get) == ["UA-2", "UA-3"]
 
 def test_zdnet_draws_user_agent_per_request_but_not_per_retry(mocker, mock_get):
     """ZDNet 은 목록·기사 요청마다 User-Agent 를 새로 뽑고, 한 요청의 재시도는 같은 값으로 한다."""
@@ -324,6 +543,50 @@ def test_zdnet_draws_user_agent_per_request_but_not_per_retry(mocker, mock_get):
     crawler.fetch_article_content("http://fake.url/article")    # UA-3 (재시도 포함)
 
     assert sent_user_agents(mock_get) == ["UA-2", "UA-3", "UA-3"]
+
+def test_thelec_draws_user_agent_for_each_list_page_request(mocker, mock_get):
+    """디일렉은 목록 쪽 요청 직전에도 User-Agent 를 새로 뽑는다."""
+    patch_user_agent(mocker, 'news_crawler_thelec')
+    mock_get.return_value = MagicMock(text="<html><body></body></html>")
+    crawler = ThelecNewsCrawler("https://www.thelec.kr/news/articleList.html?sc_section_code=S1N2")   # UA-1
+
+    crawler.fetch_articles()
+
+    user_agents = sent_user_agents(mock_get)
+    assert user_agents == [f"UA-{i}" for i in range(2, 2 + len(user_agents))]
+    assert len(user_agents) >= 1
+
+@pytest.mark.parametrize("failure, expected_content", [
+    (requests.exceptions.ReadTimeout("read timed out"), "타임아웃으로 기사 내용을 찾을 수 없습니다."),
+    (requests.exceptions.ConnectionError("connection refused"), "요청 오류로 기사 내용을 찾을 수 없습니다."),
+    (503, "요청 오류로 기사 내용을 찾을 수 없습니다."),
+    (429, "요청 오류로 기사 내용을 찾을 수 없습니다."),
+], ids=["timeout", "connection_error", "http_503", "http_429"])
+def test_zdnet_article_returns_same_failure_text_after_retries(mocker, mock_get, mock_sleep,
+                                                               failure, expected_content):
+    """ZDNet 기사 요청이 재시도까지 실패하면 같은 User-Agent 로 3번 보내고 지금의 실패 문구를 돌려준다."""
+    patch_user_agent(mocker, 'news_crawler_zdnet')
+    if isinstance(failure, int):
+        mock_get.side_effect = [make_response(failure) for _ in range(3)]
+    else:
+        mock_get.side_effect = failure
+    crawler = NewsCrawler_ZDNet("https://zdnet.co.kr/news/?lstcode=0050")   # UA-1
+
+    assert crawler.fetch_article_content("http://fake.url/article") == expected_content
+
+    assert sent_user_agents(mock_get) == ["UA-2"] * 3
+    assert mock_sleep.call_args_list == [call(2), call(4)]
+
+def test_zdnet_list_returns_empty_after_retry_status_continues(mocker, mock_get, mock_sleep):
+    """ZDNet 목록이 503 만 주면 3번 시도한 뒤 예외 없이 빈 목록을 돌려준다."""
+    patch_user_agent(mocker, 'news_crawler_zdnet')
+    mock_get.side_effect = [make_response(503) for _ in range(3)]
+    crawler = NewsCrawler_ZDNet("https://zdnet.co.kr/news/?lstcode=0050")
+
+    assert crawler.fetch_articles() == []
+
+    assert sent_user_agents(mock_get) == ["UA-2"] * 3
+    assert mock_sleep.call_args_list == [call(2), call(4)]
 
 def test_zdnet_exports_common_request_settings():
     """ZDNet 모듈 이름으로 내보내는 요청 설정은 공통 모듈의 값이다."""
@@ -338,11 +601,16 @@ def test_zdnet_exports_common_request_settings():
     (requests.exceptions.ConnectionError("connection refused"), True),
     (make_http_error(503), True),
     (make_http_error(429), True),
+    (make_http_error(500), True),
+    (make_http_error(502), True),
+    (make_http_error(504), True),
+    (make_http_error(501), False),
     (make_http_error(404), False),
     (make_http_error(403), False),
     (requests.exceptions.HTTPError("응답이 없는 HTTPError"), False),
     (ValueError("요청과 무관한 예외"), False),
 ], ids=["read_timeout", "connect_timeout", "connection_error", "http_503", "http_429",
+        "http_500", "http_502", "http_504", "http_501",
         "http_404", "http_403", "http_error_without_response", "value_error"])
 def test_is_retryable_failure(exc, expected):
     """재시도 대상(타임아웃·연결 오류·429·5xx)만 True 다."""
