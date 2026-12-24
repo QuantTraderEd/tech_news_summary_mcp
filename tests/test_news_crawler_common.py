@@ -333,11 +333,12 @@ def test_dedupe_by_url():
 @pytest.mark.parametrize("text, expected", [
     ("문슬예 기자", "문슬예"),
     (" 김윤희기자 ", "김윤희"),
+    ("이수환 전문기자", "이수환"),
     ("편집부", "편집부"),
     ("", ""),
 ])
 def test_strip_reporter_suffix(text, expected):
-    """앞뒤 공백과 끝의 "기자" 를 뗀다."""
+    """앞뒤 공백과 끝의 기자 직함을 뗀다."""
     assert common.strip_reporter_suffix(text) == expected
 
 def test_dedupe_by_url_handles_empty_list_and_none_url():
@@ -357,7 +358,9 @@ def test_dedupe_by_url_handles_empty_list_and_none_url():
     ("기자협회 홍길동", "기자협회 홍길동"),
     ("홍기자 기자", "홍기자"),
     ("문슬예 기자\n", "문슬예"),
-], ids=["only_suffix", "blank", "none", "suffix_word_in_middle", "strips_once", "trailing_newline"])
+    ("Jane  Doe 전문기자", "Jane  Doe"),
+], ids=["only_suffix", "blank", "none", "suffix_word_in_middle", "strips_once", "trailing_newline",
+        "keeps_inner_spaces"])
 def test_strip_reporter_suffix_boundaries(text, expected):
     """끝의 "기자" 만 한 번 떼고, 값이 없으면 빈 문자열이다."""
     assert common.strip_reporter_suffix(text) == expected

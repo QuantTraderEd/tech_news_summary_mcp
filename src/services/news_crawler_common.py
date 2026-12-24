@@ -160,8 +160,16 @@ def dedupe_by_url(articles: list[dict]) -> list[dict]:
 
 
 def strip_reporter_suffix(text: str) -> str:
-    """기자 이름의 앞뒤 공백과 끝의 "기자" 를 뗍니다 (예: "문슬예 기자" -> "문슬예"). 빈 값은 "" 입니다."""
-    return (text or "").strip().removesuffix("기자").strip()
+    """
+    기자 이름의 앞뒤 공백과 끝의 직함을 뗍니다. 빈 값은 "" 입니다.
+    끝 낱말이 "기자" 로 끝나면 통째로 떼고("문슬예 기자", "이수환 전문기자" -> 이름만),
+    낱말이 하나뿐이면 끝의 "기자" 만 뗀다("김윤희기자" -> "김윤희").
+    """
+    text = (text or "").strip()
+    if not text.endswith("기자"):
+        return text
+    words = text.rsplit(maxsplit=1)
+    return words[0] if len(words) > 1 else text.removesuffix("기자")
 
 
 def log_collect_summary(logger, file_name: str, articles: list[dict]) -> None:
