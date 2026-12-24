@@ -583,7 +583,7 @@ def test_zdnet_article_returns_same_failure_text_after_retries(mocker, mock_get,
     assert crawler.fetch_article_content("http://fake.url/article") == expected_content
 
     assert sent_user_agents(mock_get) == ["UA-2"] * 3
-    assert mock_sleep.call_args_list == [call(2), call(4)]
+    assert mock_sleep.call_args_list == [call(0.5), call(2), call(4)]
 
 def test_zdnet_list_returns_empty_after_retry_status_continues(mocker, mock_get, mock_sleep):
     """ZDNet 목록이 503 만 주면 3번 시도한 뒤 예외 없이 빈 목록을 돌려준다."""
@@ -594,7 +594,7 @@ def test_zdnet_list_returns_empty_after_retry_status_continues(mocker, mock_get,
     assert crawler.fetch_articles() == []
 
     assert sent_user_agents(mock_get) == ["UA-2"] * 3
-    assert mock_sleep.call_args_list == [call(2), call(4)]
+    assert mock_sleep.call_args_list == [call(0.5), call(2), call(4)]
 
 def test_zdnet_exports_common_request_settings():
     """ZDNet 모듈 이름으로 내보내는 요청 설정은 공통 모듈의 값이다."""

@@ -5,7 +5,7 @@ import logging
 import traceback
 import re
 import json
-import time  # 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
+import time  # 요청 전 대기에 쓴다. 재시도 대기는 news_crawler_common 이 한다(테스트가 이 모듈 이름으로 time.sleep 을 바꾸면 둘 다 바뀐다).
 import datetime as dt
 
 from typing import List, Dict
@@ -40,6 +40,10 @@ PARSE_FAILED_DATETIME = dt.datetime(1970, 1, 1)
 REQUEST_TIMEOUT_SEC = news_crawler_common.REQUEST_TIMEOUT_SEC
 MAX_REQUEST_ATTEMPTS = news_crawler_common.MAX_REQUEST_ATTEMPTS
 RETRY_BACKOFF_SEC = news_crawler_common.RETRY_BACKOFF_SEC
+
+# 목록·기사 요청 하나를 보내기 직전에 쉬는 시간(초).
+# 짧은 시간에 요청이 몰리면 사이트가 접속을 잠시 막는다 (2026-12-24 실제 확인).
+ZDNET_REQUEST_INTERVAL_SEC = 0.5
 
 # 목록을 읽는 최대 쪽수
 ZDNET_MAX_PAGES = 8
@@ -80,9 +84,11 @@ class NewsCrawler_ZDNet:
 
     def _get_with_retry(self, url: str) -> requests.Response:
         """
-        헤더를 새로 만들어 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
+        ZDNET_REQUEST_INTERVAL_SEC 만큼 쉰 뒤 헤더를 새로 만들어 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
         재시도 대상과 실패 시 던지는 예외는 news_crawler_common.get_with_retry() 를 따릅니다.
+        (재시도 사이에는 이 대기를 더하지 않는다)
         """
+        time.sleep(ZDNET_REQUEST_INTERVAL_SEC)
         self._update_headers()
         return news_crawler_common.get_with_retry(url, self.headers)
 

@@ -4,7 +4,7 @@ import pytest
 import requests
 import datetime as dt
 
-from unittest.mock import patch, MagicMock, mock_open
+from unittest.mock import call, patch, MagicMock, mock_open
 
 import pytz
 
@@ -34,7 +34,7 @@ def mock_user_agent(mocker):
 
 @pytest.fixture(autouse=True)
 def mock_sleep(mocker):
-    """재시도 대기(time.sleep)로 테스트가 느려지지 않도록 목 처리한다."""
+    """요청 간 대기와 재시도 대기(time.sleep)로 테스트가 느려지지 않도록 목 처리한다."""
     return mocker.patch('src.services.news_crawler_zdnet.time.sleep')
 
 @pytest.fixture
@@ -260,7 +260,7 @@ def test_fetch_articles_retries_after_timeout(mock_get, crawler, mock_sleep):
     articles = crawler.fetch_articles(max_pages=1)
 
     assert mock_get.call_count == 2
-    mock_sleep.assert_called_once()
+    assert mock_sleep.call_args_list == [call(0.5), call(2)]
     assert [a['title'] for a in articles] == ["Article In Range"]
 
 @patch('src.services.news_crawler_zdnet.requests.get')
@@ -937,7 +937,7 @@ def test_news_post_and_mobile_areas_share_url_dedupe(mock_get, ranged_crawler):
     429,
 ], ids=["read_timeout", "connection_error", "http_503", "http_429"])
 def test_section_wait_is_bounded_when_site_stops_answering(mock_get, run_main, mock_sleep, outcome):
-    """1쪽만 받고 그 뒤로 모두 실패하는 날: 목록 실패 2쪽 + 기사 3건에서 요청이 끝나고 대기 합은 30초다."""
+    """1쪽만 받고 그 뒤로 모두 실패하는 날: 목록 실패 2쪽 + 기사 3건에서 요청이 끝나고 대기 합은 33초다(요청 전 0.5초 6번 포함)."""
     first_page = list_page(*[news_post(no) for no in range(101, 111)])
 
     def fake_get(url, **kwargs):
@@ -955,8 +955,8 @@ def test_section_wait_is_bounded_when_site_stops_answering(mock_get, run_main, m
         [BASE_URL] + [f"{BASE_URL}&page=2"] * 3 + [f"{BASE_URL}&page=3"] * 3
         + [VIEW_URL + str(no) for no in (101, 102, 103) for _ in range(3)])
     waits = [c.args[0] for c in mock_sleep.call_args_list]
-    assert waits == [2, 4] * 5
-    assert sum(waits) == 30
+    assert waits == [0.5] + [0.5, 2, 4] * 5
+    assert sum(waits) == 33
     assert len(saved) == 10
     failure_texts = {REQUEST_ERROR_MESSAGE, TIMEOUT_MESSAGE}
     assert all(a['content'] in failure_texts for a in saved[:3])
@@ -1213,3 +1213,69 @@ def test_limit_warning_with_carousel_only_page(mock_get, ranged_crawler, crawler
     ranged_crawler.fetch_articles(max_pages=1)
 
     assert any(LIMIT_WARNING in m for m in messages(crawler_log, "WARNING")) is warned
+
+# --- I3-2 단계 4 보완: 요청 전 0.5초 대기 ---
+
+def test_each_list_and_article_request_waits_just_before_it(mock_get, mock_sleep, ranged_crawler):
+    """목록 쪽 요청과 기사 요청마다 요청 직전에 0.5초를 한 번 쉰다."""
+    pages = {
+        BASE_URL: list_page(news_post(101)),
+        BASE_URL + "&page=2": list_page(news_post(102, OUT_OF_RANGE)),
+        ARTICLE_URL: DESKTOP_ARTICLE_HTML,
+    }
+    events = []
+    mock_sleep.side_effect = lambda seconds: events.append(("sleep", seconds))
+
+    def fake_get(url, **kwargs):
+        events.append(("get", url))
+        return make_response(pages[url])
+
+    mock_get.side_effect = fake_get
+
+    ranged_crawler.fetch_articles()
+    ranged_crawler.fetch_article_content(ARTICLE_URL)
+    ranged_crawler.fetch_article_content(ARTICLE_URL)
+
+    assert events == [event
+                      for url in (BASE_URL, BASE_URL + "&page=2", ARTICLE_URL, ARTICLE_URL)
+                      for event in (("sleep", 0.5), ("get", url))]
+
+@pytest.mark.parametrize("fetch", [
+    lambda crawler: crawler.fetch_articles(max_pages=1),
+    lambda crawler: crawler.fetch_article_content(ARTICLE_URL),
+], ids=["list", "article"])
+def test_retry_adds_no_interval_wait(mock_get, mock_sleep, ranged_crawler, fetch):
+    """재시도에는 0.5초 대기를 더하지 않는다. 요청 전 0.5초 뒤에는 재시도의 2초·4초만 쉰다."""
+    mock_get.side_effect = connection_errors(2) + [make_response(list_page(news_post(101)))]
+
+    fetch(ranged_crawler)
+
+    assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(0.5), call(2), call(4)]
+
+def test_blocked_article_does_not_wait(mock_get, mock_sleep, crawler):
+    """연속 실패로 차단된 뒤의 기사는 요청도 대기도 없이 실패 문구를 돌려준다."""
+    mock_get.side_effect = connection_errors(9)
+    for _ in range(3):
+        crawler.fetch_article_content(ARTICLE_URL)
+    mock_sleep.reset_mock()
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == REQUEST_ERROR_MESSAGE
+
+    mock_sleep.assert_not_called()
+    assert mock_get.call_count == 9
+
+def test_main_waits_once_per_request(mock_get, mock_sleep, run_main):
+    """main 한 번에서 0.5초 대기 횟수는 요청 수(목록 2쪽 + 기사 2건)와 같고 다른 대기는 없다."""
+    pages = {
+        BASE_URL: list_page(news_post(101), news_post(102)),
+        BASE_URL + "&page=2": list_page(news_post(103, OUT_OF_RANGE)),
+        VIEW_URL + "101": DESKTOP_ARTICLE_HTML,
+        VIEW_URL + "102": DESKTOP_ARTICLE_HTML,
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    run_main()
+
+    assert mock_get.call_count == 4
+    assert mock_sleep.call_args_list == [call(0.5)] * 4
