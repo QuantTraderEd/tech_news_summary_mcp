@@ -615,3 +615,26 @@ def test_zdnet_exports_common_request_settings():
 def test_is_retryable_failure(exc, expected):
     """재시도 대상(타임아웃·연결 오류·429·5xx)만 True 다."""
     assert common.is_retryable_failure(exc) is expected
+
+# --- log_collect_summary ---
+
+@pytest.mark.parametrize("contents, expected_level, expected_counts", [
+    (["본문", "", " \n", None, "네트워크 오류: x"], "INFO", "기간 내 기사 5건, 본문 빈 기사 3건"),
+    (["본문"], "INFO", "기간 내 기사 1건, 본문 빈 기사 0건"),
+    ([], "WARNING", "기간 내 기사 0건, 본문 빈 기사 0건"),
+], ids=["with_empty_content", "no_empty_content", "no_article"])
+def test_log_collect_summary(caplog, contents, expected_level, expected_counts):
+    """받은 로거로 한 줄을 남긴다. 기사가 없을 때만 WARNING 이다."""
+    crawler_logger = news_crawler_zdnet.logger
+    caplog.set_level("INFO", logger=crawler_logger.name)
+
+    common.log_collect_summary(crawler_logger, "zdnet_battery_articles.json", [{"content": c} for c in contents])
+
+    assert [(r.name, r.levelname, r.getMessage()) for r in caplog.records] == [
+        (crawler_logger.name, expected_level, f"[수집 집계] zdnet_battery_articles.json: {expected_counts}")]
+
+def test_log_collect_summary_counts_article_without_content_key(caplog):
+    """content 키가 없는 항목은 본문이 빈 것으로 센다 (집계 로그 때문에 배치가 멈추지 않는다)."""
+    caplog.set_level("INFO", logger=news_crawler_zdnet.logger.name)
+    common.log_collect_summary(news_crawler_zdnet.logger, "a.json", [{"title": "제목"}])
+    assert caplog.records[-1].getMessage() == "[수집 집계] a.json: 기간 내 기사 1건, 본문 빈 기사 1건"

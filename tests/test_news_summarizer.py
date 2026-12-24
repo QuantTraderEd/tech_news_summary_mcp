@@ -1917,7 +1917,10 @@ def test_main_does_not_write_reuse_source_to_result_path(main_env, reuse_source,
 # --- 계약: 크롤러가 본문을 받지 못했을 때의 반환값은 has_usable_content() 가 False 여야 한다 ---
 
 NO_BODY_HTML = "<html><body><p>No article body here.</p></body></html>"
-EMPTY_THELEC_BODY_HTML = '<html><body><div class="article-content"><img src="photo.jpg"/></div></body></html>'
+EMPTY_THELEC_BODY_HTML = ('<html><body><article id="article-view-content-div"><figure><img src="photo.jpg"/></figure>'
+                          '</article></body></html>')
+MEMBERS_ONLY_THELEC_HTML = ('<html><body><article id="article-view-content-div"><h5>회원전용기사</h5>'
+                            '<p>로그인 또는 회원가입을 해주세요.</p><a href="/member/login.html">로그인</a></article></body></html>')
 
 
 def _http_page(html):
@@ -1945,11 +1948,13 @@ def _http_error(error):
     (ThelecNewsCrawler, _http_error(AttributeError("'NoneType' object has no attribute 'text'")),
      "파싱 오류: 'NoneType' object has no attribute 'text'"),
     (ThelecNewsCrawler, _http_page(EMPTY_THELEC_BODY_HTML), ""),
+    (ThelecNewsCrawler, _http_page(MEMBERS_ONLY_THELEC_HTML), ""),
     (NewsCrawlerEtnews, _http_error(requests.exceptions.ConnectionError("connection refused")),
      "Content not found. (request fail!!)"),
     (NewsCrawlerEtnews, _http_page(NO_BODY_HTML), "Content not found."),
 ], ids=["zdnet_timeout", "zdnet_request_error", "zdnet_no_body_area",
         "thelec_no_body_area", "thelec_request_exception", "thelec_other_exception", "thelec_empty_body",
+        "thelec_members_only",
         "etnews_request_fail", "etnews_no_body_area"])
 def test_crawler_failure_content_is_not_usable(mocker, crawler_class, http, expected):
     """크롤러의 실패 문구를 고치면서 CONTENT_FAILURE_TEXTS / CONTENT_FAILURE_PREFIXES 를 맞추지 않으면 여기서 드러난다."""

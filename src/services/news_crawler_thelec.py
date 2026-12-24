@@ -7,8 +7,6 @@ import datetime as dt
 import re
 import json
 
-from typing import List, Dict
-
 import pytz
 import requests
 from bs4 import BeautifulSoup
@@ -35,28 +33,25 @@ kst_timezone = pytz.timezone('Asia/Seoul')
 # (dt.datetime.min 은 kst_timezone.localize() 에서 OverflowError 를 일으켜 사용할 수 없음)
 PARSE_FAILED_DATETIME = dt.datetime(1970, 1, 1)
 
+# 목록을 읽는 최대 쪽수
+THELEC_MAX_PAGES = 3
+# 목록 쪽 요청이 이만큼 이어서 실패하면 목록 읽기를 멈춘다.
+MAX_CONSECUTIVE_PAGE_FAILURES = 2
+# 요청 타임아웃(초)
+THELEC_REQUEST_TIMEOUT_SEC = 15
+
 class ThelecNewsCrawler:
     """
     디일렉(thelec.kr) 뉴스 웹사이트에서 기사를 크롤링하는 클래스.
     target_section 으로 지정한 섹션(기본값: 반도체)의 뉴스를 가져옵니다.
     """
 
-    # 섹션 이름 -> 해당 섹션으로 인정할 키워드 목록
-    SECTION_KEYWORDS = {
-        "반도체": ["반도체", "semiconductor", "S1N2"],
-        "디스플레이": ["디스플레이", "display"],
-        "IT‧게임": ["IT‧게임", "IT·게임", "IT게임"],
-        "방산‧에너지": ["방산‧에너지", "방산·에너지", "방산에너지"],
-        "중국산업동향": ["중국산업동향", "China Industry Trends"],
-        "배터리": ["배터리", "battery", "Battery"],
-        "자동차": ["자동차", "car", "automotive"]
-    }
-
     def __init__(self, base_url: str, target_section: str = "반도체"):
         self.base_url = base_url
-        self.target_section = target_section  # 필터링할 섹션 추가
+        self.target_section = target_section  # 목록 화면이 이 섹션의 것인지 확인하는 데 쓴다
         self.ua = UserAgent(platforms=news_crawler_common.UA_PLATFORMS)
         self._update_headers()
+        self._guard = news_crawler_common.FailureGuard()  # 기사 요청의 연속 실패 차단
         
         self.end_date = dt.datetime.now(kst_timezone)
         self.start_date = self.end_date - dt.timedelta(days=3)
@@ -71,32 +66,6 @@ class ThelecNewsCrawler:
         self.end_date = end_date
         logger.info(f"start_date=> {start_date}")
         logger.info(f"end_date=> {end_date}")
-
-    def _is_target_section(self, article_element) -> bool:
-        """
-        기사가 목표 섹션에 속하는지 확인합니다.
-        섹션 정보는 기사 요소와 주변 요소의 텍스트에서 찾습니다.
-        이 함수는 목록 페이지의 요소만을 기반으로 판단합니다.
-        """
-        if not self.target_section:
-            return True  # 섹션 필터링 없음
-            
-        text_to_check = []
-        if article_element:
-            section_tag = article_element.find('small', class_="list-section")
-            if not section_tag:
-                logger.warning(f"The article element is missing section tag: {article_element.get_text()}") 
-                return False
-            text_to_check.append(section_tag.get_text())
-        
-        target_keywords = self.SECTION_KEYWORDS.get(self.target_section, [self.target_section])
-        
-        for indicator in text_to_check:
-            for keyword in target_keywords:
-                if keyword.lower() in indicator.lower():
-                    return True
-                            
-        return False
 
     def _update_headers(self):
         """랜덤한 데스크톱 User-Agent를 사용하여 헤더를 업데이트합니다."""
@@ -119,231 +88,95 @@ class ThelecNewsCrawler:
             logger.error(f"Failed to parse date string '{datetime_str}': {e}")
             return PARSE_FAILED_DATETIME  # 파싱 실패 시 매우 오래된 날짜 반환하여 필터링되도록 함
 
-    def _extract_date_from_element(self, element) -> str | None:
+    def _resolve_list_datetime(self, text: str) -> dt.datetime | None:
         """
-        주어진 BeautifulSoup 요소에서 날짜 정보를 추출합니다.
-        다양한 위치에서 날짜를 찾을 수 있도록 개선합니다.
+        목록에 적힌 게시 시각("MM-DD HH:MM", 예: "12-24 12:50")에 연도를 붙여 KST datetime 으로 바꿉니다.
+        연도는 수집 기간 끝(end_date)의 해로 두고, 그 시각이 end_date + 1일보다 뒤면 한 해 앞으로 봅니다
+        (1월 초에 12월 글을 읽는 경우). 형식이 다르거나 없는 날짜면 None 을 돌려줍니다.
         """
-        text = element.get_text(strip=True)
-        date_match = re.search(r'(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})', text)
-        if date_match:
-            return f"{date_match.group(1)} {date_match.group(2)}"
-        
-        date_match = re.search(r'(\d{4}-\d{2}-\d{2})', text)
-        if date_match:
-            return date_match.group(1)
-
-        possible_date_tags = element.find_all(['span', 'div', 'p', 'em', 'td'])
-        for tag in possible_date_tags:
-            tag_text = tag.get_text(strip=True)
-            date_match = re.search(r'(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})', tag_text)
-            if date_match:
-                return f"{date_match.group(1)} {date_match.group(2)}"
-            date_match = re.search(r'(\d{4}-\d{2}-\d{2})', tag_text)
-            if date_match:
-                return date_match.group(1)
-        
-        return None
-
-    def _get_published_date_from_article_page(self, article_url: str) -> dt.datetime | None:
-        """
-        개별 기사 URL을 방문하여 해당 페이지에서 발행 날짜와 시간을 추출합니다.
-        """
-        logger.info(f"Fetching article page to extract published date: {article_url}")
-        try:
-            self._update_headers()
-            response = requests.get(article_url, headers=self.headers, timeout=15)
-            response.raise_for_status()
-            response.encoding = 'utf-8'
-            soup = BeautifulSoup(response.text, 'html.parser')
-
-            possible_date_containers = soup.find_all(
-                ['div', 'ul', 'span', 'p'],
-                class_=re.compile(r'info|date|viewinfo|article-view-info', re.I)
-            )
-            
-            for container in possible_date_containers:
-                text = container.get_text(strip=True)
-                date_match = re.search(r'(?:승인\s*)?(\d{4}\.\d{2}\.\d{2})\s+(\d{2}:\d{2})', text)
-                if date_match:
-                    date_str = f"{date_match.group(1).replace('.', '-')}"
-                    time_str = date_match.group(2)
-                    return self._parse_date(f"{date_str} {time_str}")
-                
-                date_match_alt = re.search(r'(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})', text)
-                if date_match_alt:
-                    return self._parse_date(f"{date_match_alt.group(1)} {date_match_alt.group(2)}")
-                
-                date_only_match = re.search(r'(?:승인\s*)?(\d{4}\.\d{2}\.\d{2})', text)
-                if date_only_match:
-                    date_str = f"{date_only_match.group(1).replace('.', '-')}"
-                    return self._parse_date(date_str)
-
-                date_only_match_alt = re.search(r'(\d{4}-\d{2}-\d{2})', text)
-                if date_only_match_alt:
-                    return self._parse_date(date_only_match_alt.group(1))
-
-            logger.warning(f"Could not find date/time on article page: {article_url}")
+        text = text.strip()
+        if not re.fullmatch(r'\d{2}-\d{2} \d{2}:\d{2}', text):
             return None
 
-        except requests.RequestException as e:
-            msg = traceback.format_exc()
-            logger.error(msg)
-            logger.error(f"Network error fetching article page {article_url} for date extraction: {e}")
-            return None
-        except Exception as e:
-            msg = traceback.format_exc()
-            logger.error(msg)
-            logger.error(f"Error parsing article page {article_url} for date extraction: {e}")
-            return None
+        for year in (self.end_date.year, self.end_date.year - 1):
+            published_datetime = self._parse_date(f"{year}-{text}")
+            if published_datetime == PARSE_FAILED_DATETIME:
+                return None
+            published_datetime = kst_timezone.localize(published_datetime)
+            if published_datetime <= self.end_date + dt.timedelta(days=1):
+                break
+        return published_datetime
 
-    def _get_section_from_article_page(self, article_url: str) -> str | None:
+    def _is_requested_section(self, soup) -> bool:
         """
-        개별 기사 URL을 방문하여 해당 페이지의 <meta property="article:section"/> 태그에서 섹션 정보를 추출합니다.
+        목록 화면이 요청한 섹션의 것인지 화면 제목("반도체 < 기사목록 - 디일렉(THE ELEC)")으로 확인합니다.
+        없는 섹션 코드 등에는 사이트가 "전체 < 기사목록" 화면을 주므로, 다른 섹션의 기사가 섞이지 않게 합니다.
+        가운뎃점 표기("방산‧에너지")가 달라도 맞도록 글자·숫자만 남겨 견줍니다.
         """
-        logger.debug(f"Fetching article page to extract section from meta tag: {article_url}")
-        try:
-            self._update_headers()
-            response = requests.get(article_url, headers=self.headers, timeout=10) # Shorter timeout for just meta
-            response.raise_for_status()
-            response.encoding = 'utf-8'
-            soup = BeautifulSoup(response.text, 'html.parser')
+        page_title = soup.title.get_text(strip=True) if soup.title else ""
+        page_section = re.sub(r'[\W_]+', '', page_title.split('<', 1)[0])
+        if page_section and page_section == re.sub(r'[\W_]+', '', self.target_section):
+            return True
 
-            meta_section_tag = soup.find('meta', property='article:section')
-            if meta_section_tag:
-                section_content = meta_section_tag.get('content', '').strip()
-                logger.debug(f"Found meta section '{section_content}' for {article_url}")
-                return section_content
-            
-            logger.debug(f"No <meta property='article:section'> found on {article_url}")
-            return None
+        logger.error(f"디일렉 목록이 요청한 섹션이 아닙니다: 요청 {self.target_section}, 응답 {page_title or '(제목 없음)'}")
+        return False
 
-        except requests.RequestException as e:
-            msg = traceback.format_exc()
-            logger.error(msg)
-            logger.warning(f"Network error fetching {article_url} for section meta: {e}")
-            return None
-        except Exception as e:
-            msg = traceback.format_exc()
-            logger.error(msg)
-            logger.warning(f"Error parsing {article_url} for section meta: {e}")
-            return None
-
-    def _extract_section_from_page(self, soup) -> List[Dict[str, str]]:
+    def _extract_section_from_page(self, soup, page_url: str | None = None) -> list[dict]:
         """
-        페이지에서 기사 목록을 추출하고 목표 섹션 및 설정된 일자 (디폴트 최근 3일) 이내 기사만 필터링합니다.
-        디일렉 웹사이트의 HTML 구조를 기반으로 기사를 찾습니다.
+        목록 화면(#section-list)에서 수집 기간(start_date ~ end_date) 안의 기사를 뽑습니다.
+        제목 링크나 게시 시각이 없는 항목은 건너뜁니다.
+        :param page_url: 항목을 하나도 읽지 못했을 때 로그에 남길 주소 (없으면 base_url)
         """
         articles = []
-        
-        potential_article_elements = []
-        article_rows = soup.find_all('div', class_="table-row")
-        if article_rows:
-            potential_article_elements.extend(article_rows)
-        list_items = soup.find_all(['div', 'li'], class_=re.compile(r'article|list-item|news-item', re.I))
-        if list_items:
-            potential_article_elements.extend(list_items)
+        read_count = 0
 
-        seen_elements_text = set()
-        unique_potential_articles = []
-        for element in potential_article_elements:
-            element_str = str(element)
-            if element_str not in seen_elements_text:
-                seen_elements_text.add(element_str)
-                unique_potential_articles.append(element)
-        
-        logger.info(f"Total unique potential article elements to process: {len(unique_potential_articles)}")
-
-        for element in unique_potential_articles:
-            
-            pattern_match = re.compile(r'^auto-article auto-*')
-            # To-Do: 못찾는듯... 추가 조치 필요
-            matching_divs_find_all = element.find_all('div', class_=pattern_match)
-            # logger.info(f"{matching_divs_find_all}")
-            if matching_divs_find_all:
-                logger.debug(f"Skipping article (class name pattern is auto-article auto-*): {element.get_text()}")
-                continue
-            
-            article_link = element.find('a', href=re.compile(r'/news/articleView\.html\?idxno=\d+'))
-            
-            if not article_link:
-                if element.name == 'a' and re.match(r'/news/articleView\.html\?idxno=\d+', element.get('href', '')):
-                    article_link = element
-                else:
-                    continue
-
-            title = article_link.get_text(strip=True)
-            if not title or len(title) < 5:
+        for element in soup.select('#section-list li.altlist-webzine-item'):
+            title_link = element.select_one('h2.altlist-subject a')
+            info_items = element.select('div.altlist-info-item')
+            if not title_link or not info_items:
                 continue
 
-            href = article_link.get('href')
-            if href.startswith('/'):
-                article_url = 'https://www.thelec.kr' + href
-            else:
-                article_url = href
+            title = ' '.join(title_link.get_text(separator=' ').split())
+            if len(title) < 5:
+                continue
 
-            published_datetime = None
-            date_text_from_list = self._extract_date_from_element(element)
-            
-            if date_text_from_list:
-                published_datetime = self._parse_date(date_text_from_list)
-            else:
-                published_datetime = self._get_published_date_from_article_page(article_url)
+            article_id_match = re.search(r'idxno=(\d+)', title_link.get('href', ''))
+            if not article_id_match:
+                continue
+            article_url = f"https://www.thelec.kr/news/articleView.html?idxno={article_id_match.group(1)}"
 
+            published_datetime = self._resolve_list_datetime(info_items[-1].get_text())
             if not published_datetime:
-                logger.debug(f"Skipping article (no date found after all attempts): {title}")
+                logger.debug(f"Skipping article (no date found): {title}")
                 continue
 
-            # --- SECTION FILTERING LOGIC ---
-            # If a target section is specified, perform filtering
-            if self.target_section:
-                # 1. Try to confirm section using existing text-based method (fast)
-                is_section_match_from_list = self._is_target_section(element)
-
-                # 2. If text-based check fails, try meta tag from article page (more reliable, but involves extra request)
-                if not is_section_match_from_list:
-                    meta_section = self._get_section_from_article_page(article_url)
-                    
-                    target_keywords = self.SECTION_KEYWORDS.get(self.target_section, [self.target_section])
-                    
-                    found_in_meta = False
-                    if meta_section:
-                        for keyword in target_keywords:
-                            if keyword.lower() == meta_section.lower():
-                                found_in_meta = True
-                                break
-                    
-                    if found_in_meta:
-                        logger.info(f"Section confirmed by meta tag for: {title} (Meta: '{meta_section}', Target: '{self.target_section}')")
-                    else:
-                        logger.debug(f"Skipping article (meta section mismatch or not found): {title} (Meta: '{meta_section}', Target: '{self.target_section}')")
-                        continue # Skip if meta section doesn't match target or not found
-                # If is_section_match_from_list was True, we proceed.
-                # If is_section_match_from_list was False AND meta_section check failed, we continue (skip).
-                # If is_section_match_from_list was False AND meta_section check passed, we proceed.
-
-            # Check if the article is within from start_date to end_date
-            published_datetime = kst_timezone.localize(published_datetime)
-            if published_datetime >= self.start_date and published_datetime <= self.end_date:
+            read_count += 1
+            if self.start_date <= published_datetime <= self.end_date:
+                author = info_items[0].get_text() if len(info_items) > 1 else ""
                 articles.append({
                     "title": title,
                     "url": article_url,
                     "published_date": published_datetime.strftime('%Y-%m-%d'),
-                    "author": "",
+                    "author": news_crawler_common.strip_reporter_suffix(author),
                     "content": ""
                 })
                 logger.info(f"Found target section article: {title}")
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
-        
+
+        if read_count == 0:
+            logger.warning(f"디일렉 목록에서 기사 항목을 찾지 못했습니다(화면 구조가 바뀌었을 수 있음): {page_url or self.base_url}")
         return articles
 
-    def fetch_articles(self, pages: int = 3) -> List[Dict[str, str]]:
+    def fetch_articles(self, pages: int = THELEC_MAX_PAGES) -> list[dict]:
         """
-        뉴스 목록 페이지에서 기사 제목, URL, 날짜를 가져와 설정된 일자 (디폴트 최근 3일) 이내 뉴스만 필터링합니다.
-        디일렉의 HTML 구조에 맞춰져 있으며, 특정 섹션만 필터링합니다.
+        뉴스 목록을 1쪽부터 최대 pages 쪽까지 읽어 수집 기간(start_date ~ end_date) 안의 기사를 돌려줍니다.
+        수집 기간 안의 새 기사가 없는 쪽을 만나거나, 요청한 섹션의 화면이 아니면 거기서 멈춥니다.
+        1쪽 요청이 실패하면 빈 목록을 돌려주고, 그 뒤의 쪽은 실패가 이어질 때만 멈춥니다.
         """
         news_list = []
+        seen_urls = set()
+        consecutive_failures = 0
         
         str_start_date = self.start_date.strftime('%Y-%m-%d')
         str_end_date = self.end_date.strftime('%Y-%m-%d')
@@ -352,120 +185,96 @@ class ThelecNewsCrawler:
         logger.info(f"Filtering for section: {self.target_section} published from {str_start_date} to {str_end_date}")
 
         for page in range(1, pages + 1):
+            if 'page=' in self.base_url:
+                url = re.sub(r'page=\d+', f'page={page}', self.base_url)
+            else:
+                url = self.base_url + (f"&page={page}" if "?" in self.base_url else f"?page={page}")
+
+            logger.info(f"Fetching page {page}: {url}")
             try:
-                if 'page=' in self.base_url:
-                    url = re.sub(r'page=\d+', f'page={page}', self.base_url)
-                else:
-                    url = self.base_url + (f"&page={page}" if "?" in self.base_url else f"?page={page}")
-                
-                logger.info(f"Fetching page {page}: {url}")
-                
                 self._update_headers()
-                
-                response = requests.get(url, headers=self.headers, timeout=15)
-                response.raise_for_status()
+                response = news_crawler_common.get_with_retry(url, self.headers, timeout=THELEC_REQUEST_TIMEOUT_SEC)
                 response.encoding = 'utf-8'
                 soup = BeautifulSoup(response.text, 'html.parser')
 
-                section_articles = self._extract_section_from_page(soup)
-                news_list.extend(section_articles)
-                
-            except requests.RequestException as e:
-                msg = traceback.format_exc()
-                logger.error(msg)
-                logger.error(f"Error fetching page {page}: {e}")
-                continue
+                if not self._is_requested_section(soup):
+                    break
+                page_articles = self._extract_section_from_page(soup, url)
+
             except Exception as e:
                 msg = traceback.format_exc()
                 logger.error(msg)
-                logger.error(f"Unexpected error on page {page}: {e}")
+                logger.error(f"Error fetching page {page}: {e}")
+                consecutive_failures += 1
+                if page == 1 or consecutive_failures >= MAX_CONSECUTIVE_PAGE_FAILURES:
+                    break
                 continue
 
-        seen_urls = set()
-        unique_articles = []
-        for article in news_list:
-            if article['url'] not in seen_urls:
-                seen_urls.add(article['url'])
-                unique_articles.append(article)
-        
+            consecutive_failures = 0
+            news_list.extend(page_articles)
+
+            # 기간 안의 기사가 없거나, 모두 앞 쪽에서 본 기사면(쪽 번호를 무시하는 목록 등) 더 읽지 않는다.
+            page_urls = {article['url'] for article in page_articles}
+            if page_urls <= seen_urls:
+                break
+            seen_urls |= page_urls
+
+            if page == pages:
+                logger.warning(f"쪽수 상한({pages}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {url}")
+
+        unique_articles = news_crawler_common.dedupe_by_url(news_list)
         logger.info(f"Found {len(unique_articles)} unique articles in target section")
         return unique_articles
 
+    def _request_article(self, article_url: str) -> requests.Response:
+        """
+        기사 화면을 요청하고 결과를 연속 실패 차단 장치에 넣습니다.
+        재시도까지 하고도 실패한 요청만 실패로 셉니다. 403·404 처럼 재시도하지 않는 오류는 곧바로 돌아와 세지 않습니다.
+        """
+        self._update_headers()
+        try:
+            response = news_crawler_common.get_with_retry(article_url, self.headers, timeout=THELEC_REQUEST_TIMEOUT_SEC)
+        except Exception as e:
+            self._guard.record(not news_crawler_common.is_retryable_failure(e))
+            if self._guard.blocked:
+                logger.error(f"기사 요청이 {self._guard.limit}번 이어서 실패해 이 섹션의 남은 기사는 요청하지 않습니다: {self.target_section}")
+            raise
+        self._guard.record(True)
+        return response
+
     def fetch_article_content(self, article_url: str) -> str:
         """
-        개별 기사의 전체 내용을 가져옵니다.
-        디일렉의 HTML 구조에 맞춰져 있습니다.
+        개별 기사의 본문을 문단마다 한 줄로 가져옵니다.
+        회원 전용 기사는 "" 를, 본문을 받지 못하면 그 이유를 적은 문구를 돌려줍니다.
+        (문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
         """
+        if self._guard.blocked:
+            return "네트워크 오류: 연속 실패로 요청을 건너뜀"
+
         logger.info(f"Fetching content for article: {article_url}")
         
         try:
-            self._update_headers()
-            
-            response = requests.get(article_url, headers=self.headers, timeout=15)
-            response.raise_for_status()
+            response = self._request_article(article_url)
             response.encoding = 'utf-8'
             soup = BeautifulSoup(response.text, 'html.parser')
 
-            content_selectors = [
-                'div.article-content',
-                'div.news-content', 
-                'div.view-content',
-                'div#article-content',
-                'div.article_content',
-                'div.articleContent',
-                'div[id*="content"]',
-                'div[class*="content"]',
-                'div.user-content'
-            ]
-
-            content_div = None
-            for selector in content_selectors:
-                content_div = soup.select_one(selector)
-                if content_div:
-                    break
-
-            if not content_div:
-                content_div = soup.find('article') or soup.find('main')
-
-            if not content_div:
-                potential_content = soup.find_all('div', string=re.compile(r'.{100,}'))
-                if potential_content:
-                    content_div = max(potential_content, key=lambda x: len(x.get_text()))
-
-            if content_div:
-                for unwanted in content_div(["script", "style", "nav", "header", "footer", 
-                                             "aside", "figure", "figcaption", "iframe", "img", "a"]):
-                    unwanted.extract()
-
-                for ad_class in ['ad', 'advertisement', 'related', 'recommend', 'popular', 'copyright']: 
-                    for element in content_div.find_all(attrs={'class': re.compile(ad_class, re.I)}):
-                        element.extract()
-
-                for heading in content_div.find_all(['h2', 'h3', 'h4']):
-                    heading_text = heading.get_text(strip=True)
-                    if any(keyword in heading_text for keyword in ['관련기사', '관련 기사', '추천기사', '인기기사', '저작권']): 
-                        current = heading
-                        while current:
-                            next_sibling = current.next_sibling
-                            current.extract()
-                            current = next_sibling
-                        break
-
-                paragraphs = content_div.find_all(['p', 'div', 'span'])
-                content_parts = []
-                for p in paragraphs:
-                    text = p.get_text(separator=' ', strip=True)
-                    if text and len(text) > 10:
-                        content_parts.append(text)
-
-                content = '\n'.join(content_parts)
-                content = re.sub(r'\n\s*\n', '\n\n', content)
-                
-                logger.info(f"Successfully fetched content for {article_url}")
-                return content.strip()
-            else:
+            content_area = (soup.select_one('#article-view-content-div')
+                            or soup.select_one('[itemprop="articleBody"]'))
+            if not content_area:
                 logger.warning(f"Could not find article content for {article_url}")
                 return "기사 내용을 찾을 수 없습니다."
+
+            for unwanted in content_area(["script", "style", "iframe", "figure", "figcaption"]):
+                unwanted.extract()
+            lines = news_crawler_common.extract_block_texts(content_area)
+
+            has_login_link = content_area.select_one('a[href*="/member/login.html"]') is not None
+            if has_login_link or (lines and lines[0].startswith("회원전용기사")):
+                logger.info(f"회원 전용 기사라 본문을 받지 못했습니다: {article_url}")
+                return ""
+
+            logger.info(f"Successfully fetched content for {article_url}")
+            return '\n'.join(lines)
                 
         except requests.RequestException as e:
             msg = traceback.format_exc()
@@ -483,7 +292,7 @@ def main(target_section: str, base_ymd: str):
     """
     thelec 뉴스 수집 메인 배치 함수
     :param str target_section: 뉴스 수집 대상 색션 (반도체, 자동차, 배터리)
-    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 뉴스 수집 기본 일자 범위는 [T-3, T]
+    :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전전일 00:00 ~ 당일 24:00 (달력 3일)
     """
     
     section_url_dict = {
@@ -512,7 +321,7 @@ def main(target_section: str, base_ymd: str):
         crawler.set_target_date_range(start_date, end_date)
 
         logger.info(f"--- Fetching recent {target_section_en} articles from {THELEC_URL} ---")
-        articles = crawler.fetch_articles(pages=2)
+        articles = crawler.fetch_articles(pages=THELEC_MAX_PAGES)
 
         if articles:
             logger.info(f"Found {len(articles)} recent {target_section_en} articles.")
@@ -525,15 +334,13 @@ def main(target_section: str, base_ymd: str):
                 content = crawler.fetch_article_content(article['url'])
                 logger.info(f"Content Snippet (first 100 chars): {content[:100]}...")
                 article['content'] = content
-                
-        else:
-            logger.warning(f"No recent {target_section_en} articles found or an error occurred.")
-
         
         # 뉴스 데이터 json 파일로 저장    
-        with open(f'{pjt_home_path}/data/thelec_{target_section_en}_articles.json', 'w', encoding='utf-8') as f:
+        file_name = f'thelec_{target_section_en}_articles.json'
+        with open(f'{pjt_home_path}/data/{file_name}', 'w', encoding='utf-8') as f:
             json.dump(articles, f, ensure_ascii=False, indent=2)
-        logger.info(f"Articles saved to thelec_{target_section_en}_articles.json")
+        logger.info(f"Articles saved to {file_name}")
+        news_crawler_common.log_collect_summary(logger, file_name, articles)
     
     except Exception:
         err_msg = traceback.format_exc()

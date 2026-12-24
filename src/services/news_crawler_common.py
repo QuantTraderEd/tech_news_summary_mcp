@@ -164,6 +164,21 @@ def strip_reporter_suffix(text: str) -> str:
     return (text or "").strip().removesuffix("기자").strip()
 
 
+def log_collect_summary(logger, file_name: str, articles: list[dict]) -> None:
+    """
+    크롤러가 파일 하나를 쓴 뒤 수집 결과를 한 줄로 남깁니다. 기간 내 기사가 0건이면 WARNING 입니다.
+    운영 확인에서 이 문구를 찾으므로 세 크롤러가 모두 이 함수를 쓴다.
+    :param logger: 부르는 크롤러의 로거
+    :param file_name: 경로를 뺀 파일 이름 (예: thelec_semiconductor_articles.json)
+    """
+    empty_count = sum(1 for article in articles if not (article.get('content') or '').strip())
+    message = f"[수집 집계] {file_name}: 기간 내 기사 {len(articles)}건, 본문 빈 기사 {empty_count}건"
+    if articles:
+        logger.info(message)
+    else:
+        logger.warning(message)
+
+
 class FailureGuard:
     """
     요청 실패가 이어지는지 세는 연속 실패 차단 장치.

@@ -6,6 +6,7 @@ import datetime as dt
 from unittest.mock import patch, MagicMock, mock_open
 
 import pytz
+import requests
 from bs4 import BeautifulSoup
 
 # Add project root to the Python path
@@ -14,7 +15,10 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-from src.services.news_crawler_thelec import ThelecNewsCrawler, PARSE_FAILED_DATETIME, main as thelec_main
+from src.services import news_crawler_thelec
+from src.services.news_crawler_thelec import (
+    ThelecNewsCrawler, PARSE_FAILED_DATETIME, THELEC_MAX_PAGES, main as thelec_main,
+)
 
 # Constants
 BASE_URL = "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N2"
@@ -35,6 +39,105 @@ def crawler(mock_user_agent):
     """Fixture to create a ThelecNewsCrawler instance."""
     return ThelecNewsCrawler(base_url=BASE_URL, target_section=TARGET_SECTION)
 
+@pytest.fixture
+def ranged_crawler(crawler):
+    """수집 기간이 2026-12-22 00:00 ~ 12-25 00:00 (기준 일자 20261224) 인 크롤러"""
+    crawler.set_target_date_range(KST.localize(dt.datetime(2026, 12, 22)), KST.localize(dt.datetime(2026, 12, 25)))
+    return crawler
+
+@pytest.fixture
+def mock_get(mocker):
+    """requests.get 대역"""
+    return mocker.patch('src.services.news_crawler_thelec.requests.get')
+
+@pytest.fixture(autouse=True)
+def mock_sleep(mocker):
+    """재시도 대기(time.sleep)로 테스트가 느려지지 않도록 목 처리한다."""
+    return mocker.patch('src.services.news_crawler_common.time.sleep')
+
+@pytest.fixture
+def crawler_log(caplog):
+    """크롤러 로그를 INFO 부터 받는 caplog"""
+    caplog.set_level("INFO", logger=news_crawler_thelec.logger.name)
+    return caplog
+
+# --- Helpers ---
+# 화면은 디일렉 실제 화면의 태그·id·class 구조만 옮기고 글은 지어낸 것이다.
+
+ARTICLE_URL = "https://www.thelec.kr/news/articleView.html?idxno="
+SEMI_TITLE = "반도체 < 기사목록 - 디일렉(THE ELEC)"
+IN_RANGE = "12-24 09:30"
+OUT_OF_RANGE = "12-21 23:59"
+
+# 제목 링크와 날짜가 없는 빈 항목 (실제 목록의 맨 끝에 있다)
+BLANK_ITEM = """
+<li id="sample" class="altlist-webzine-item blind">
+  <a href="" class="altlist-image thumb linked"><img src="" class="replace-thumb" alt=""></a>
+  <div class="altlist-webzine-content">
+    <h2 class="altlist-subject"><a href="" class="linked replace-titles"></a></h2>
+    <div class="altlist-info">
+      <div class="altlist-info-item replace-name"></div>
+      <div class="altlist-info-item replace-date"></div>
+    </div>
+  </div>
+</li>
+"""
+
+def list_item(idxno, date=IN_RANGE, title=None, author="홍길동 기자", href=None):
+    """목록 항목 하나. author 가 None 이면 기자 칸이 없다."""
+    href = href or f"{ARTICLE_URL}{idxno}"
+    author_item = "" if author is None else f'<div class="altlist-info-item">{author}</div>'
+    return f"""
+    <li class="altlist-webzine-item">
+      <a href="{href}" class="altlist-image" target="_top"><img src="thumb.jpg" alt="사진"></a>
+      <div class="altlist-webzine-content">
+        <h2 class="altlist-subject"><a href="{href}" target="_top">{title or f"지어낸 기사 제목 {idxno}"}</a></h2>
+        <p class="altlist-summary">지어낸 요약 문장이다.</p>
+        <div class="altlist-info">{author_item}<div class="altlist-info-item">{date}</div></div>
+      </div>
+    </li>
+    """
+
+def list_page(*items, title=SEMI_TITLE):
+    """목록 화면. 옆 칸의 기사 상자(auto-article)와 맨 끝의 빈 항목은 늘 있다. title 이 None 이면 <title> 이 없다."""
+    title_tag = "" if title is None else f"<title>{title}</title>"
+    return f"""
+    <html><head>{title_tag}</head><body>
+      <header><em>UPDATE 2026-12-24 13:05</em></header>
+      <section class="grid body"><div id="sections" class="altlist">
+        <article id="section-list" class="altlist-body"><ul class="altlist-webzine">
+          {''.join(items)}{BLANK_ITEM}
+        </ul></article>
+      </div></section>
+      <aside class="grid side">
+        <div class="auto-article auto-a1"><ul>
+          <li class="item"><a href="/news/articleView.html?idxno=901">옆 칸의 인기 기사 하나</a><em>12-24 08:00</em></li>
+          <li class="item"><a href="/news/articleView.html?idxno=902">옆 칸의 인기 기사 둘</a><em>12-24 08:10</em></li>
+        </ul></div>
+      </aside>
+    </body></html>
+    """
+
+def make_response(html="", status_code=200):
+    """본문과 상태 코드를 채운 진짜 Response"""
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = html.encode('utf-8')
+    return response
+
+def connection_errors(count=3):
+    """ConnectionError 를 count 개 만든다. 3개면 재시도까지 모두 실패하는 요청 하나다."""
+    return [requests.exceptions.ConnectionError("connection refused")] * count
+
+def requested_urls(mock_get):
+    return [c.args[0] for c in mock_get.call_args_list]
+
+def idxnos(articles):
+    return [int(article['url'].removeprefix(ARTICLE_URL)) for article in articles]
+
+def messages(crawler_log, level):
+    return [r.getMessage() for r in crawler_log.records if r.levelname == level]
+
 # --- Test Cases for ThelecNewsCrawler Class ---
 
 def test_init(crawler):
@@ -50,128 +153,327 @@ def test_parse_date(crawler):
     assert crawler._parse_date("2025-05-30") == dt.datetime(2025, 5, 30)
     assert crawler._parse_date("invalid-date") == PARSE_FAILED_DATETIME
 
-def test_is_target_section(crawler):
-    """Test the logic for identifying if an article belongs to the target section."""
-    # Case 1: Section tag matches
-    html_with_section = '<div class="list-item"><small class="list-section">반도체</small><h3>Title</h3></div>'
-    element_with_section = BeautifulSoup(html_with_section, 'html.parser').div
-    assert crawler._is_target_section(element_with_section) is True
+# --- T-1, T-2: 목록 화면 ---
 
-    # Case 2: Section tag does not match
-    html_no_section_match = '<div class="list-item"><small class="list-section">디스플레이</small><h3>Title</h3></div>'
-    element_no_section_match = BeautifulSoup(html_no_section_match, 'html.parser').div
-    assert crawler._is_target_section(element_no_section_match) is False
+def test_fetch_articles_reads_section_list(mock_get, ranged_crawler):
+    """섹션 목록의 기간 내 기사만 제목·주소·게시일·기자까지 읽는다. 옆 칸의 기사와 빈 항목은 넣지 않는다."""
+    title = '<strong class="user-point" style="font-size: 80%;">단독</strong>&nbsp;&nbsp;가나전자, 새 공장  착공'
+    mock_get.side_effect = [
+        make_response(list_page(
+            list_item(101, "12-24 12:50", title=title, author="문가나 기자"),
+            list_item(102, "12-22 00:00", title="다라소재 시제품 공개", author="편집부"),
+            list_item(103, OUT_OF_RANGE),
+        )),
+        make_response(list_page()),
+    ]
 
-    # Case 3: Section tag is missing
-    html_no_section_tag = '<div class="list-item"><h3>Title</h3></div>'
-    element_no_section_tag = BeautifulSoup(html_no_section_tag, 'html.parser').div
-    assert crawler._is_target_section(element_no_section_tag) is False
+    articles = ranged_crawler.fetch_articles()
 
-@patch('src.services.news_crawler_thelec.requests.get')
-def test_get_published_date_from_article_page(mock_get, crawler):
-    """Test extracting the published date from a single article page."""
-    mock_html = """
-    <html><body>
-        <div class="article-view-info">
-            <span>승인 2025.06.28 10:30</span>
-        </div>
-    </body></html>
-    """
-    mock_response = MagicMock()
-    mock_response.text = mock_html
-    mock_response.raise_for_status.return_value = None
-    mock_get.return_value = mock_response
+    assert articles == [
+        {"title": "단독 가나전자, 새 공장 착공", "url": "https://www.thelec.kr/news/articleView.html?idxno=101",
+         "published_date": "2026-12-24", "author": "문가나", "content": ""},
+        {"title": "다라소재 시제품 공개", "url": "https://www.thelec.kr/news/articleView.html?idxno=102",
+         "published_date": "2026-12-22", "author": "편집부", "content": ""},
+    ]
+    # 날짜·섹션을 확인하려고 기사 화면을 따로 받지 않는다
+    assert requested_urls(mock_get) == [BASE_URL + "&page=1", BASE_URL + "&page=2"]
+    assert all(c.kwargs['timeout'] == 15 for c in mock_get.call_args_list)
 
-    expected_date = dt.datetime(2025, 6, 28, 10, 30)
-    result_date = crawler._get_published_date_from_article_page("http://fake.url/article")
-    
-    assert result_date == expected_date
+def test_list_item_without_author_has_empty_author(ranged_crawler):
+    """기자 칸이 없으면 author 는 빈 문자열이다 (날짜 칸을 기자로 읽지 않는다)."""
+    soup = BeautifulSoup(list_page(list_item(101, author=None)), 'html.parser')
+    articles = ranged_crawler._extract_section_from_page(soup)
+    assert [(a['author'], a['published_date']) for a in articles] == [("", "2026-12-24")]
 
-@patch('src.services.news_crawler_thelec.requests.get')
-def test_get_section_from_article_page(mock_get, crawler):
-    """Test extracting the section from a single article page's meta tag."""
-    mock_html = """
-    <html><head>
-        <meta property="article:section" content="반도체"/>
-    </head></html>
-    """
-    mock_response = MagicMock()
-    mock_response.text = mock_html
-    mock_response.raise_for_status.return_value = None
-    mock_get.return_value = mock_response
+@pytest.mark.parametrize("item", [
+    list_item(101, title="네글자다"),
+    list_item(101, href="/news/articleList.html?page=2"),
+    list_item(101, date="어제"),
+], ids=["short_title", "no_article_id", "unknown_date_format"])
+def test_list_item_that_cannot_be_read_is_skipped(ranged_crawler, item):
+    """제목이 5자 미만이거나 기사 번호·날짜를 읽지 못하는 항목은 건너뛰고 나머지는 읽는다."""
+    soup = BeautifulSoup(list_page(item, list_item(102)), 'html.parser')
+    assert idxnos(ranged_crawler._extract_section_from_page(soup)) == [102]
 
-    section = crawler._get_section_from_article_page("http://fake.url/article")
-    assert section == "반도체"
+@pytest.mark.parametrize("html", [
+    list_page(),
+    f'<html><head><title>{SEMI_TITLE}</title></head><body><div class="list-item">'
+    '<a href="/news/articleView.html?idxno=1">예전 구조의 기사 제목</a>2026-12-24 10:00</div></body></html>',
+], ids=["no_item", "no_section_list"])
+def test_fetch_articles_warns_when_list_has_no_item(mock_get, ranged_crawler, crawler_log, html):
+    """목록에서 항목을 읽지 못하면 빈 목록과 WARNING 을 남기고 기사 화면은 요청하지 않는다."""
+    mock_get.return_value = make_response(html)
 
-@patch('src.services.news_crawler_thelec.requests.get')
-def test_fetch_articles_integration(mock_get, crawler):
-    """
-    Test the fetch_articles method, integrating the section and date filtering logic.
-    This test mocks the network calls made by helper methods.
-    """
-    # Mock for the main list page
-    list_page_html = """
-    <html><body>
-        <div class="list-item">
-            <a href="/news/articleView.html?idxno=1">Article 1 (Semiconductor, In Date)</a>
-            <small class="list-section">반도체</small>
-            <span class="by-time">2025-06-28 10:00</span>
-        </div>
-        <div class="list-item">
-            <a href="/news/articleView.html?idxno=2">Article 2 (Display, In Date)</a>
-            <small class="list-section">디스플레이</small>
-            <span class="by-time">2025-06-28 11:00</span>
-        </div>
-        <div class="list-item">
-            <a href="/news/articleView.html?idxno=3">Article 3 (Semiconductor, Out of Date)</a>
-            <small class="list-section">반도체</small>
-            <span class="by-time">2023-01-01 12:00</span>
-        </div>
-    </body></html>
-    """
-    mock_list_response = MagicMock()
-    mock_list_response.text = list_page_html
-    mock_list_response.raise_for_status.return_value = None
-    
-    # The first call to get() is for the list page.
-    mock_get.return_value = mock_list_response
+    assert ranged_crawler.fetch_articles() == []
 
-    # Set a date range that includes only the first article
-    start_date = KST.localize(dt.datetime(2025, 6, 27))
-    end_date = KST.localize(dt.datetime(2025, 6, 29))
-    crawler.set_target_date_range(start_date, end_date)
+    assert messages(crawler_log, "WARNING") == [
+        f"디일렉 목록에서 기사 항목을 찾지 못했습니다(화면 구조가 바뀌었을 수 있음): {BASE_URL}&page=1"]
+    assert requested_urls(mock_get) == [BASE_URL + "&page=1"]
 
-    articles = crawler.fetch_articles(pages=1)
+def test_list_with_only_old_items_does_not_warn(mock_get, ranged_crawler, crawler_log):
+    """읽은 항목이 모두 기간 밖이면 화면 구조 문제가 아니므로 WARNING 을 남기지 않는다."""
+    mock_get.return_value = make_response(list_page(list_item(101, OUT_OF_RANGE)))
+    assert ranged_crawler.fetch_articles() == []
+    assert messages(crawler_log, "WARNING") == []
 
-    assert len(articles) == 1
-    assert articles[0]['title'] == "Article 1 (Semiconductor, In Date)"
-    assert articles[0]['url'] == "https://www.thelec.kr/news/articleView.html?idxno=1"
+# --- T-3: 목록의 게시 시각 ---
 
-@patch('src.services.news_crawler_thelec.requests.get')
-def test_fetch_article_content(mock_get, crawler):
-    """Test fetching and cleaning individual article content."""
-    mock_html = """
-    <html><body>
-        <div class="article-content">
-            <p>Main content here.</p>
-            <script>ads.js</script>
-            <div class="ad_class">Advertisement</div>
-            <h3>관련기사</h3>
-            <p>Related article link.</p>
-        </div>
-    </body></html>
-    """
-    mock_response = MagicMock()
-    mock_response.text = mock_html
-    mock_response.raise_for_status.return_value = None
-    mock_get.return_value = mock_response
+@pytest.mark.parametrize("end_date, text, expected", [
+    (dt.datetime(2026, 12, 25), "12-24 12:50", dt.datetime(2026, 12, 24, 12, 50)),
+    (dt.datetime(2026, 12, 25), " 12-24 12:50\n", dt.datetime(2026, 12, 24, 12, 50)),
+    (dt.datetime(2027, 1, 2), "12-31 23:10", dt.datetime(2026, 12, 31, 23, 10)),
+    (dt.datetime(2027, 1, 2), "01-01 09:00", dt.datetime(2027, 1, 1, 9, 0)),
+    (dt.datetime(2027, 1, 1), "12-31 23:10", dt.datetime(2026, 12, 31, 23, 10)),
+    (dt.datetime(2026, 12, 25), "12-26 00:00", dt.datetime(2026, 12, 26)),
+    (dt.datetime(2026, 12, 25), "12-26 00:01", dt.datetime(2025, 12, 26, 0, 1)),
+    (dt.datetime(2026, 12, 25), "어제", None),
+    (dt.datetime(2026, 12, 25), "", None),
+    (dt.datetime(2026, 12, 25), "13-40 10:00", None),
+    (dt.datetime(2026, 12, 25), "2026-12-24 12:50", None),
+    (dt.datetime(2028, 1, 2), "02-29 10:00", None),
+], ids=["same_year", "surrounding_spaces", "last_year", "new_year", "year_end_run", "end_plus_one_day",
+        "after_end_plus_one_day", "word", "empty", "invalid_date", "with_year", "leap_day_not_in_last_year"])
+def test_resolve_list_datetime(crawler, end_date, text, expected):
+    """연도 없는 날짜에 수집 기간 끝을 기준으로 연도를 붙인다. 읽지 못하면 None 이다."""
+    crawler.end_date = KST.localize(end_date)
+    assert crawler._resolve_list_datetime(text) == (KST.localize(expected) if expected else None)
 
-    content = crawler.fetch_article_content("http://fake.url/article")
+# --- T-4: 쪽 넘김 ---
 
-    assert "Main content here" in content
-    assert "ads.js" not in content
-    assert "Advertisement" not in content
-    assert "관련기사" not in content
+def test_paging_stops_at_page_without_article_in_range(mock_get, ranged_crawler, crawler_log):
+    """기간 내 기사가 없는 쪽을 읽으면 멈춘다."""
+    mock_get.side_effect = [make_response(list_page(list_item(101))),
+                            make_response(list_page(list_item(102, OUT_OF_RANGE)))]
+
+    assert idxnos(ranged_crawler.fetch_articles()) == [101]
+
+    assert requested_urls(mock_get) == [BASE_URL + "&page=1", BASE_URL + "&page=2"]
+    assert messages(crawler_log, "WARNING") == []
+
+def test_paging_stops_at_default_limit_with_warning(mock_get, ranged_crawler, crawler_log):
+    """기간 내 기사가 계속 나오면 상한(THELEC_MAX_PAGES)에서 멈추고 WARNING 을 남긴다."""
+    assert THELEC_MAX_PAGES == 3
+    mock_get.side_effect = [make_response(list_page(list_item(100 + page))) for page in range(1, 6)]
+
+    assert idxnos(ranged_crawler.fetch_articles()) == [101, 102, 103]
+
+    assert requested_urls(mock_get) == [f"{BASE_URL}&page={page}" for page in (1, 2, 3)]
+    assert messages(crawler_log, "WARNING") == [
+        f"쪽수 상한(3쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {BASE_URL}&page=3"]
+
+def test_paging_stops_when_page_repeats(mock_get, ranged_crawler):
+    """쪽 번호를 무시하고 같은 화면을 주는 목록에서도 멈추고, 같은 URL 은 한 번만 남긴다."""
+    html = list_page(list_item(101), list_item(102))
+    mock_get.side_effect = [make_response(html) for _ in range(3)]
+
+    assert idxnos(ranged_crawler.fetch_articles()) == [101, 102]
+    assert mock_get.call_count == 2
+
+def test_paging_keeps_first_of_same_url(mock_get, ranged_crawler):
+    """쪽 사이에 글이 밀려 같은 URL 이 다시 나와도 새 기사가 있으면 계속 읽고, 먼저 나온 항목을 남긴다."""
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101), list_item(102, title="먼저 나온 제목"))),
+        make_response(list_page(list_item(102, title="나중에 나온 제목"), list_item(103))),
+        make_response(list_page(list_item(104, OUT_OF_RANGE))),
+    ]
+
+    articles = ranged_crawler.fetch_articles()
+
+    assert idxnos(articles) == [101, 102, 103]
+    assert articles[1]['title'] == "먼저 나온 제목"
+
+def test_first_page_failure_returns_empty_list(mock_get, ranged_crawler):
+    """1쪽 요청이 재시도까지 실패하면 2쪽을 요청하지 않고 빈 목록을 돌려준다."""
+    mock_get.side_effect = connection_errors() + [make_response(list_page(list_item(102)))]
+
+    assert ranged_crawler.fetch_articles() == []
+    assert requested_urls(mock_get) == [BASE_URL + "&page=1"] * 3
+
+def test_failed_page_is_skipped(mock_get, ranged_crawler):
+    """2쪽 요청만 실패하면 건너뛰고 3쪽을 읽는다."""
+    mock_get.side_effect = [make_response(list_page(list_item(101))), *connection_errors(),
+                            make_response(list_page(list_item(103)))]
+
+    assert idxnos(ranged_crawler.fetch_articles()) == [101, 103]
+
+def test_paging_stops_after_two_failed_pages(mock_get, ranged_crawler):
+    """실패가 두 쪽 이어지면 상한이 남아 있어도 멈춘다. 중간에 성공하면 다시 센다."""
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101))), *connection_errors(),
+        make_response(list_page(list_item(103))), *connection_errors(), *connection_errors(),
+        make_response(list_page(list_item(106))),
+    ]
+
+    assert idxnos(ranged_crawler.fetch_articles(pages=7)) == [101, 103]
+    assert requested_urls(mock_get)[-1] == BASE_URL + "&page=5"
+
+def test_relative_href_becomes_absolute_url(mock_get, ranged_crawler):
+    """상대 주소와 덧붙은 인자가 있는 주소도 같은 형태의 절대 주소가 된다."""
+    mock_get.return_value = make_response(list_page(
+        list_item(101, href="/news/articleView.html?idxno=101"),
+        list_item(102, href="/news/articleView.html?idxno=102&amp;page=2"),
+    ))
+
+    articles = ranged_crawler.fetch_articles(pages=1)
+
+    assert [article['url'] for article in articles] == [
+        "https://www.thelec.kr/news/articleView.html?idxno=101",
+        "https://www.thelec.kr/news/articleView.html?idxno=102",
+    ]
+
+# --- T-11: 섹션 확인 ---
+
+def test_other_section_page_is_rejected(mock_get, ranged_crawler, crawler_log):
+    """요청한 섹션이 아닌 "전체" 화면의 기사는 넣지 않고 다음 쪽도 요청하지 않는다."""
+    title = "전체 < 기사목록 - 디일렉(THE ELEC)"
+    mock_get.return_value = make_response(list_page(list_item(101), title=title))
+
+    assert ranged_crawler.fetch_articles() == []
+
+    assert messages(crawler_log, "ERROR") == [f"디일렉 목록이 요청한 섹션이 아닙니다: 요청 반도체, 응답 {title}"]
+    assert requested_urls(mock_get) == [BASE_URL + "&page=1"]
+
+def test_section_check_ignores_middle_dot(mock_get, ranged_crawler):
+    """사이트 표기의 가운뎃점(U+2027)은 섹션 확인에 영향을 주지 않는다."""
+    ranged_crawler.target_section = "방산에너지"
+    mock_get.return_value = make_response(
+        list_page(list_item(101), title="방산\u2027에너지 < 기사목록 - 디일렉(THE ELEC)"))
+
+    assert idxnos(ranged_crawler.fetch_articles(pages=1)) == [101]
+
+@pytest.mark.parametrize("title", [None, "", "반도체장비 < 기사목록 - 디일렉(THE ELEC)"],
+                         ids=["no_title", "empty_title", "partly_same_name"])
+def test_page_with_missing_or_different_title_is_rejected(mock_get, ranged_crawler, crawler_log, title):
+    """화면 제목이 없거나 섹션 이름이 일부만 같아도 받지 않는다."""
+    mock_get.return_value = make_response(list_page(list_item(101), title=title))
+
+    assert ranged_crawler.fetch_articles() == []
+
+    errors = messages(crawler_log, "ERROR")
+    assert len(errors) == 1 and errors[0].startswith("디일렉 목록이 요청한 섹션이 아닙니다: 요청 반도체, 응답 ")
+    assert mock_get.call_count == 1
+
+def test_section_is_checked_on_every_page(mock_get, ranged_crawler):
+    """2쪽이 다른 섹션이면 1쪽 결과만 돌려주고 멈춘다."""
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101))),
+        make_response(list_page(list_item(102), title="전체 < 기사목록 - 디일렉(THE ELEC)")),
+        make_response(list_page(list_item(103))),
+    ]
+
+    assert idxnos(ranged_crawler.fetch_articles()) == [101]
+    assert mock_get.call_count == 2
+
+# --- T-5 ~ T-7: 기사 본문 ---
+
+ARTICLE_BODY = """
+<article id="article-view-content-div" class="article-veiw-body view-page" itemprop="articleBody">
+  <div style="text-align:center"><figure class="photo-layout image"><div class="IMGFLOATING"><img src="p.jpg" alt="사진"></div>
+    <figcaption>지어낸 사진 설명</figcaption></figure></div>
+  <style>.ad-template { margin: 0 }</style>
+  <div id="AD1" class="ad-template"><div class="col"><div class="ad-view"><div><a href="https://ad.example"><img src="ad.png"></a></div></div></div></div>
+  <p>첫 문단이다. <a href="/news/articleView.html?idxno=55">링크 글</a>도 문장의 일부다.</p>
+  <p>둘째&nbsp;문단이다.</p>
+  <p>셋째 문단이다.</p>
+  <script>var adScript = 1;</script>
+</article>
+"""
+ARTICLE_TEXT = "첫 문단이다. 링크 글도 문장의 일부다.\n둘째 문단이다.\n셋째 문단이다."
+# 데스크톱 화면: 화면 전체를 감싼 영역(off-canvas-content)의 class 에 content 가 들어 있다
+DESKTOP_ARTICLE_HTML = f"""
+<html><body><div class="off-canvas-content"><nav><ul><li>메뉴 글</li></ul><a href="/member/login.html">로그인</a></nav>
+  <section id="articleViewCon" class="article-view-content"><div class="article-body">{ARTICLE_BODY}</div></section>
+  <footer>회사 소개 글</footer></div></body></html>
+"""
+# 모바일 화면: 본문 앞에 기자 소개 칸(article-writer-content)이 있다
+MOBILE_ARTICLE_HTML = f"""
+<html><body><div id="user-wrap" class="user-wrap mobile"><a href="/member/login.html">로그인</a>
+  <div class="article-writer-content"><strong>홍길동 기자</strong><p>기자의 다른 기사</p></div>
+  <section id="articleViewCon" class="article-view-content"><div class="article-body">{ARTICLE_BODY}</div></section>
+  </div></body></html>
+"""
+
+@pytest.mark.parametrize("html", [DESKTOP_ARTICLE_HTML, MOBILE_ARTICLE_HTML], ids=["desktop", "mobile"])
+def test_fetch_article_content(mock_get, crawler, html):
+    """두 화면 모두 본문 문단만 한 줄씩 한 번 나온다. 메뉴·사진 설명·광고·스크립트·기자 소개는 없다."""
+    mock_get.return_value = make_response(html)
+
+    assert crawler.fetch_article_content(ARTICLE_URL + "101") == ARTICLE_TEXT
+
+    assert requested_urls(mock_get) == [ARTICLE_URL + "101"]
+    assert mock_get.call_args.kwargs['timeout'] == 15
+
+def test_fetch_article_content_falls_back_to_itemprop(mock_get, crawler):
+    """본문 영역의 id 가 없으면 itemprop="articleBody" 로 찾는다."""
+    mock_get.return_value = make_response(DESKTOP_ARTICLE_HTML.replace('id="article-view-content-div" ', ''))
+    assert crawler.fetch_article_content(ARTICLE_URL + "101") == ARTICLE_TEXT
+
+@pytest.mark.parametrize("body", [
+    '<div class="panel"><h5><strong>회원전용기사</strong></h5><p class="lead">로그인 또는 회원가입을 해주세요.</p></div>',
+    '<div class="panel"><p class="lead">가입한 분만 볼 수 있다.</p><a href="/member/login.html">로그인</a></div>',
+], ids=["notice_text", "login_link"])
+def test_members_only_article_returns_empty_content(mock_get, crawler, crawler_log, body):
+    """회원 전용 기사는 안내 글을 본문으로 저장하지 않고 "" 를 돌려준다."""
+    mock_get.return_value = make_response(
+        f'<html><body><article id="article-view-content-div">{body}<script>var a;</script></article></body></html>')
+
+    assert crawler.fetch_article_content(ARTICLE_URL + "101") == ""
+    assert f"회원 전용 기사라 본문을 받지 못했습니다: {ARTICLE_URL}101" in messages(crawler_log, "INFO")
+
+def test_article_mentioning_members_only_in_text_is_kept(mock_get, crawler):
+    """회원전용기사라는 말이 첫 줄의 시작이 아니면 일반 기사다."""
+    mock_get.return_value = make_response('<html><body><article id="article-view-content-div">'
+                                          '<p>첫 문단이다.</p><p>회원전용기사 제도가 바뀐다.</p></article></body></html>')
+    assert crawler.fetch_article_content(ARTICLE_URL + "101") == "첫 문단이다.\n회원전용기사 제도가 바뀐다."
+
+@pytest.mark.parametrize("outcome, expected", [
+    ({"return_value": make_response('<html><body><main><div class="content">본문 영역이 아닌 글</div></main></body></html>')},
+     "기사 내용을 찾을 수 없습니다."),
+    ({"side_effect": requests.exceptions.ConnectionError("connection refused")}, "네트워크 오류: connection refused"),
+    ({"side_effect": AttributeError("no attribute")}, "파싱 오류: no attribute"),
+], ids=["no_body_area", "connection_error", "other_exception"])
+def test_fetch_article_content_failure_texts(mock_get, crawler, outcome, expected):
+    """본문을 받지 못했을 때의 문구는 그대로다."""
+    mock_get.configure_mock(**outcome)
+    assert crawler.fetch_article_content(ARTICLE_URL + "101") == expected
+
+# --- T-8: 연속 실패 차단 ---
+
+SKIPPED_TEXT = "네트워크 오류: 연속 실패로 요청을 건너뜀"
+
+@pytest.mark.parametrize("outcomes", [connection_errors(9), [make_response(status_code=503)] * 9],
+                         ids=["connection_error", "http_503"])
+def test_article_requests_stop_after_three_failures(mock_get, crawler, crawler_log, outcomes):
+    """재시도까지 실패한 기사가 3건 이어지면 그 뒤로는 요청하지 않고, 차단했다는 ERROR 는 한 번만 남긴다."""
+    mock_get.side_effect = outcomes
+
+    for i in range(3):
+        content = crawler.fetch_article_content(ARTICLE_URL + str(i))
+        assert content.startswith("네트워크 오류: ") and content != SKIPPED_TEXT
+    assert mock_get.call_count == 9   # 기사마다 3번 시도
+
+    assert [crawler.fetch_article_content(ARTICLE_URL + str(i)) for i in (3, 4)] == [SKIPPED_TEXT] * 2
+    assert mock_get.call_count == 9
+    assert len([m for m in messages(crawler_log, "ERROR") if "남은 기사는 요청하지 않습니다" in m]) == 1
+
+def test_article_success_resets_failure_count(mock_get, crawler):
+    """실패 2건 뒤에 성공하면 다시 3건이 이어져야 차단한다."""
+    ok = make_response(DESKTOP_ARTICLE_HTML)
+    mock_get.side_effect = [*connection_errors(6), ok, *connection_errors(6), ok, *connection_errors(9)]
+
+    contents = [crawler.fetch_article_content(ARTICLE_URL + str(i)) for i in range(10)]
+
+    failed = "네트워크 오류: connection refused"
+    assert contents == [failed, failed, ARTICLE_TEXT, failed, failed, ARTICLE_TEXT, failed, failed, failed, SKIPPED_TEXT]
+
+def test_http_404_does_not_block_article_requests(mock_get, crawler):
+    """재시도하지 않는 오류(404)는 3건이 이어져도 다음 기사를 요청한다."""
+    mock_get.side_effect = [*[make_response(status_code=404) for _ in range(3)], make_response(DESKTOP_ARTICLE_HTML)]
+
+    contents = [crawler.fetch_article_content(ARTICLE_URL + str(i)) for i in range(4)]
+
+    assert all(content.startswith("네트워크 오류: 404") for content in contents[:3])
+    assert contents[3] == ARTICLE_TEXT
 
 # --- Test Cases for main Function ---
 
@@ -194,7 +496,7 @@ def test_main_success(mock_json_dump, mock_file_open, MockCrawler, mock_user_age
         target_section="반도체"
     )
     mock_crawler_instance.set_target_date_range.assert_called_once()
-    mock_crawler_instance.fetch_articles.assert_called_once_with(pages=2)
+    mock_crawler_instance.fetch_articles.assert_called_once_with(pages=THELEC_MAX_PAGES)
     mock_crawler_instance.fetch_article_content.assert_called_once_with('http://fake.url')
 
     expected_filepath = os.path.join(pjt_home_path, 'data/thelec_semiconductor_articles.json')
@@ -232,3 +534,48 @@ def test_main_content_snippet_log_is_first_100_chars(mocker, caplog, mock_user_a
     snippets = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Content Snippet")]
     assert snippets == ["Content Snippet (first 100 chars): " + "A" * 100 + "..."]
     assert mock_json_dump.call_args.args[0][0]['content'] == content
+
+# --- T-9: main 의 저장 항목과 수집 집계 로그 ---
+
+@pytest.fixture
+def run_main(mocker, mock_user_agent):
+    """파일 쓰기를 대역으로 바꾸고 main("반도체", "20261224") 를 부른 뒤 저장하려던 항목을 돌려준다."""
+    mocker.patch('src.services.news_crawler_thelec.open', mock_open())
+    mock_json_dump = mocker.patch('src.services.news_crawler_thelec.json.dump')
+
+    def run():
+        thelec_main(target_section="반도체", base_ymd="20261224")
+        return mock_json_dump.call_args.args[0]
+    return run
+
+def test_main_saves_articles_and_logs_summary(mock_get, run_main, crawler_log):
+    """목록부터 본문까지 채운 항목을 저장하고, 본문이 빈 기사 수를 집계 로그에 남긴다."""
+    pages = {"1": list_page(list_item(101), list_item(102, "12-22 08:00"), list_item(103, OUT_OF_RANGE)),
+             "2": list_page(list_item(104, OUT_OF_RANGE))}
+    members_only = '<article id="article-view-content-div"><p>회원전용기사</p></article>'
+
+    def fake_get(url, **kwargs):
+        if "articleList" in url:
+            return make_response(pages[url.rsplit("page=", 1)[1]])
+        return make_response(DESKTOP_ARTICLE_HTML if url.endswith("101") else members_only)
+    mock_get.side_effect = fake_get
+
+    saved = run_main()
+
+    assert saved == [
+        {"title": "지어낸 기사 제목 101", "url": ARTICLE_URL + "101", "published_date": "2026-12-24",
+         "author": "홍길동", "content": ARTICLE_TEXT},
+        {"title": "지어낸 기사 제목 102", "url": ARTICLE_URL + "102", "published_date": "2026-12-22",
+         "author": "홍길동", "content": ""},
+    ]
+    summaries = [(r.levelname, r.getMessage()) for r in crawler_log.records if r.getMessage().startswith("[수집 집계]")]
+    assert summaries == [
+        ("INFO", "[수집 집계] thelec_semiconductor_articles.json: 기간 내 기사 2건, 본문 빈 기사 1건")]
+
+def test_main_warns_when_no_article(mock_get, run_main, crawler_log):
+    """기간 내 기사가 없으면 빈 목록을 저장하고 집계 로그를 WARNING 으로 남긴다."""
+    mock_get.return_value = make_response(list_page(list_item(101, OUT_OF_RANGE)))
+
+    assert run_main() == []
+    assert messages(crawler_log, "WARNING") == [
+        "[수집 집계] thelec_semiconductor_articles.json: 기간 내 기사 0건, 본문 빈 기사 0건"]
