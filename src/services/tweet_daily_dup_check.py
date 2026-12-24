@@ -27,35 +27,39 @@ logger.addHandler(stream_log)
 kst_timezone = pytz.timezone('Asia/Seoul')
 
 
+def _resolve_data_dir(data_dir: str = None) -> str:
+    """작업 폴더. data_dir 를 받지 않았으면 (import 할 때가 아니라) 부르는 시점의 {프로젝트}/data 입니다."""
+    return data_dir or os.path.join(pjt_home_path, 'data')
+
+
 def download_agg_json(date_str: str) -> list:
     """
-    GCS에서 지정 일자의 summarized_posts_agg.json 파일을 다운로드하고 내용을 반환합니다.
+    GCS에서 지정 일자의 summarized_posts_agg.json 파일을 로컬 파일을 거치지 않고 메모리로 읽어 내용을 반환합니다.
+    (두 일자를 같은 로컬 경로에 차례로 내려받지 않으므로 내용이 섞이지 않습니다)
 
     Args:
         date_str (str): 다운로드 대상 날짜 (YYYYMMDD 형식)
 
     Returns:
-        list: 다운로드된 게시물 리스트. 실패 시 빈 리스트 반환.
-    """
-    local_file_path = os.path.join(pjt_home_path, 'data')
-    local_file_full = os.path.join(local_file_path, 'summarized_posts_agg.json')
+        list: 다운로드된 게시물 리스트. 파일이 없거나 JSON 으로 읽지 못하면 빈 리스트 반환.
 
-    ret = gcs_download_json.download_gcs_to_local(
+    Raises:
+        Exception: GCS 예외(접근 오류 등)는 '파일 없음'으로 보지 않고 그대로 올립니다. (main 이 로그 후 종료 코드 1 로 끝냄)
+    """
+    content, _ = gcs_download_json.download_bytes_with_generation(
         file_name='summarized_posts_agg.json',
         date_str=date_str
     )
-    logger.info(f"download_gcs_to_local ret ({date_str}/summarized_posts_agg.json) => {ret}")
 
-    if ret != 0:
-        logger.warning(f"{date_str}/summarized_posts_agg.json 다운로드 실패 (ret={ret}). 빈 리스트를 반환합니다.")
+    if content is None:
+        logger.warning(f"{date_str}/summarized_posts_agg.json 파일이 GCS 에 없습니다. 빈 리스트를 반환합니다.")
         return []
 
     try:
-        with open(local_file_full, 'r', encoding='utf-8') as f:
-            posts = json.load(f)
-            logger.info(f"{date_str}/summarized_posts_agg.json 로드 완료. 게시물 수: {len(posts)}")
-            return posts
-    except (FileNotFoundError, json.JSONDecodeError) as e:
+        posts = json.loads(content.decode('utf-8'))
+        logger.info(f"{date_str}/summarized_posts_agg.json 로드 완료. 게시물 수: {len(posts)}")
+        return posts
+    except json.JSONDecodeError as e:
         logger.error(f"{date_str}/summarized_posts_agg.json 파일 읽기 실패: {e}")
         return []
 
@@ -174,7 +178,7 @@ def filter_posts_by_date(posts: list, target_date: str) -> list:
 
 
 # --- 메인 로직 ---
-def main(base_ymd: str, mode: str = "default"):
+def main(base_ymd: str, mode: str = "default", data_dir: str = None):
     """
     중복 체크 메인 실행 함수
 
@@ -182,17 +186,18 @@ def main(base_ymd: str, mode: str = "default"):
       1. 입력 일자(base_ymd)의 summarized_posts_agg.json 다운로드
       2. 전일자(base_ymd - 1)의 summarized_posts_agg.json 다운로드
       3. 전일자 파일의 URL과 비교하여 당일 게시물 중복 항목에 '[중복] ' 태그 처리
-      4. 결과를 ./data/summarized_posts.json 에 저장
+      4. 결과를 {data_dir}/summarized_posts.json 에 저장
 
     mix 모드:
       1. 입력 일자(base_ymd)와 다음 일자(base_ymd + 1) 데이터 다운로드
       2. 두 데이터를 합치면서 중복 제거 (이전 일자 데이터만 유지)
       3. 입력 일자(base_ymd) 데이터만 필터링
-      4. 시간 정렬하여 저장
+      4. 시간 정렬하여 {data_dir}/summarized_posts.json 에 저장
 
     Args:
         base_ymd (str): 기준 일자 (YYYYMMDD 형식)
         mode (str): 실행 모드 ("default" 또는 "mix")
+        data_dir (str, optional): 결과 파일을 쓸 폴더. None 이면 {프로젝트}/data
     """
     logger.info("=" * 50)
     logger.info(f"중복 체크 스크립트를 시작합니다. (모드: {mode})")
@@ -200,9 +205,9 @@ def main(base_ymd: str, mode: str = "default"):
 
     try:
         if mode == "mix":
-            _main_mix(base_ymd)
+            _main_mix(base_ymd, _resolve_data_dir(data_dir))
         else:
-            _main_default(base_ymd)
+            _main_default(base_ymd, _resolve_data_dir(data_dir))
 
         logger.info("=" * 50)
 
@@ -212,7 +217,7 @@ def main(base_ymd: str, mode: str = "default"):
         sys.exit(1)
 
 
-def _main_default(base_ymd: str):
+def _main_default(base_ymd: str, data_dir: str):
     """
     기본 모드: 입력 일자와 전일자 비교하여 중복 태그 처리
     """
@@ -237,14 +242,14 @@ def _main_default(base_ymd: str):
     marked_posts = mark_duplicate_posts(today_posts, prev_posts)
 
     # 4. 결과 저장
-    output_filename = os.path.join(pjt_home_path, 'data', 'summarized_posts.json')
+    output_filename = os.path.join(data_dir, 'summarized_posts.json')
     logger.info(f"[STEP 4] 결과 저장: {output_filename}")
     save_posts_to_json(marked_posts, output_filename)
 
     logger.info(f"✅ 중복 체크가 완료되었습니다. 결과가 '{output_filename}' 파일에 저장되었습니다.")
 
 
-def _main_mix(base_ymd: str):
+def _main_mix(base_ymd: str, data_dir: str):
     """
     mix 모드: 입력 일자와 다음 일자를 합쳐서 중복 제거 후 입력 일자만 추출
     """
@@ -274,7 +279,7 @@ def _main_mix(base_ymd: str):
     filtered_posts = filter_posts_by_date(merged_posts, base_ymd)
 
     # 5. 결과 저장
-    output_filename = os.path.join(pjt_home_path, 'data', 'summarized_posts.json')
+    output_filename = os.path.join(data_dir, 'summarized_posts.json')
     logger.info(f"[STEP 5] 결과 저장: {output_filename}")
     save_posts_to_json(filtered_posts, output_filename)
 

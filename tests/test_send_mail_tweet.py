@@ -1,5 +1,6 @@
 import os
 import site
+import json
 import logging
 import pytest
 
@@ -19,6 +20,7 @@ logger = logging.getLogger(__file__)
 # 단위테스트 실행 커멘드
 # pytest -vs tests/test_send_mail_tweet.py
 # create_email_body 는 순수 함수라 네트워크·파일·config.json 이 필요 없다.
+# main 은 수신자 설정·메일 발송·GCS 업로드를 가짜로 바꾸고 tmp_path 의 파일로만 확인한다.
 
 # HTML 에서 특수한 의미를 갖는 문자가 모두 들어 있는 값 (앞뒤 공백 없음)
 NASTY = 'a<b & "q" \'s\' <think> </div>'
@@ -306,3 +308,64 @@ def test_image_urls_empty_list_does_not_change_email_html():
     """image_urls 가 빈 목록이어도 메일 HTML 은 필드가 없을 때와 같다."""
     assert (send_mail_tweet.create_email_body([make_post(image_urls=[])])
             == send_mail_tweet.create_email_body([make_post()]))
+
+
+# ------------------------------------------------- main 의 작업 폴더 (data_dir)
+
+@pytest.fixture
+def mail_env(tmp_path, monkeypatch, mocker):
+    """
+    수신자 설정(config.json)·메일 발송·GCS 업로드를 가짜로 바꾸고, 프로젝트 폴더를 tmp_path/project 로 바꾼다.
+    프로젝트 data 폴더와 작업 폴더(work)에는 서로 다른 메일용 파일을 둔다.
+    """
+    project_data, work = tmp_path / 'project' / 'data', tmp_path / 'work'
+    for folder, title in ((project_data, '프로젝트 폴더 글'), (work, '작업 폴더 글')):
+        folder.mkdir(parents=True)
+        (folder / 'summarized_posts.json').write_text(json.dumps([make_post(title=title)]), encoding='utf-8')
+    monkeypatch.setattr(send_mail_tweet, 'pjt_home_path', str(tmp_path / 'project'))
+    monkeypatch.setattr(send_mail_tweet.send_mail, 'load_recv_emails_from_config', lambda: ['a@example.com'])
+    return {
+        'project_data': project_data, 'work': work,
+        'send': mocker.patch.object(send_mail_tweet, 'send_email_with_tweet'),
+        'upload': mocker.patch.object(send_mail_tweet.gcs_upload_json, 'upload_local_file_to_gcs', return_value=0),
+    }
+
+
+def _assert_mailed_from(env, folder, other, title, other_title):
+    """folder 의 메일용 파일로 만든 HTML 을 folder 에 쓰고, 그 파일을 올리고, 같은 본문을 보냈는지 확인한다."""
+    html_files = [name for name in os.listdir(folder) if name != 'summarized_posts.json']
+    assert len(html_files) == 1
+    assert html_files[0].startswith('summarized_posts_') and html_files[0].endswith('_20261115.html')
+    html_path = folder / html_files[0]
+    body = html_path.read_text(encoding='utf-8')
+    assert title in body and other_title not in body
+    env['upload'].assert_called_once_with(str(html_path), date_str='20261115')
+    env['send'].assert_called_once()
+    assert env['send'].call_args.args[-1] == body
+    assert os.listdir(other) == ['summarized_posts.json']
+
+
+def test_main_reads_mail_file_and_writes_html_in_data_dir(mail_env):
+    send_mail_tweet.main('fake-pwd', '20261115', data_dir=str(mail_env['work']))
+
+    _assert_mailed_from(mail_env, mail_env['work'], mail_env['project_data'], '작업 폴더 글', '프로젝트 폴더 글')
+
+
+def test_main_default_data_dir_follows_pjt_home_path_at_call_time(mail_env):
+    """data_dir 를 주지 않으면 부르는 시점의 {프로젝트}/data 에서 읽고 쓴다 (명령줄 실행과 같은 호출 모양)."""
+    send_mail_tweet.main('fake-pwd', '20261115')
+
+    _assert_mailed_from(mail_env, mail_env['project_data'], mail_env['work'], '프로젝트 폴더 글', '작업 폴더 글')
+
+
+def test_main_missing_mail_file_in_data_dir_exits_1_without_using_project_data(mail_env):
+    """작업 폴더에 메일용 파일이 없으면 프로젝트 data 폴더의 (예전) 파일로 대신하지 않고 종료 코드 1 로 끝난다."""
+    (mail_env['work'] / 'summarized_posts.json').unlink()
+
+    with pytest.raises(SystemExit) as exc:
+        send_mail_tweet.main('fake-pwd', '20261115', data_dir=str(mail_env['work']))
+
+    assert exc.value.code == 1
+    mail_env['send'].assert_not_called()
+    mail_env['upload'].assert_not_called()
+    assert os.listdir(mail_env['work']) == []
