@@ -41,8 +41,9 @@ REQUEST_TIMEOUT_SEC = news_crawler_common.REQUEST_TIMEOUT_SEC
 MAX_REQUEST_ATTEMPTS = news_crawler_common.MAX_REQUEST_ATTEMPTS
 RETRY_BACKOFF_SEC = news_crawler_common.RETRY_BACKOFF_SEC
 
-# 목록을 읽는 최대 쪽수
-ZDNET_MAX_PAGES = 8
+# 목록을 읽는 최대 쪽수. 같은 주소에서 접속이 많으면 사이트가 접속을 잠시 막아 요청 수를 줄인다(2026-12-24 실제 확인).
+# 글이 가장 많은 컴퓨팅 섹션이 하루 약 30건이라 2쪽(40건)이면 하루치를 덮는다.
+ZDNET_MAX_PAGES = 2
 # 목록 쪽 요청이 이만큼 이어서 실패하면 목록 읽기를 멈춘다.
 MAX_CONSECUTIVE_PAGE_FAILURES = 2
 
@@ -296,7 +297,8 @@ class NewsCrawler_ZDNet:
             seen_urls |= page_urls
 
             if page == max_pages:
-                logger.warning(f"쪽수 상한({max_pages}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {url}")
+                # 상한을 일부러 낮게 두어 날마다 닿는 섹션이 있고 그 뒤의 글은 앞선 날 받은 것이라 WARNING 으로 남기지 않는다.
+                logger.info(f"쪽수 상한({max_pages}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {url}")
 
         return news_crawler_common.dedupe_by_url(news_list)
 
