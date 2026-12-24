@@ -790,3 +790,196 @@ def test_main_warns_when_no_article(mock_get, run_main, crawler_log):
     warnings = messages(crawler_log, "WARNING")
     assert "[수집 집계] zdnet_semiconductor_articles.json: 기간 내 기사 0건, 본문 빈 기사 0건" in warnings
     assert not [m for m in warnings if m.startswith("No recent")]
+
+# --- I3-2 단계 3 독립 검증: 검토 중점(5.2)의 경계·실패 경로 ---
+
+LIMIT_WARNING = "쪽수 상한"
+
+def limit_warnings(crawler_log):
+    return [m for m in messages(crawler_log, "WARNING") if m.startswith(LIMIT_WARNING)]
+
+def article_page(inner):
+    return make_response(f'<html><body><div id="articleBody"><div>{inner}</div></div></body></html>')
+
+# 본문에서 지우는 태그 5종과 선택자 6종을 하나씩 확인한다(한 화면에 섞으면 빠진 것이 가려진다).
+
+@pytest.mark.parametrize("tag", ["script", "style", "iframe", "figure", "figcaption"])
+def test_article_removes_unwanted_tag(mock_get, crawler, tag):
+    mock_get.return_value = article_page(f"<p>앞 문단</p><{tag}>지울 글</{tag}><p>뒤 문단</p>")
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == "앞 문단\n뒤 문단"
+
+@pytest.mark.parametrize("class_name", [
+    "view_ad", "mt_bn_box", "news_box connect", "news_box", "reporter_list", "like_box", "img",
+])
+def test_article_removes_unwanted_block(mock_get, crawler, class_name):
+    mock_get.return_value = article_page(f'<p>앞 문단</p><div class="{class_name}"><p>지울 글</p></div><p>뒤 문단</p>')
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == "앞 문단\n뒤 문단"
+
+def test_article_keeps_block_whose_class_only_resembles_unwanted_one(mock_get, crawler):
+    """선택자는 class 이름 전체로 고른다. 이름이 비슷하기만 한 칸의 글은 남는다."""
+    mock_get.return_value = article_page('<div class="image_text"><p>남는 문단</p></div>')
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == "남는 문단"
+
+@pytest.mark.parametrize("heading", [
+    "<h2>관련기사</h2>", "<h3>관련기사</h3>", "<h2>관련 기사</h2>", "<h3>관련&nbsp;기사</h3>",
+    "<h2>\n  <span>관련</span> <span>기사</span>\n</h2>",
+], ids=["h2", "h3", "space", "nbsp", "nested"])
+def test_article_removes_only_related_heading(mock_get, crawler, heading):
+    """공백을 뺀 글이 "관련기사" 인 h2·h3 만 지우고, 뒤에 이어지는 형제 문단은 모두 남긴다."""
+    mock_get.return_value = article_page(f"<p>앞 문단</p>{heading}<p>뒤 문단</p><p>끝 문단</p>")
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == "앞 문단\n뒤 문단\n끝 문단"
+
+@pytest.mark.parametrize("word", ["관련기사", "관련 기사", "추천기사", "인기기사", "더보기"])
+def test_article_keeps_short_block_with_former_keyword(mock_get, crawler, word):
+    """낱말로 div·p 를 지우던 규칙은 없다. 짧거나 링크가 많은 칸이어도 남는다."""
+    links = '<a href="#">하나</a><a href="#">둘</a><a href="#">셋</a>'
+    mock_get.return_value = article_page(f"<div><p>{word}</p></div><div>{word} {links}</div>")
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == f"{word}\n{word} 하나둘셋"
+
+# 쪽 넘김
+
+def test_paging_default_limit_warns_with_last_page_url(mock_get, ranged_crawler, crawler_log):
+    """목록이 계속 새 기간 내 기사를 줘도 기본 상한 8쪽에서 멈추고 WARNING 을 한 번 남긴다."""
+    mock_get.side_effect = list_responses(*[[news_post(100 + page)] for page in range(1, 11)])
+
+    ranged_crawler.fetch_articles()
+
+    assert mock_get.call_count == ZDNET_MAX_PAGES
+    assert limit_warnings(crawler_log) == [
+        f"쪽수 상한(8쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {BASE_URL}&page=8"]
+
+@pytest.mark.parametrize("last_page", [
+    [list_page(news_post(103, OUT_OF_RANGE))],
+    [list_page(news_post(102))],
+    [list_page()],
+    connection_errors(),
+], ids=["out_of_range", "repeated", "empty", "request_failed"])
+def test_no_limit_warning_when_last_page_adds_nothing(mock_get, ranged_crawler, crawler_log, last_page):
+    """상한 쪽에서 새 기간 내 기사를 얻지 못했으면(요청 실패 포함) 상한 WARNING 을 남기지 않는다."""
+    last = [make_response(item) if isinstance(item, str) else item for item in last_page]
+    mock_get.side_effect = list_responses([news_post(101)], [news_post(102)]) + last
+
+    assert article_nos(ranged_crawler.fetch_articles(max_pages=3)) == [101, 102]
+    assert requested_urls(mock_get)[-1] == BASE_URL + "&page=3"
+    assert limit_warnings(crawler_log) == []
+
+def test_paging_continues_when_failed_pages_are_not_consecutive(mock_get, ranged_crawler):
+    """성공한 쪽이 사이에 있으면 실패 횟수가 0이 된다. 2·4쪽이 실패해도 5쪽까지 읽는다."""
+    page1, page3, page5, page6 = list_responses(
+        [news_post(101)], [news_post(103)], [news_post(105)], [news_post(106, OUT_OF_RANGE)])
+    mock_get.side_effect = [page1, *connection_errors(), page3, *connection_errors(), page5, page6]
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [101, 103, 105]
+
+def test_paging_with_pinned_post_on_every_page(mock_get, ranged_crawler, crawler_log):
+    """쪽마다 되풀이되는 기간 내 고정 글은 한 번만 남고, 새 기사가 없는 쪽에서 WARNING 없이 멈춘다."""
+    pinned = news_post(901)
+    mock_get.side_effect = list_responses(
+        [pinned, news_post(101)],
+        [pinned, news_post(101), news_post(102)],
+        [pinned, news_post(103, OUT_OF_RANGE)],
+        [news_post(104)],
+    )
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [901, 101, 102]
+    assert mock_get.call_count == 3
+    assert limit_warnings(crawler_log) == []
+
+# 제목 칸(div.assetText)이 없어 읽다가 예외가 나는 항목
+BROKEN_POST = '<div class="newsPost"><a href="/view/?no=1"></a></div>'
+
+def test_page_that_cannot_be_parsed_counts_as_failed_page(mock_get, ranged_crawler):
+    """2쪽을 읽다가 예외가 나면 그 쪽만 건너뛰고 3쪽을 읽는다."""
+    mock_get.side_effect = list_responses(
+        [news_post(101)], [BROKEN_POST], [news_post(103)], [news_post(104, OUT_OF_RANGE)])
+
+    assert article_nos(ranged_crawler.fetch_articles()) == [101, 103]
+    assert mock_get.call_count == 4
+
+def test_first_page_that_cannot_be_parsed_ends_section(mock_get, ranged_crawler, crawler_log):
+    mock_get.side_effect = list_responses([BROKEN_POST], [news_post(102)])
+
+    assert ranged_crawler.fetch_articles() == []
+    assert mock_get.call_count == 1
+    assert any(m.startswith("Error fetching page 1:") for m in messages(crawler_log, "ERROR"))
+
+@pytest.mark.parametrize("base_url, expected", [
+    ("https://zdnet.co.kr/news/?lstcode=0020&page=1", "https://zdnet.co.kr/news/?lstcode=0020&page=8"),
+    ("https://zdnet.co.kr/news/?page=1&lstcode=0020", "https://zdnet.co.kr/news/?page=8&lstcode=0020"),
+    ("https://zdnet.co.kr/news/?lstcode=0050", "https://zdnet.co.kr/news/?lstcode=0050&page=8"),
+], ids=["replace_last", "replace_first", "append"])
+def test_page_url_for_later_page(mock_user_agent, base_url, expected):
+    assert NewsCrawler_ZDNet(base_url)._page_url(8) == expected
+
+# 모바일 형태 항목
+
+def test_news_post_and_mobile_areas_share_url_dedupe(mock_get, ranged_crawler):
+    """newsPost 와 sub_news 에 같은 URL 이 있으면 먼저 읽는 newsPost 만 남는다. 기자 칸이 없는 모바일 항목의 author 는 "" 다."""
+    mock_get.return_value = make_response(
+        list_page(news_post(20261224094010, title="데스크톱 항목 제목"))
+        + mobile_item("sub_news", "20261224094010", "모바일 항목 제목")
+        + '<div class="sub_news"><a href="/view/?no=20261224085710">기자 칸 없는 제목</a></div>')
+
+    assert [(a['title'], a['author']) for a in ranged_crawler.fetch_articles(max_pages=1)] == [
+        ("데스크톱 항목 제목", "홍길동"), ("기자 칸 없는 제목", "")]
+
+# 재시도 + 연속 실패 차단
+
+@pytest.mark.parametrize("outcome", [
+    requests.exceptions.ReadTimeout("read timed out"),
+    requests.exceptions.ConnectionError("connection refused"),
+    503,
+    429,
+], ids=["read_timeout", "connection_error", "http_503", "http_429"])
+def test_section_wait_is_bounded_when_site_stops_answering(mock_get, run_main, mock_sleep, outcome):
+    """1쪽만 받고 그 뒤로 모두 실패하는 날: 목록 실패 2쪽 + 기사 3건에서 요청이 끝나고 대기 합은 30초다."""
+    first_page = list_page(*[news_post(no) for no in range(101, 111)])
+
+    def fake_get(url, **kwargs):
+        if url == BASE_URL:
+            return make_response(first_page)
+        if isinstance(outcome, int):
+            return make_response(status_code=outcome)
+        raise outcome
+
+    mock_get.side_effect = fake_get
+
+    saved = run_main()
+
+    assert requested_urls(mock_get) == (
+        [BASE_URL] + [f"{BASE_URL}&page=2"] * 3 + [f"{BASE_URL}&page=3"] * 3
+        + [VIEW_URL + str(no) for no in (101, 102, 103) for _ in range(3)])
+    waits = [c.args[0] for c in mock_sleep.call_args_list]
+    assert waits == [2, 4] * 5
+    assert sum(waits) == 30
+    assert len(saved) == 10
+    failure_texts = {REQUEST_ERROR_MESSAGE, TIMEOUT_MESSAGE}
+    assert all(a['content'] in failure_texts for a in saved[:3])
+    assert [a['content'] for a in saved[3:]] == [REQUEST_ERROR_MESSAGE] * 7
+
+def test_http_404_resets_failure_count(mock_get, crawler):
+    """404 는 성공처럼 센다. 실패 2건, 404, 실패 2건 뒤에도 다음 기사를 요청한다."""
+    mock_get.side_effect = [
+        *connection_errors(6), make_response(status_code=404), *connection_errors(6),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+
+    contents = [crawler.fetch_article_content(ARTICLE_URL) for _ in range(6)]
+
+    assert contents[-1] == "\n".join(ARTICLE_LINES)
+    assert mock_get.call_count == 14
+
+def test_new_crawler_requests_again_after_another_was_blocked(mock_get, crawler):
+    """차단은 크롤러 인스턴스마다다. 다음 섹션의 크롤러는 다시 요청한다."""
+    mock_get.side_effect = [*connection_errors(9), make_response(DESKTOP_ARTICLE_HTML)]
+    for _ in range(4):
+        crawler.fetch_article_content(ARTICLE_URL)
+    assert mock_get.call_count == 9
+
+    assert NewsCrawler_ZDNet(BASE_URL).fetch_article_content(ARTICLE_URL) == "\n".join(ARTICLE_LINES)
+    assert mock_get.call_count == 10
