@@ -572,7 +572,7 @@ def test_log_and_result_use_same_description(sdk_news, caplog, respond):
 # 저장소의 data/ 를 건드리지 않도록 news_summarizer.pjt_home_path 를 tmp_path 로 바꾸고, GCS 내려받기·업로드는 대역으로 바꾼다.
 
 NEWS_SOURCES = ['zdnet_semiconductor', 'zdnet_automotive', 'zdnet_battery', 'zdnet_computing',
-                'thelec_semiconductor', 'thelec_automotive', 'thelec_battery',
+                'thelec_semiconductor', 'thelec_battery', 'thelec_defense_energy',
                 'etnews_electronics', 'etnews_software', 'etnews_it']
 SUMMARY_FAILURE_PREFIX = "요약 실패:"  # news_summarizer.SUMMARY_FAILURE_PREFIX 를 쓰지 않고 따로 적어, 한쪽만 바뀌면 잡는다
 
@@ -1433,9 +1433,9 @@ def test_news_source_list_is_ten_sections_in_collection_order():
 
 
 def test_main_summarizes_automotive_and_battery_sections(main_env, mock_models):
-    """자동차·배터리 4개 섹션 파일에만 있는 기사도 요약되어 결과 파일에 들어간다."""
+    """자동차·배터리·방산에너지 4개 섹션 파일에만 있는 기사도 요약되어 결과 파일에 들어간다."""
     set_articles, output_path, upload = main_env
-    new_sources = ["zdnet_automotive", "zdnet_battery", "thelec_automotive", "thelec_battery"]
+    new_sources = ["zdnet_automotive", "zdnet_battery", "thelec_defense_energy", "thelec_battery"]
     for source in new_sources:
         set_articles(source, [_article(f"{source} 기사", f"https://example.com/{source}")])
     mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
@@ -1448,7 +1448,22 @@ def test_main_summarizes_automotive_and_battery_sections(main_env, mock_models):
     upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
 
 
-@pytest.mark.parametrize("missing", ["zdnet_semiconductor", "thelec_battery"])
+@pytest.mark.parametrize("leftover", [False, True], ids=["no_file", "leftover_file"])
+def test_main_does_not_read_removed_thelec_automotive_file(main_env, mock_models, leftover):
+    """디일렉 자동차는 수집하지 않는 섹션이라 파일이 없어도 끝까지 돌고, 예전 파일이 남아 있어도 읽지 않는다."""
+    set_articles, output_path, upload = main_env
+    set_articles("thelec_defense_energy", [_article("기사", ARTICLE_URL)])
+    if leftover:
+        set_articles("thelec_automotive", [_article("예전 기사", "https://example.com/old")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main("20250628")
+
+    assert json.loads(output_path.read_text(encoding="utf-8")) == [_result("기사", ARTICLE_URL)]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
+
+
+@pytest.mark.parametrize("missing", ["zdnet_semiconductor", "thelec_battery", "thelec_defense_energy"])
 def test_main_exits_when_article_file_is_missing(main_env, mock_models, missing):
     """기사 파일이 하나라도 없으면 SystemExit(1) 로 끝나고 저장·업로드를 하지 않는다."""
     set_articles, output_path, upload = main_env

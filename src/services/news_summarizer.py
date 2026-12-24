@@ -150,7 +150,7 @@ SUMMARY_FAILURE_PREFIX = "요약 실패:"
 # 순서는 섹션끼리 URL 이 겹칠 때 어느 항목을 남길지(먼저 나온 것)만 정한다. 결과 파일은 정렬해서 저장한다.
 NEWS_SOURCE_LIST = [
     'zdnet_semiconductor', 'zdnet_automotive', 'zdnet_battery', 'zdnet_computing',
-    'thelec_semiconductor', 'thelec_automotive', 'thelec_battery',
+    'thelec_semiconductor', 'thelec_battery', 'thelec_defense_energy',
     'etnews_electronics', 'etnews_software', 'etnews_it',
 ]
 

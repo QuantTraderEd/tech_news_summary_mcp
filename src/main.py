@@ -112,8 +112,8 @@ def run_news_batch():
     news_crawler_zdnet.main('컴퓨팅', base_ymd)
     
     news_crawler_thelec.main('반도체', base_ymd)
-    news_crawler_thelec.main('자동차', base_ymd)
     news_crawler_thelec.main('배터리', base_ymd)
+    news_crawler_thelec.main('방산에너지', base_ymd)
     
     news_crawler_etnews.main('전자', base_ymd)
     news_crawler_etnews.main('SW', base_ymd)

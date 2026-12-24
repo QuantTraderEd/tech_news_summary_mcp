@@ -1325,3 +1325,55 @@ def test_shell_batch_work_dir_does_not_reach_other_test_files(tmp_path):
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "1 passed" in proc.stdout
     assert not shell_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# 뉴스 배치 (I3-2): 수집 섹션과 순서, 요약기가 읽는 파일 목록과의 일치
+# ---------------------------------------------------------------------------
+
+def test_news_batch_calls_sections_in_order(mocker):
+    """섹션 10개를 정해진 순서로 수집하고 업로드 3번 뒤에 요약한다. 디일렉은 자동차 대신 방산에너지를 수집한다."""
+    calls = []
+    for name in ("news_crawler_zdnet", "news_crawler_thelec", "news_crawler_etnews", "gcs_upload_json", "news_summarizer"):
+        mocker.patch.object(getattr(app_main, name), "main", side_effect=lambda *args, name=name: calls.append((name, *args)))
+
+    app_main.run_news_batch()
+
+    base_ymd = calls[0][-1]
+    assert dt.datetime.strptime(base_ymd, "%Y%m%d")
+    assert calls == [
+        ("news_crawler_zdnet", "반도체", base_ymd),
+        ("news_crawler_zdnet", "자동차", base_ymd),
+        ("news_crawler_zdnet", "배터리", base_ymd),
+        ("news_crawler_zdnet", "컴퓨팅", base_ymd),
+        ("news_crawler_thelec", "반도체", base_ymd),
+        ("news_crawler_thelec", "배터리", base_ymd),
+        ("news_crawler_thelec", "방산에너지", base_ymd),
+        ("news_crawler_etnews", "전자", base_ymd),
+        ("news_crawler_etnews", "SW", base_ymd),
+        ("news_crawler_etnews", "IT", base_ymd),
+        ("gcs_upload_json", "zdnet", base_ymd),
+        ("gcs_upload_json", "thelec", base_ymd),
+        ("gcs_upload_json", "etnews", base_ymd),
+        ("news_summarizer", base_ymd),
+    ]
+
+
+def test_news_batch_writes_every_file_the_summarizer_reads(tmp_path, mocker):
+    """
+    배치가 만드는 기사 파일은 요약기의 NEWS_SOURCE_LIST 와 빠짐없이 같다 (하나라도 없으면 요약기가 SystemExit(1) 로 끝난다).
+    크롤러 main 은 진짜로 돌리고, 사이트를 읽는 크롤러 클래스와 GCS 업로드·요약은 가짜로 바꾼다.
+    """
+    (tmp_path / "data").mkdir()
+    for module, class_name in ((app_main.news_crawler_zdnet, "NewsCrawler_ZDNet"),
+                               (app_main.news_crawler_thelec, "ThelecNewsCrawler"),
+                               (app_main.news_crawler_etnews, "NewsCrawlerEtnews")):
+        mocker.patch.object(module, "pjt_home_path", str(tmp_path))
+        mocker.patch.object(module, class_name).return_value.fetch_articles.return_value = []
+    mocker.patch.object(app_main.gcs_upload_json, "main")
+    mocker.patch.object(app_main.news_summarizer, "main")
+
+    app_main.run_news_batch()
+
+    assert sorted(os.listdir(tmp_path / "data")) == sorted(
+        f"{source}_articles.json" for source in app_main.news_summarizer.NEWS_SOURCE_LIST)

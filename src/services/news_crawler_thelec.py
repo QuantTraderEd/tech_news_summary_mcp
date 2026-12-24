@@ -291,20 +291,20 @@ class ThelecNewsCrawler:
 def main(target_section: str, base_ymd: str):
     """
     thelec 뉴스 수집 메인 배치 함수
-    :param str target_section: 뉴스 수집 대상 색션 (반도체, 자동차, 배터리)
+    :param str target_section: 뉴스 수집 대상 색션 (반도체, 배터리, 방산에너지)
     :param str base_ymd: 뉴스 수집 기준 일자 (yyyymmdd), 수집 기간은 전전일 00:00 ~ 당일 24:00 (달력 3일)
     """
     
     section_url_dict = {
        "반도체": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N2&view_type=sm",
-       "자동차": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N13&view_type=sm",
        "배터리": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N9&view_type=sm", 
+       "방산에너지": "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N6&view_type=sm",
     }
     
     target_section_en_dict = {
         "반도체": "semiconductor",
-        "자동차": "automotive",
         "배터리": "battery",
+        "방산에너지": "defense_energy",
     }
     
     try:
@@ -360,7 +360,7 @@ if __name__ == "__main__":
         "target_section",
         type=str,        
         default="반도체",
-        choices=["반도체", "자동차", "배터리"],
+        choices=["반도체", "배터리", "방산에너지"],
         help="뉴스 수집 대상 색션 [%(choices)s] default=[%(default)s]",
         metavar='target_section',
         nargs='?'

@@ -179,11 +179,13 @@ def test_fetch_articles_reads_section_list(mock_get, ranged_crawler):
     assert requested_urls(mock_get) == [BASE_URL + "&page=1", BASE_URL + "&page=2"]
     assert all(c.kwargs['timeout'] == 15 for c in mock_get.call_args_list)
 
-def test_list_item_without_author_has_empty_author(ranged_crawler):
-    """기자 칸이 없으면 author 는 빈 문자열이다 (날짜 칸을 기자로 읽지 않는다)."""
-    soup = BeautifulSoup(list_page(list_item(101, author=None)), 'html.parser')
+@pytest.mark.parametrize("author, expected", [(None, ""), ("홍길동 전문기자", "홍길동")],
+                         ids=["no_author_item", "senior_reporter"])
+def test_list_item_author(ranged_crawler, author, expected):
+    """기자 칸이 없으면 author 는 빈 문자열이고(날짜 칸을 기자로 읽지 않는다), "전문기자" 직함도 뗀다."""
+    soup = BeautifulSoup(list_page(list_item(101, author=author)), 'html.parser')
     articles = ranged_crawler._extract_section_from_page(soup)
-    assert [(a['author'], a['published_date']) for a in articles] == [("", "2026-12-24")]
+    assert [(a['author'], a['published_date']) for a in articles] == [(expected, "2026-12-24")]
 
 @pytest.mark.parametrize("item", [
     list_item(101, title="네글자다"),
@@ -579,3 +581,35 @@ def test_main_warns_when_no_article(mock_get, run_main, crawler_log):
     assert run_main() == []
     assert messages(crawler_log, "WARNING") == [
         "[수집 집계] thelec_semiconductor_articles.json: 기간 내 기사 0건, 본문 빈 기사 0건"]
+
+# --- T-10: 섹션별 주소와 저장 파일 ---
+
+def test_main_defense_energy_section(mocker, mock_get, mock_user_agent):
+    """방산에너지 섹션은 S1N6 목록을 읽어 thelec_defense_energy_articles.json 에 쓴다."""
+    mock_file_open = mocker.patch('src.services.news_crawler_thelec.open', mock_open())
+    mock_json_dump = mocker.patch('src.services.news_crawler_thelec.json.dump')
+    title = "방산\u2027에너지 < 기사목록 - 디일렉(THE ELEC)"
+    mock_get.side_effect = [
+        make_response(list_page(list_item(101), title=title)),
+        make_response(list_page(list_item(102, OUT_OF_RANGE), title=title)),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+
+    thelec_main(target_section="방산에너지", base_ymd="20261224")
+
+    list_url = "https://www.thelec.kr/news/articleList.html?sc_section_code=S1N6&view_type=sm"
+    assert requested_urls(mock_get) == [list_url + "&page=1", list_url + "&page=2", ARTICLE_URL + "101"]
+    mock_file_open.assert_called_once_with(
+        os.path.join(pjt_home_path, 'data/thelec_defense_energy_articles.json'), 'w', encoding='utf-8')
+    assert idxnos(mock_json_dump.call_args.args[0]) == [101]
+
+def test_main_exits_for_removed_automotive_section(mocker, mock_get, mock_user_agent):
+    """자동차는 디일렉에 없는 섹션이라 요청도 파일 쓰기도 없이 SystemExit(1) 로 끝난다."""
+    mock_file_open = mocker.patch('src.services.news_crawler_thelec.open', mock_open())
+
+    with pytest.raises(SystemExit) as exc_info:
+        thelec_main(target_section="자동차", base_ymd="20261224")
+
+    assert exc_info.value.code == 1
+    mock_get.assert_not_called()
+    mock_file_open.assert_not_called()
