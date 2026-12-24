@@ -25,7 +25,8 @@ def download_gcs_to_local(
     bucket_name: str ='gcs-private-pjt-data', 
     gcs_base_path: str ='news_data', 
     date_str: str ='20000101',
-    local_file_path: str = f'{pjt_home_path}/data'):
+    local_file_path: str = f'{pjt_home_path}/data',
+    missing_ok: bool = False):
     
     """
     Google Cloud Storage에서 파일을 로컬로 다운로드합니다.
@@ -37,6 +38,7 @@ def download_gcs_to_local(
         date_str (str, optional): GCS 경로에 사용할 날짜 문자열 (YYYYMMDD 형식).
                                   지정하지 않으면 과거 날짜 (20000101) 를 사용합니다.
         local_file_path (str): 파일을 저장할 로컬 디렉토리 경로.
+        missing_ok (bool): 파일이 없는 것이 정상인 호출이면 True. GCS에 파일이 없을 때 ERROR 대신 INFO 로 남깁니다 (반환값은 같음).
 
     Returns:
         int: 0: 성공, 1: GCS에 파일 없음, 2: GCS 접근 오류
@@ -52,7 +54,8 @@ def download_gcs_to_local(
     blob = bucket.blob(gcs_source_path)
 
     if not blob.exists():
-        logger.error(f"GCS file 'gs://{bucket_name}/{gcs_source_path}' does not exist!!")
+        log_level = logging.INFO if missing_ok else logging.ERROR
+        logger.log(log_level, f"GCS file 'gs://{bucket_name}/{gcs_source_path}' does not exist!!")
         return 1
 
     # 로컬 저장 경로 확인 및 생성

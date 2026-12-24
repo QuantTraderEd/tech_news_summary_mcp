@@ -7,12 +7,16 @@ import json
 import logging
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx2
 import pytest
+import requests
 import tenacity
 from google import genai
+from google.api_core import exceptions as api_exceptions
+from google.auth import exceptions as auth_exceptions
 from google.genai import errors, types
 
 # Add project root to the Python path
@@ -23,6 +27,9 @@ site.addsitedir(pjt_home_path)
 
 from src.services import news_summarizer
 from src.services.gemini_config import GeminiConfigError
+from src.services.news_crawler_etnews import NewsCrawlerEtnews
+from src.services.news_crawler_thelec import ThelecNewsCrawler
+from src.services.news_crawler_zdnet import NewsCrawler_ZDNet
 
 DUMMY_API_KEY = "dummy-api-key-for-unit-test-0123456789"
 
@@ -561,10 +568,11 @@ def test_log_and_result_use_same_description(sdk_news, caplog, respond):
 
 # --- main(): 요약 완료 로그, 요약 전문 로그 레벨, 저장 JSON ---
 #
-# main() 은 {pjt_home_path}/data/<뉴스소스>_articles.json 6개를 읽고 {pjt_home_path}/data/summarized_news.json 을 쓴다.
-# 저장소의 data/ 를 건드리지 않도록 news_summarizer.pjt_home_path 를 tmp_path 로 바꾸고, GCS 업로드는 대역으로 바꾼다.
+# main() 은 {pjt_home_path}/data/<뉴스소스>_articles.json 10개를 읽고 {pjt_home_path}/data/summarized_news.json 을 쓴다.
+# 저장소의 data/ 를 건드리지 않도록 news_summarizer.pjt_home_path 를 tmp_path 로 바꾸고, GCS 내려받기·업로드는 대역으로 바꾼다.
 
-NEWS_SOURCES = ['zdnet_semiconductor', 'zdnet_computing', 'thelec_semiconductor',
+NEWS_SOURCES = ['zdnet_semiconductor', 'zdnet_automotive', 'zdnet_battery', 'zdnet_computing',
+                'thelec_semiconductor', 'thelec_automotive', 'thelec_battery',
                 'etnews_electronics', 'etnews_software', 'etnews_it']
 SUMMARY_FAILURE_PREFIX = "요약 실패:"  # news_summarizer.SUMMARY_FAILURE_PREFIX 를 쓰지 않고 따로 적어, 한쪽만 바뀌면 잡는다
 
@@ -573,10 +581,46 @@ def _article(title, url, content="본문", published_date="2025-06-28"):
     return {"id": url, "title": title, "url": url, "content": content, "published_date": published_date}
 
 
-@pytest.fixture
-def main_env(tmp_path, monkeypatch, mocker):
+class FakeReuseSource:
     """
-    main() 실행 환경: pjt_home_path 를 tmp_path 로 바꾸고 data/ 에 빈 기사 파일 6개를 만든다.
+    gcs_download_json.download_gcs_to_local 대역. 운영 코드가 부르는 형태(키워드 인자 4개)로만 받고, 받은 인자를 calls 에 남긴다.
+    sources[일자] 에 넣은 값에 따라 동작한다. 넣지 않은 일자는 1(GCS 에 파일 없음)을 돌려준다.
+      - 목록·dict: local_file_path/file_name 에 JSON 으로 쓰고 0 / bytes: 그대로 쓰고 0
+      - int: 파일을 쓰지 않고 그 값을 돌려준다 / 예외: 그 예외를 던진다
+    """
+
+    def __init__(self):
+        self.sources = {}
+        self.calls = []
+
+    def download(self, *, file_name, date_str, local_file_path, missing_ok):
+        self.calls.append({"file_name": file_name, "date_str": date_str, "local_file_path": local_file_path,
+                           "missing_ok": missing_ok})
+        value = self.sources.get(date_str, 1)
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, int):
+            return value
+        if not isinstance(value, bytes):
+            value = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        with open(os.path.join(local_file_path, file_name), "wb") as f:
+            f.write(value)
+        return 0
+
+
+@pytest.fixture
+def reuse_source(mocker):
+    """재사용 원본(GCS 일자별 summarized_news.json) 내려받기 대역. main_env 와 함께 받으면 같은 대역이다."""
+    source = FakeReuseSource()
+    mocker.patch.object(news_summarizer.gcs_download_json, "download_gcs_to_local", side_effect=source.download)
+    return source
+
+
+@pytest.fixture
+def main_env(tmp_path, monkeypatch, mocker, reuse_source):
+    """
+    main() 실행 환경: pjt_home_path 를 tmp_path 로 바꾸고 data/ 에 빈 기사 파일 10개를 만든다.
+    GCS 내려받기는 reuse_source 대역이 받는다(기본은 재사용 원본 없음). 원본을 넣을 테스트는 reuse_source 도 함께 받는다.
     반환값: (기사 파일 채우는 함수 set_articles(소스명, 기사 목록), 요약 JSON 경로, GCS 업로드 대역)
     """
     monkeypatch.setattr(news_summarizer, "pjt_home_path", str(tmp_path))
@@ -1047,3 +1091,874 @@ def test_main_succeeds_without_config_json_when_no_articles(main_env, monkeypatc
     spy_get_client.assert_not_called()
     assert json.loads(output_path.read_text(encoding="utf-8")) == []
     upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
+
+
+# --- 본문 판정(has_usable_content) · 재사용 판정(is_reusable_summary) · 재사용 맵(build_reuse_summaries) ---
+
+# news_summarizer.CONTENT_FAILURE_TEXTS 를 쓰지 않고 따로 적어, 한쪽만 바뀌면 잡는다
+CONTENT_FAILURE_TEXTS = [
+    "타임아웃으로 기사 내용을 찾을 수 없습니다.",
+    "요청 오류로 기사 내용을 찾을 수 없습니다.",
+    "기사 내용을 찾을 수 없습니다.",
+    "Content not found.",
+    "Content not found. (request fail!!)",
+]
+BULLET_SUMMARY = "* 줄1\n* 줄2\n* 줄3"
+REFUSAL_SUMMARY = "요약할 뉴스 기사의 내용이 입력되지 않았습니다. 기사 내용을 입력해주시면 요약해 드리겠습니다."
+# 옛 코드가 본문 없이 요청해 저장한 실제 요약. 거절 안내인데 불렛으로 시작한다
+BULLET_REFUSAL_SUMMARIES = [
+    "- 뉴스 기사의 본문 내용이 제공되지 않아 구체적인 요약을 작성할 수 없습니다.\n- 기사 원문을 제공해 주시면 세무사 시험 부정행위와 관련된 핵심 내용을 불렛 목록으로 요약해 드리겠습니다.",
+    "* 요청하신 뉴스 기사의 내용(Content not found)을 찾을 수 없어 요약을 진행할 수 없습니다.\n* 기사 원문을 다시 제공해 주시면 핵심 내용에 맞춰 요약해 드리겠습니다.",
+    "- 영화국제관광고등학교는 취업 걱정이 없는 명품 학교로 주목받고 있습니다.\n- 제공된 기사 원문 내용이 누락되어 상세한 교육 프로그램과 취업 성과를 확인할 수 없습니다.\n- 추후 정확한 기사 내용이",
+]
+
+
+@pytest.mark.parametrize("content", [
+    "본문",
+    "  본문\n",
+    "기사 내용을 찾을 수 없습니다. 라고 회사는 밝혔다",
+    "네트워크 오류가 발생했다",
+])
+def test_has_usable_content_true(content):
+    """본문이 있으면 True. 실패 문구가 본문의 일부이거나 콜론 없는 '네트워크 오류' 로 시작하는 기사는 정상이다."""
+    assert news_summarizer.has_usable_content(content) is True
+
+
+@pytest.mark.parametrize("content", [
+    "", "   ", "\n", None, 123, [],
+    *CONTENT_FAILURE_TEXTS,
+    *[f" \n{text}\t " for text in CONTENT_FAILURE_TEXTS],
+    "네트워크 오류: HTTPSConnectionPool(host='www.thelec.kr')",
+    "파싱 오류: 'NoneType' object",
+])
+def test_has_usable_content_false(content):
+    """빈 값, 문자열이 아닌 값, 크롤러의 수집 실패 문구(앞뒤 공백 포함)는 False."""
+    assert news_summarizer.has_usable_content(content) is False
+
+
+@pytest.mark.parametrize("summary", [
+    "* a\n* b\n* c", "- a\n- b", "• a", "  * a", "*   a", "-\ta",
+    # 거절 안내와 비슷한 표현이 있는 정상 기사 요약
+    "* 해당 서비스는 국내에 제공되지 않습니다.",
+    "* 삼성전자는 구체적인 일정은 제공되지 않았다고 밝혔습니다.",
+    "* 기사에 따르면 가격 정보는 제공되지 않았습니다.",
+    "* 부품이 누락되어 리콜을 실시합니다.",
+    "* 고객이 요청해 주시면 지원한다는 방침입니다.",
+    "* 회사는 세부 내용을 공개하지 않았습니다.",
+    "* 금리를 올려주면 좋겠다고 밝혔습니다.",
+    "* 신제품을 무대에 올려 주목받았습니다.",
+    # 짝이 맞는 서로게이트 쌍으로 저장되는 이모지는 정상 글자다
+    "* 출시 🎉 예정",
+])
+def test_is_reusable_summary_true(summary):
+    """불렛 기호 + 공백 + 글자로 시작하는 요약은 재사용할 수 있다."""
+    assert news_summarizer.is_reusable_summary(summary) is True
+
+
+@pytest.mark.parametrize("summary", [
+    "", "  ", None, 3,
+    "요약 실패: 503 The model is overloaded.",
+    REFUSAL_SUMMARY,
+    "뉴스 내용이 입력되지 않아 가상의 요약을 작성합니다.\n\n* a\n* b\n* c",
+    "**제목**\n* a",
+    "*a",
+    "1. a",
+    *BULLET_REFUSAL_SUMMARIES,
+    # 짝 없는 서로게이트는 UTF-8 로 저장할 수 없다
+    "* 요약 \ud83d",
+    # REFUSAL_SUMMARY_PATTERN 의 갈래마다 하나씩 (그 갈래에만 걸리는 문장)
+    "* 기사 본문이 입력되지 않았습니다.",
+    "* Content not found",
+    "* 해당 뉴스는 요약할 수 없습니다.",
+    "* 원문 내용이 누락되었습니다.",
+    "* 기사 전문을 첨부해 주시면 정리해 드리겠습니다.",
+])
+def test_is_reusable_summary_false(summary):
+    """
+    빈 값, 실패 문구, 거절 문구, '가상의 요약', 불렛으로 시작하지 않는 요약은 재사용하지 않는다.
+    불렛으로 시작해도 원문이 없다는 안내 문구가 있거나 UTF-8 로 저장할 수 없으면 재사용하지 않는다.
+    """
+    assert news_summarizer.is_reusable_summary(summary) is False
+
+
+# REFUSAL_SUMMARY_PATTERN 의 괄호 안 선택지마다 하나씩. 각 문장은 그 선택지가 빠지면 어느 갈래에도 걸리지 않는다
+@pytest.mark.parametrize("summary", [
+    "* 뉴스 내용이 입력되지 않았습니다.",
+    "* 뉴스 본문이 제공되지 않았습니다.",
+    "* 뉴스 원문이 제공되지 않았습니다.",
+    "* 해당 기사가 제공되지 않았습니다.",
+    "* 요약을 진행할 수 없습니다.",
+    "* 요약 작성할 수 없습니다.",
+    "* 요약을 제공할 수 없습니다.",
+    "* 요약 수행할 수 없습니다.",
+    "* 요약이 수행할 수 없는 상태입니다.",
+    "* 본문이 누락되었습니다.",
+    "* 원문이 누락되었습니다.",
+    "* 텍스트를 입력해 주시면 정리하겠습니다.",
+    "* 전문을 제공해주시면 정리하겠습니다.",
+    "* 전문을 공유해 주시면 정리하겠습니다.",
+    "* 원문을 올려주시면 정리하겠습니다.",
+    "* 원문을 올려 주시면 정리하겠습니다.",
+], ids=["content_input", "body_provided", "original_provided", "article_provided",
+        "summary_proceed", "summary_write", "summary_offer", "summary_perform", "summary_subject_particle",
+        "body_missing", "original_missing", "please_input", "please_provide", "please_share",
+        "please_upload", "please_upload_spaced"])
+def test_is_reusable_summary_false_for_each_refusal_alternative(summary):
+    """안내 문구 정규식의 선택지 하나가 빠지면 실패한다."""
+    assert news_summarizer.is_reusable_summary(summary) is False
+
+
+@pytest.mark.parametrize("summary", [
+    "* 요약 \udc00",
+    "* 첫 줄\n* 둘째 줄 \udfff 끝",
+    "* \ud800 요약",
+], ids=["lone_low_surrogate", "surrogate_on_second_line", "surrogate_after_bullet"])
+def test_is_reusable_summary_false_for_any_lone_surrogate(summary):
+    """상위·하위 서로게이트 어느 쪽이든, 요약 어느 위치에 있든 UTF-8 로 저장할 수 없어 재사용하지 않는다."""
+    assert news_summarizer.is_reusable_summary(summary) is False
+
+
+def test_build_reuse_summaries_prefers_earlier_list():
+    """당일과 전일에 같은 URL 이 있으면 앞 목록(당일)의 요약을 쓰고, 한쪽에만 있는 URL 은 그대로 들어간다."""
+    today = [{"url": "u1", "summary": "* 당일"}, {"url": "u2", "summary": "* 당일만"}]
+    yesterday = [{"url": "u1", "summary": "* 전일"}, {"url": "u3", "summary": "* 전일만"}]
+
+    assert news_summarizer.build_reuse_summaries(today, yesterday) == {
+        "u1": "* 당일", "u2": "* 당일만", "u3": "* 전일만"}
+
+
+def test_build_reuse_summaries_falls_back_when_today_failed():
+    """당일 항목이 '요약 실패: …' 이면 전일의 정상 요약을 쓴다."""
+    assert news_summarizer.build_reuse_summaries(
+        [{"url": "u1", "summary": "요약 실패: x"}], [{"url": "u1", "summary": "* 전일"}]) == {"u1": "* 전일"}
+
+
+def test_build_reuse_summaries_prefers_earlier_entry_in_same_list():
+    """한 목록에 같은 URL 이 두 번 있으면 앞 항목을 쓴다."""
+    assert news_summarizer.build_reuse_summaries(
+        [{"url": "u1", "summary": "* 앞"}, {"url": "u1", "summary": "* 뒤"}]) == {"u1": "* 앞"}
+
+
+@pytest.mark.parametrize("unusable", ["요약 실패: x", REFUSAL_SUMMARY, "", None])
+def test_build_reuse_summaries_skips_unusable_duplicate_in_same_list(unusable):
+    """옛 코드가 만든 전일 파일처럼 한 목록에 같은 URL 이 두 번 있고 앞 항목을 쓸 수 없으면 뒤의 정상 요약을 쓴다."""
+    assert news_summarizer.build_reuse_summaries(
+        [{"url": "u1", "summary": unusable}, {"url": "u1", "summary": "* 뒤"}]) == {"u1": "* 뒤"}
+
+
+def test_build_reuse_summaries_ignores_invalid_entries():
+    """url 이 없거나 비었거나 문자열이 아닌 항목, dict 가 아닌 원소는 예외 없이 무시한다."""
+    entries = [
+        {"summary": "* a"}, {"url": None, "summary": "* a"}, {"url": "", "summary": "* a"},
+        {"url": 123, "summary": "* a"}, "문자열", None, [1],
+        {"url": "u1", "summary": "* 정상"},
+    ]
+
+    assert news_summarizer.build_reuse_summaries(entries) == {"u1": "* 정상"}
+
+
+def test_build_reuse_summaries_keeps_original_text():
+    """맵의 값은 원본 요약 그대로다(앞뒤 공백·줄바꿈을 지우지 않는다)."""
+    summary = "\n  * a\n* b  \n\n"
+
+    assert news_summarizer.build_reuse_summaries([{"url": "u1", "summary": summary}]) == {"u1": summary}
+
+
+def test_build_reuse_summaries_without_arguments():
+    assert news_summarizer.build_reuse_summaries() == {}
+
+
+# --- summarize_articles(): URL 중복 제거, 요약 재사용, 본문 없는 기사 건너뛰기, 집계 ---
+
+ARTICLE_URL = "https://zdnet.co.kr/a"
+
+
+def _result(title, url, summary=BULLET_SUMMARY, date="2025-06-28"):
+    return {"title": title, "date": date, "url": url, "summary": summary}
+
+
+def _assert_counts(counts, **expected):
+    """집계가 정확히 expected 와 같은지 확인한다. 적지 않은 키는 0 이어야 한다."""
+    keys = ("read", "duplicates", "reused", "no_content", "summarized", "failed")
+    assert {key: counts[key] for key in keys} == {key: expected.get(key, 0) for key in keys}
+    assert set(counts) <= set(keys)
+
+
+@pytest.mark.parametrize("content", ["본문", ""], ids=["with_content", "empty_content"])
+def test_summarize_articles_reuses_summary(mock_models, caplog, content):
+    """재사용 맵에 있는 URL 은 본문이 비었어도 Gemini 를 부르지 않고 그 요약을 쓴다. title·date 는 이번 기사 값이다."""
+    reused_summary = "  * 전일 줄1\n* 전일 줄2\n"
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    results, counts = news_summarizer.summarize_articles(
+        [_article("이번 제목", ARTICLE_URL, content=content, published_date="2025-06-29")],
+        {ARTICLE_URL: reused_summary})
+
+    mock_models.generate_content.assert_not_called()
+    assert results == [_result("이번 제목", ARTICLE_URL, reused_summary, date="2025-06-29")]
+    _assert_counts(counts, read=1, reused=1)
+    assert _logged(caplog) == [(logging.INFO, f"이번 제목 ({ARTICLE_URL}) 기존 요약을 재사용합니다.")]
+
+
+@pytest.mark.parametrize("content", ["", *CONTENT_FAILURE_TEXTS, "네트워크 오류: x"])
+def test_summarize_articles_skips_article_without_content(mock_models, caplog, content):
+    """본문이 없고 재사용할 요약도 없는 기사는 Gemini 에 보내지 않고 결과에서 뺀다. WARNING 로그를 남긴다."""
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    results, counts = news_summarizer.summarize_articles([_article("기사", ARTICLE_URL, content=content)], {})
+
+    mock_models.generate_content.assert_not_called()
+    assert results == []
+    _assert_counts(counts, read=1, no_content=1)
+    assert _logged(caplog) == [(logging.WARNING, f"기사 ({ARTICLE_URL}) 본문이 없어 요약을 건너뜁니다.")]
+
+
+def test_summarize_articles_removes_duplicate_url(mock_models, caplog):
+    """같은 URL 이 두 번 나오면 첫 항목만 요약해 남긴다. 중복 로그는 DEBUG 로만 남는다."""
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    caplog.set_level(logging.DEBUG, logger=news_summarizer.logger.name)
+
+    results, counts = news_summarizer.summarize_articles(
+        [_article("첫 제목", ARTICLE_URL), _article("둘째 제목", ARTICLE_URL)], {})
+
+    assert mock_models.generate_content.call_count == 1
+    assert results == [_result("첫 제목", ARTICLE_URL)]
+    _assert_counts(counts, read=2, summarized=1, duplicates=1)
+    second_logs = [level for level, message in _logged(caplog) if "둘째 제목" in message]
+    assert second_logs and set(second_logs) == {logging.DEBUG}
+
+
+def test_summarize_articles_uses_later_item_when_first_has_no_content(mock_models):
+    """본문이 없어 건너뛴 URL 은 '넣은 URL' 이 아니므로, 뒤에 본문과 함께 다시 나오면 그 항목으로 요약한다."""
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    results, counts = news_summarizer.summarize_articles(
+        [_article("첫 제목", ARTICLE_URL, content=""), _article("둘째 제목", ARTICLE_URL)], {})
+
+    assert mock_models.generate_content.call_count == 1
+    assert results == [_result("둘째 제목", ARTICLE_URL)]
+    _assert_counts(counts, read=2, no_content=1, summarized=1)
+
+
+def test_summarize_articles_counts_empty_repeat_as_duplicate(mock_models):
+    """이미 결과에 넣은 URL 은 본문이 비었어도 본문 없음이 아니라 중복으로 센다."""
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    results, counts = news_summarizer.summarize_articles(
+        [_article("첫 제목", ARTICLE_URL), _article("둘째 제목", ARTICLE_URL),
+         _article("셋째 제목", ARTICLE_URL, content="")], {})
+
+    assert mock_models.generate_content.call_count == 1
+    assert results == [_result("첫 제목", ARTICLE_URL)]
+    _assert_counts(counts, read=3, summarized=1, duplicates=2)
+
+
+def test_summarize_articles_keeps_failure_and_does_not_retry_same_url(mock_models):
+    """요약에 실패하면 '요약 실패: …' 를 결과에 넣고, 같은 URL 이 뒤에 또 나와도 같은 실행에서 다시 부르지 않는다."""
+    mock_models.generate_content.side_effect = RuntimeError("boom")
+
+    results, counts = news_summarizer.summarize_articles(
+        [_article("첫 제목", ARTICLE_URL), _article("둘째 제목", ARTICLE_URL)], {})
+
+    assert mock_models.generate_content.call_count == 1
+    assert results == [_result("첫 제목", ARTICLE_URL, "요약 실패: boom")]
+    _assert_counts(counts, read=2, failed=1, duplicates=1)
+
+
+def test_summarize_articles_processes_every_item_without_url(mock_models):
+    """url 키가 없는 항목은 중복·재사용 판단에서 빠지고 항목마다 요약된다. 결과의 url 은 'N/A' 다."""
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    items = [_article("첫 제목", None), _article("둘째 제목", None)]
+    for item in items:
+        del item["url"]
+
+    # 재사용 맵에 'N/A' 가 있어도 url 이 없는 항목에 쓰면 안 된다
+    results, counts = news_summarizer.summarize_articles(items, {"N/A": "* 다른 기사 요약"})
+
+    assert mock_models.generate_content.call_count == 2
+    assert results == [_result("첫 제목", "N/A"), _result("둘째 제목", "N/A")]
+    _assert_counts(counts, read=2, summarized=2)
+
+
+def test_summarize_articles_mixed_counts_add_up(mock_models):
+    """여러 경우를 섞어도 read 는 나머지 집계의 합이고, 결과 건수는 reused + summarized + failed 다."""
+    mock_models.generate_content.side_effect = [_ok_response(BULLET_SUMMARY), RuntimeError("boom"),
+                                                _ok_response("* 뒤늦은 본문")]
+    items = [
+        _article("새 기사", "u-new"),
+        _article("재사용", "u-reuse", content=""),
+        _article("재사용 중복", "u-reuse"),
+        _article("본문 없음", "u-empty", content=""),
+        _article("실패", "u-fail"),
+        _article("새 기사 중복", "u-new"),
+        _article("실패 중복", "u-fail"),
+        _article("늦은 본문 1", "u-late", content="Content not found."),
+        _article("늦은 본문 2", "u-late"),
+    ]
+
+    results, counts = news_summarizer.summarize_articles(items, {"u-reuse": "* 전일", "u-unused": "* 안 씀"})
+
+    assert results == [
+        _result("새 기사", "u-new"),
+        _result("재사용", "u-reuse", "* 전일"),
+        _result("실패", "u-fail", "요약 실패: boom"),
+        _result("늦은 본문 2", "u-late", "* 뒤늦은 본문"),
+    ]
+    _assert_counts(counts, read=9, duplicates=3, reused=1, no_content=2, summarized=2, failed=1)
+    assert counts["read"] == (counts["duplicates"] + counts["reused"] + counts["no_content"]
+                              + counts["summarized"] + counts["failed"])
+    assert len(results) == counts["reused"] + counts["summarized"] + counts["failed"]
+    assert mock_models.generate_content.call_count == counts["summarized"] + counts["failed"]
+
+
+@pytest.mark.parametrize("injected", [None, object()], ids=["client_none", "client_injected"])
+def test_summarize_articles_calls_summarize_news(mocker, injected):
+    """summarize_news 를 지금과 같은 형태로 부른다: client 가 None 이면 넘기지 않고, 있으면 client= 로 넘긴다."""
+    summarize = mocker.patch.object(news_summarizer, "summarize_news", return_value=BULLET_SUMMARY)
+    item = _article("기사", ARTICLE_URL)
+
+    results, _ = news_summarizer.summarize_articles([item], client=injected)
+
+    if injected is None:
+        summarize.assert_called_once_with(item, num_sentences=3)
+    else:
+        summarize.assert_called_once_with(item, num_sentences=3, client=injected)
+    assert results == [_result("기사", ARTICLE_URL)]
+
+
+# --- main(): 요약 대상 10개 섹션, 섹션 간 중복 제거, 집계 로그 ---
+
+def test_news_source_list_is_ten_sections_in_collection_order():
+    assert news_summarizer.NEWS_SOURCE_LIST == NEWS_SOURCES
+
+
+def test_main_summarizes_automotive_and_battery_sections(main_env, mock_models):
+    """자동차·배터리 4개 섹션 파일에만 있는 기사도 요약되어 결과 파일에 들어간다."""
+    set_articles, output_path, upload = main_env
+    new_sources = ["zdnet_automotive", "zdnet_battery", "thelec_automotive", "thelec_battery"]
+    for source in new_sources:
+        set_articles(source, [_article(f"{source} 기사", f"https://example.com/{source}")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main("20250628")
+
+    assert mock_models.generate_content.call_count == 4
+    assert json.loads(output_path.read_text(encoding="utf-8")) == [
+        _result(f"{source} 기사", f"https://example.com/{source}") for source in sorted(new_sources, reverse=True)]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str="20250628")
+
+
+@pytest.mark.parametrize("missing", ["zdnet_semiconductor", "thelec_battery"])
+def test_main_exits_when_article_file_is_missing(main_env, mock_models, missing):
+    """기사 파일이 하나라도 없으면 SystemExit(1) 로 끝나고 저장·업로드를 하지 않는다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_computing", [_article("기사", ARTICLE_URL)])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    (output_path.parent / f"{missing}_articles.json").unlink()
+
+    with pytest.raises(SystemExit) as exc_info:
+        news_summarizer.main("20250628")
+
+    assert exc_info.value.code == 1
+    assert not output_path.exists()
+    upload.assert_not_called()
+
+
+def test_main_removes_duplicate_url_across_sections(main_env, mock_models):
+    """두 섹션 파일에 같은 URL 이 있으면 한 번만 요약하고, 먼저 읽은 섹션의 항목 하나만 저장한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("etnews_electronics", [_article("전자 섹션 제목", "https://etnews.com/same")])
+    set_articles("etnews_it", [_article("IT 섹션 제목", "https://etnews.com/same")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main("20250628")
+
+    assert mock_models.generate_content.call_count == 1
+    assert json.loads(output_path.read_text(encoding="utf-8")) == [
+        _result("전자 섹션 제목", "https://etnews.com/same")]
+
+
+def test_main_logs_section_counts_and_totals(main_env, mock_models, caplog):
+    """섹션마다 기사 수를, 업로드가 끝난 뒤 집계 한 줄을 INFO 로 남긴다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("새 기사 1", "u-1"), _article("새 기사 1 중복", "u-1"),
+                                         _article("새 기사 2", "u-2")])
+    set_articles("thelec_battery", [_article("본문 없음", "u-3", content="")])
+    set_articles("etnews_it", [_article("실패 기사", "u-4"), _article("새 기사 2 중복", "u-2"),
+                               _article("실패 기사 중복", "u-4")])
+    mock_models.generate_content.side_effect = [_ok_response(BULLET_SUMMARY), _ok_response(BULLET_SUMMARY),
+                                                RuntimeError("boom")]
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    def totals():
+        return [entry for entry in _logged(caplog) if entry[1].startswith("뉴스 요약 집계")]
+
+    totals_at_upload = []
+    upload.side_effect = lambda **kwargs: totals_at_upload.append(totals())
+
+    news_summarizer.main("20250628")
+
+    assert totals_at_upload == [[]]
+    assert totals() == [(logging.INFO,
+                         "뉴스 요약 집계 - 읽은 기사: 7건, 중복 URL 제외: 3건, 기존 요약 재사용: 0건, 새로 요약: 2건, "
+                         "요약 실패: 1건, 본문 없어 건너뜀: 1건, Gemini 호출: 3회")]
+    assert mock_models.generate_content.call_count == 3
+    sizes = {"zdnet_semiconductor": 3, "thelec_battery": 1, "etnews_it": 3}
+    assert [entry for entry in _logged(caplog) if entry[1].startswith("뉴스사이트:")] == [
+        (logging.INFO, f"뉴스사이트: {source} ({sizes.get(source, 0)}건)") for source in NEWS_SOURCES]
+
+
+# --- 재사용 원본 읽기: load_summarized_news() · load_reuse_summaries() ---
+
+def _entry(url, summary, title="지난 제목", date="2026-12-22"):
+    """GCS summarized_news.json 의 항목"""
+    return {"title": title, "date": date, "url": url, "summary": summary}
+
+
+def _warnings(caplog):
+    return [message for _, message in _logged(caplog, logging.WARNING)]
+
+
+# 재사용 원본을 읽지 못하는 경우 (FakeReuseSource.sources 에 넣을 값). 파일 없음(1)은 정상 상황이라 넣지 않는다
+UNREADABLE_SOURCES = [
+    pytest.param(2, id="access_error"),
+    pytest.param(3, id="unknown_return_value"),
+    pytest.param(RuntimeError("download fail"), id="download_exception"),
+    pytest.param(0, id="success_without_file"),
+    pytest.param(b'[{"url": "u-1", "summary": "* a"}', id="broken_json"),
+    pytest.param(b"", id="empty_file"),
+    pytest.param('[{"url": "u-1", "summary": "* 요약"}]'.encode("cp949"), id="not_utf8"),
+    pytest.param({"url": "u-1", "summary": "* a"}, id="top_level_dict"),
+    pytest.param(b"null", id="top_level_null"),
+]
+
+
+def test_load_reuse_summaries_downloads_today_then_yesterday_to_temp_dir(reuse_source, caplog):
+    """당일 → 전일 순서로 내려받고, 받는 곳은 결과 파일 폴더(data/)가 아닌 임시 폴더다. 임시 폴더는 남지 않는다."""
+    reuse_source.sources["20261224"] = [_entry("u-1", "* 당일"), _entry("u-2", "요약 실패: x")]
+    reuse_source.sources["20261223"] = [_entry("u-1", "* 전일"), _entry("u-2", " * 전일만\n"), _entry("u-3", REFUSAL_SUMMARY)]
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    assert news_summarizer.load_reuse_summaries("20261224") == {"u-1": "* 당일", "u-2": " * 전일만\n"}
+
+    assert [(call["file_name"], call["date_str"]) for call in reuse_source.calls] == [
+        ("summarized_news.json", "20261224"), ("summarized_news.json", "20261223")]
+    # 파일이 없는 것이 정상이므로(당일 첫 실행) 내려받기 쪽에서 ERROR 를 남기지 않게 부른다
+    assert all(call["missing_ok"] is True for call in reuse_source.calls)
+    data_dir = os.path.join(news_summarizer.pjt_home_path, "data")
+    for call in reuse_source.calls:
+        assert os.path.realpath(call["local_file_path"]) != os.path.realpath(data_dir)
+        assert not os.path.exists(call["local_file_path"])
+    assert _logged(caplog) == [
+        (logging.INFO, "재사용 원본 - 당일(20261224): 2건, 전일(20261223): 3건, 재사용할 수 있는 요약: 2건")]
+
+
+@pytest.mark.parametrize("base_ymd, prev_ymd", [("20270101", "20261231"), ("20260301", "20260228")])
+def test_load_reuse_summaries_previous_day_across_month_and_year(reuse_source, base_ymd, prev_ymd):
+    news_summarizer.load_reuse_summaries(base_ymd)
+
+    assert [call["date_str"] for call in reuse_source.calls] == [base_ymd, prev_ymd]
+
+
+def test_load_reuse_summaries_empty_when_no_files(reuse_source, caplog):
+    """두 일자 모두 파일이 없으면 빈 dict 다. 당일 파일은 하루 첫 실행에 늘 없으므로 WARNING 을 남기지 않는다."""
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    assert news_summarizer.load_reuse_summaries("20261224") == {}
+
+    assert len(reuse_source.calls) == 2
+    assert _warnings(caplog) == []
+    logs = [message for _, message in _logged(caplog)]
+    assert sum("20261224/summarized_news.json 이 없습니다." in message for message in logs) == 1
+    assert sum("20261223/summarized_news.json 이 없습니다." in message for message in logs) == 1
+
+
+@pytest.mark.parametrize("unreadable", UNREADABLE_SOURCES)
+def test_load_reuse_summaries_uses_yesterday_when_today_is_unreadable(reuse_source, caplog, unreadable):
+    """당일 원본을 읽지 못하면 예외 없이 WARNING 하나를 남기고, 전일 원본의 요약을 쓴다."""
+    reuse_source.sources["20261224"] = unreadable
+    reuse_source.sources["20261223"] = [_entry("u-1", "* 전일")]
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    assert news_summarizer.load_reuse_summaries("20261224") == {"u-1": "* 전일"}
+
+    assert len(_warnings(caplog)) == 1
+    assert "20261224/summarized_news.json" in _warnings(caplog)[0]
+    assert not any(os.path.exists(call["local_file_path"]) for call in reuse_source.calls)
+
+
+@pytest.mark.parametrize("unreadable", UNREADABLE_SOURCES)
+def test_load_reuse_summaries_uses_today_when_yesterday_is_unreadable(reuse_source, caplog, unreadable):
+    """전일 원본을 읽지 못해도 당일 원본의 요약은 그대로 쓴다."""
+    reuse_source.sources["20261224"] = [_entry("u-1", "* 당일")]
+    reuse_source.sources["20261223"] = unreadable
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    assert news_summarizer.load_reuse_summaries("20261224") == {"u-1": "* 당일"}
+
+    assert len(_warnings(caplog)) == 1
+    assert "20261223/summarized_news.json" in _warnings(caplog)[0]
+
+
+def test_load_reuse_summaries_ignores_invalid_elements(reuse_source, caplog):
+    """목록에 dict 가 아닌 원소나 재사용할 수 없는 summary 가 섞여 있으면 그 원소만 빠진다."""
+    reuse_source.sources["20261223"] = [
+        "문자열", None, 3, ["u-0", "* a"], _entry("u-1", "* 정상 1"), _entry("u-2", None), _entry("u-3", ["* a"]),
+        {"url": "u-4"}, _entry(None, "* a"), _entry("u-5", "* 정상 2")]
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    assert news_summarizer.load_reuse_summaries("20261224") == {"u-1": "* 정상 1", "u-5": "* 정상 2"}
+    assert _warnings(caplog) == []
+
+
+# --- main(): 당일·전일 요약 재사용 ---
+
+BASE_YMD = "20261223"
+PREV_YMD = "20261222"
+REAL_DOWNLOAD_GCS_TO_LOCAL = news_summarizer.gcs_download_json.download_gcs_to_local  # 대역으로 바꾸기 전의 함수
+
+
+def _saved(output_path):
+    return json.loads(output_path.read_text(encoding="utf-8"))
+
+
+def _set_mixed_run(set_articles, reuse_source, mock_models):
+    """재사용·새 요약·요약 실패·본문 없음·중복이 섞인 실행을 준비하고, 저장되어야 할 결과를 돌려준다."""
+    set_articles("zdnet_semiconductor", [_article("새 기사", "u-new", published_date="2026-12-23"),
+                                         _article("새 기사 중복", "u-new", published_date="2026-12-23")])
+    set_articles("thelec_battery", [_article("재사용 본문 없음", "u-reuse-1", content="", published_date="2026-12-22"),
+                                    _article("본문 없음", "u-empty", content="", published_date="2026-12-23")])
+    set_articles("etnews_it", [_article("재사용", "u-reuse-2", published_date="2026-12-23"),
+                               _article("재사용 중복", "u-reuse-2", published_date="2026-12-23"),
+                               _article("실패", "u-fail", published_date="2026-12-21")])
+    reuse_source.sources[PREV_YMD] = [_entry("u-reuse-1", "* 전일 1\n"), _entry("u-reuse-2", "- 전일 2"),
+                                      _entry("u-gone", "* 이번에 수집되지 않은 기사")]
+    mock_models.generate_content.side_effect = [_ok_response(BULLET_SUMMARY), RuntimeError("boom")]
+    return [
+        _result("재사용", "u-reuse-2", "- 전일 2", date="2026-12-23"),
+        _result("새 기사", "u-new", date="2026-12-23"),
+        _result("재사용 본문 없음", "u-reuse-1", "* 전일 1\n", date="2026-12-22"),
+        _result("실패", "u-fail", "요약 실패: boom", date="2026-12-21"),
+    ]
+
+
+def test_main_summarizes_all_when_no_reuse_source(main_env, reuse_source, mock_models, caplog):
+    """재사용 원본이 두 일자 모두 없으면 전부 새로 요약하고 정상 종료한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1"), _article("기사 2", "u-2")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main(BASE_YMD)
+
+    assert [call["date_str"] for call in reuse_source.calls] == [BASE_YMD, PREV_YMD]
+    assert mock_models.generate_content.call_count == 2
+    assert _saved(output_path) == [_result("기사 2", "u-2"), _result("기사 1", "u-1")]
+    assert _warnings(caplog) == []
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+@pytest.mark.parametrize("unreadable", UNREADABLE_SOURCES)
+def test_main_finishes_when_reuse_sources_are_unreadable(main_env, reuse_source, mock_models, unreadable):
+    """두 일자의 재사용 원본을 모두 읽지 못해도 배치는 멈추지 않고, 전부 새로 요약해 저장·업로드한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    reuse_source.sources = {BASE_YMD: unreadable, PREV_YMD: unreadable}
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main(BASE_YMD)  # SystemExit 이 나면 테스트 실패
+
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사 1", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+def test_main_reuses_yesterday_summary(main_env, reuse_source, mock_models):
+    """전일 파일에 같은 URL 의 정상 요약이 있으면 Gemini 를 부르지 않고, 요약을 글자 그대로 저장한다."""
+    set_articles, output_path, upload = main_env
+    summary = " * 전일 줄1\n* 전일 “줄2” \n"
+    set_articles("zdnet_semiconductor", [_article("이번 제목", "u-1", published_date="2026-12-23")])
+    reuse_source.sources[PREV_YMD] = [_entry("u-1", summary)]
+
+    news_summarizer.main(BASE_YMD)
+
+    mock_models.generate_content.assert_not_called()
+    assert _saved(output_path) == [_result("이번 제목", "u-1", summary, date="2026-12-23")]
+
+
+@pytest.mark.parametrize("old_summary", ["요약 실패: x", REFUSAL_SUMMARY, *BULLET_REFUSAL_SUMMARIES],
+                         ids=["failure", "refusal", "bullet_not_provided", "bullet_content_not_found", "bullet_missing"])
+def test_main_summarizes_again_when_yesterday_summary_is_not_reusable(main_env, reuse_source, mock_models, old_summary):
+    """전일 요약이 실패 문구나 거절 문구(불렛으로 시작하는 것 포함)이면 다시 요약한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("thelec_semiconductor", [_article("기사", "u-1")])
+    reuse_source.sources[PREV_YMD] = [_entry("u-1", old_summary)]
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main(BASE_YMD)
+
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사", "u-1")]
+
+
+def test_main_summarizes_again_when_yesterday_summary_has_lone_surrogate(main_env, reuse_source, mock_models):
+    """
+    전일 요약에 짝 없는 서로게이트 이스케이프가 있으면 json.load 는 읽지만 UTF-8 로 저장할 수 없다.
+    재사용하지 않고 다시 요약해, 배치가 멈추지 않고 저장·업로드한다.
+    """
+    set_articles, output_path, upload = main_env
+    set_articles("thelec_semiconductor", [_article("기사", "u-1")])
+    reuse_source.sources[PREV_YMD] = b'[{"url": "u-1", "summary": "* \\ud83d \\uc694\\uc57d"}]'
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main(BASE_YMD)  # SystemExit 이 나면 테스트 실패
+
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+def test_main_rerun_on_same_day_keeps_result(main_env, reuse_source, mock_models):
+    """같은 날 다시 실행하면 첫 실행의 결과를 당일 원본으로 읽어, Gemini 를 부르지 않고 같은 파일을 만든다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1"), _article("기사 1 중복", "u-1"),
+                                         _article("기사 2", "u-2", published_date="2025-06-27")])
+    set_articles("thelec_semiconductor", [_article("본문 없음", "u-3", content="")])
+    mock_models.generate_content.side_effect = [_ok_response("* 요약 1"), _ok_response("* 요약 2")]
+    news_summarizer.main(BASE_YMD)
+    first_result = output_path.read_bytes()
+    assert mock_models.generate_content.call_count == 2
+
+    reuse_source.sources = {BASE_YMD: first_result, PREV_YMD: [_entry("u-1", "* 전일의 다른 요약")]}
+    output_path.unlink()
+    mock_models.generate_content.reset_mock(side_effect=True)
+    news_summarizer.main(BASE_YMD)
+
+    mock_models.generate_content.assert_not_called()
+    assert output_path.read_bytes() == first_result
+
+
+def test_main_rerun_on_same_day_retries_only_failed_article(main_env, reuse_source, mock_models):
+    """첫 실행에서 요약에 실패한 기사는 같은 날 다시 실행하면 그 기사만 다시 요약하고, 나머지 요약은 그대로 둔다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1"), _article("기사 2", "u-2")])
+    mock_models.generate_content.side_effect = [RuntimeError("boom"), _ok_response("* 요약 2")]
+    news_summarizer.main(BASE_YMD)
+    first_result = output_path.read_bytes()
+    assert _saved(output_path) == [_result("기사 2", "u-2", "* 요약 2"), _result("기사 1", "u-1", "요약 실패: boom")]
+
+    reuse_source.sources = {BASE_YMD: first_result}
+    mock_models.generate_content.reset_mock(side_effect=True)
+    mock_models.generate_content.return_value = _ok_response("* 다시 요약 1")
+    news_summarizer.main(BASE_YMD)
+
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사 2", "u-2", "* 요약 2"), _result("기사 1", "u-1", "* 다시 요약 1")]
+
+
+def test_main_finishes_when_temp_dir_cannot_be_created(main_env, reuse_source, mock_models, mocker, caplog):
+    """임시 폴더를 만들지 못해도(디스크 부족 등) 배치는 재사용 없이 끝까지 간다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    mocker.patch.object(news_summarizer.tempfile, "TemporaryDirectory",
+                        side_effect=OSError(28, "No space left on device"))
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+
+    news_summarizer.main(BASE_YMD)
+
+    assert reuse_source.calls == []
+    assert len(_warnings(caplog)) == 2
+    assert _saved(output_path) == [_result("기사 1", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+# 위 테스트들은 download_gcs_to_local 을 통째로 대역으로 바꾼다. 아래는 진짜 download_gcs_to_local 을 쓰고 그 아래의
+# storage.Client 만 대역으로 바꿔, 두 모듈이 실제로 맞물리는지(인자 이름, 버킷·경로, try 밖에서 나는 예외)를 본다.
+
+@pytest.fixture
+def gcs_client(main_env, mocker):
+    """진짜 download_gcs_to_local 을 되돌리고 storage.Client 생성자를 대역으로 바꾼다. 반환값은 생성자 대역"""
+    mocker.patch.object(news_summarizer.gcs_download_json, "download_gcs_to_local", REAL_DOWNLOAD_GCS_TO_LOCAL)
+    return mocker.patch.object(news_summarizer.gcs_download_json.storage, "Client")
+
+
+def test_main_reuses_summary_through_real_download_function(main_env, gcs_client, mock_models):
+    """당일 파일은 없고 전일 파일만 있을 때, 운영 버킷의 news_data/{일자}/summarized_news.json 을 읽어 재사용한다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    stored = {f"news_data/{PREV_YMD}/summarized_news.json": [_entry("u-1", "* 전일")]}
+    requested = []
+
+    def blob(path):
+        requested.append(path)
+        fake = MagicMock()
+        fake.exists.return_value = path in stored
+        fake.download_to_filename.side_effect = lambda file_path: Path(file_path).write_text(
+            json.dumps(stored[path], ensure_ascii=False), encoding="utf-8")
+        return fake
+
+    gcs_client.return_value.bucket.return_value.blob.side_effect = blob
+
+    news_summarizer.main(BASE_YMD)
+
+    mock_models.generate_content.assert_not_called()
+    assert _saved(output_path) == [_result("기사 1", "u-1", "* 전일")]
+    assert requested == [f"news_data/{ymd}/summarized_news.json" for ymd in (BASE_YMD, PREV_YMD)]
+    assert {call.args for call in gcs_client.return_value.bucket.call_args_list} == {("gcs-private-pjt-data",)}
+
+
+@pytest.mark.parametrize("stage", ["client", "bucket", "exists", "partial_download"])
+def test_main_finishes_when_gcs_fails_inside_real_download_function(main_env, gcs_client, mock_models, stage):
+    """
+    GCS 의 어느 단계에서 실패해도(인증 없음, 버킷, 조회, 일부만 받다 끊김) 배치는 재사용 없이 저장·업로드까지 간다.
+    인증·API 예외는 OSError·RuntimeError 의 하위 클래스가 아니므로 실제 라이브러리의 예외 종류로 확인한다.
+    """
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    mock_models.generate_content.return_value = _ok_response(BULLET_SUMMARY)
+    fake_blob = gcs_client.return_value.bucket.return_value.blob.return_value
+
+    def partial_download(file_path):
+        Path(file_path).write_text(json.dumps([_entry("u-1", "* 받다 만 파일")]), encoding="utf-8")
+        raise requests.exceptions.ChunkedEncodingError("connection broken")
+
+    if stage == "client":
+        gcs_client.side_effect = auth_exceptions.DefaultCredentialsError("no credentials")
+    elif stage == "bucket":
+        gcs_client.return_value.bucket.side_effect = ValueError("bad bucket")
+    elif stage == "exists":
+        fake_blob.exists.side_effect = api_exceptions.Forbidden("no permission")
+    else:
+        fake_blob.download_to_filename.side_effect = partial_download
+
+    news_summarizer.main(BASE_YMD)
+
+    assert gcs_client.call_count == 2  # 당일이 실패해도 전일을 시도한다
+    assert mock_models.generate_content.call_count == 1
+    assert _saved(output_path) == [_result("기사 1", "u-1")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+def test_main_does_not_need_gemini_client_when_all_reused(main_env, reuse_source, monkeypatch, mocker):
+    """모든 기사가 재사용이면 client 가 None 이고 config.json 이 없어도 클라이언트를 만들지 않고 업로드까지 끝난다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("기사 1", "u-1")])
+    set_articles("etnews_it", [_article("기사 2", "u-2")])
+    reuse_source.sources = {BASE_YMD: [_entry("u-1", "* 당일")], PREV_YMD: [_entry("u-2", "* 전일")]}
+    monkeypatch.setattr(news_summarizer, "client", None)
+    spy_get_client = mocker.spy(news_summarizer, "get_gemini_client")
+    assert not (output_path.parent.parent / "config.json").exists()
+
+    news_summarizer.main(BASE_YMD)
+
+    spy_get_client.assert_not_called()
+    assert _saved(output_path) == [_result("기사 2", "u-2", "* 전일"), _result("기사 1", "u-1", "* 당일")]
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+def test_main_mixed_run_keeps_result_contract(main_env, reuse_source, mock_models):
+    """여러 경우가 섞여도 항목 키는 4개, 정렬은 (date, url) 역순이고 결과 파일을 한 번 업로드한다."""
+    set_articles, output_path, upload = main_env
+    expected = _set_mixed_run(set_articles, reuse_source, mock_models)
+
+    news_summarizer.main(BASE_YMD)
+
+    saved = _saved(output_path)
+    assert saved == expected
+    assert all(set(item) == {"title", "date", "url", "summary"} for item in saved)
+    sort_keys = [(item["date"], item["url"]) for item in saved]
+    assert sort_keys == sorted(sort_keys, reverse=True)
+    upload.assert_called_once_with(local_file_path=str(output_path), date_str=BASE_YMD)
+
+
+def test_main_logs_reused_count_in_totals(main_env, reuse_source, mock_models, caplog):
+    """집계 로그에 재사용 건수가 들어가고, 재사용한 기사의 로그는 '요약 되었습니다.' 로 끝나지 않는다."""
+    set_articles, output_path, upload = main_env
+    _set_mixed_run(set_articles, reuse_source, mock_models)
+    caplog.set_level(logging.INFO, logger=news_summarizer.logger.name)
+
+    news_summarizer.main(BASE_YMD)
+
+    assert [entry for entry in _logged(caplog) if entry[1].startswith("뉴스 요약 집계")] == [
+        (logging.INFO,
+         "뉴스 요약 집계 - 읽은 기사: 7건, 중복 URL 제외: 2건, 기존 요약 재사용: 2건, 새로 요약: 1건, "
+         "요약 실패: 1건, 본문 없어 건너뜀: 1건, Gemini 호출: 2회")]
+    assert mock_models.generate_content.call_count == 2
+    assert _done_messages(caplog) == ["새 기사 (u-new) 요약 되었습니다."]
+    assert [message for _, message in _logged(caplog) if "(u-reuse-" in message] == [
+        "재사용 본문 없음 (u-reuse-1) 기존 요약을 재사용합니다.", "재사용 (u-reuse-2) 기존 요약을 재사용합니다."]
+
+
+def test_main_does_not_write_reuse_source_to_result_path(main_env, reuse_source, mock_models):
+    """재사용 원본은 결과 파일 폴더에 받지 않는다. 결과 파일은 요약이 끝날 때까지 그대로이고 마지막에 최종 결과만 쓰인다."""
+    set_articles, output_path, upload = main_env
+    set_articles("zdnet_semiconductor", [_article("새 기사", "u-1"), _article("재사용", "u-2")])
+    reuse_source.sources = {BASE_YMD: [_entry("u-9", "* 당일")], PREV_YMD: [_entry("u-2", "* 전일")]}
+    output_path.write_text("이전 실행의 결과", encoding="utf-8")
+    during_run = []
+
+    def generate_content(**kwargs):
+        during_run.append(output_path.read_text(encoding="utf-8"))
+        return _ok_response(BULLET_SUMMARY)
+
+    mock_models.generate_content.side_effect = generate_content
+
+    news_summarizer.main(BASE_YMD)
+
+    assert len(reuse_source.calls) == 2
+    for call in reuse_source.calls:
+        assert os.path.realpath(call["local_file_path"]) != os.path.realpath(output_path.parent)
+    assert during_run == ["이전 실행의 결과"]
+    assert _saved(output_path) == [_result("재사용", "u-2", "* 전일"), _result("새 기사", "u-1")]
+    assert sorted(path.name for path in output_path.parent.iterdir()) == sorted(
+        [f"{source}_articles.json" for source in NEWS_SOURCES] + ["summarized_news.json"])
+
+
+# --- 계약: 크롤러가 본문을 받지 못했을 때의 반환값은 has_usable_content() 가 False 여야 한다 ---
+
+NO_BODY_HTML = "<html><body><p>No article body here.</p></body></html>"
+EMPTY_THELEC_BODY_HTML = '<html><body><div class="article-content"><img src="photo.jpg"/></div></body></html>'
+
+
+def _http_page(html):
+    """requests.get 대역이 정상 응답(HTML)을 돌려주게 하는 mocker.patch 인자"""
+    response = MagicMock()
+    response.text = html
+    response.raise_for_status.return_value = None
+    return {"return_value": response}
+
+
+def _http_error(error):
+    """requests.get 대역이 예외를 던지게 하는 mocker.patch 인자"""
+    return {"side_effect": error}
+
+
+@pytest.mark.parametrize("crawler_class, http, expected", [
+    (NewsCrawler_ZDNet, _http_error(requests.exceptions.ReadTimeout("read timed out")),
+     "타임아웃으로 기사 내용을 찾을 수 없습니다."),
+    (NewsCrawler_ZDNet, _http_error(requests.exceptions.ConnectionError("connection refused")),
+     "요청 오류로 기사 내용을 찾을 수 없습니다."),
+    (NewsCrawler_ZDNet, _http_page(NO_BODY_HTML), "기사 내용을 찾을 수 없습니다."),
+    (ThelecNewsCrawler, _http_page(NO_BODY_HTML), "기사 내용을 찾을 수 없습니다."),
+    (ThelecNewsCrawler, _http_error(requests.exceptions.ConnectionError("HTTPSConnectionPool(host='www.thelec.kr')")),
+     "네트워크 오류: HTTPSConnectionPool(host='www.thelec.kr')"),
+    (ThelecNewsCrawler, _http_error(AttributeError("'NoneType' object has no attribute 'text'")),
+     "파싱 오류: 'NoneType' object has no attribute 'text'"),
+    (ThelecNewsCrawler, _http_page(EMPTY_THELEC_BODY_HTML), ""),
+    (NewsCrawlerEtnews, _http_error(requests.exceptions.ConnectionError("connection refused")),
+     "Content not found. (request fail!!)"),
+    (NewsCrawlerEtnews, _http_page(NO_BODY_HTML), "Content not found."),
+], ids=["zdnet_timeout", "zdnet_request_error", "zdnet_no_body_area",
+        "thelec_no_body_area", "thelec_request_exception", "thelec_other_exception", "thelec_empty_body",
+        "etnews_request_fail", "etnews_no_body_area"])
+def test_crawler_failure_content_is_not_usable(mocker, crawler_class, http, expected):
+    """크롤러의 실패 문구를 고치면서 CONTENT_FAILURE_TEXTS / CONTENT_FAILURE_PREFIXES 를 맞추지 않으면 여기서 드러난다."""
+    module = crawler_class.__module__
+    mocker.patch(f"{module}.UserAgent").return_value.random = "test-user-agent"
+    mocker.patch(f"{module}.requests.get", **http)
+    mocker.patch("time.sleep")  # ZDNet 재시도 대기
+
+    content = crawler_class(base_url="https://example.com/news/").fetch_article_content("http://fake.url/article")
+
+    assert content == expected  # 의도한 실패 경로를 탔는지 확인
+    assert news_summarizer.has_usable_content(content) is False
