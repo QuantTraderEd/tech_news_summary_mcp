@@ -470,6 +470,7 @@ def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER
 # --- 일일 요약의 품질 게이트 ---
 #
 # main 이 새로 만든 번역·제목·요약을 저장하기 전에 교정·검사하고(tweet_quality_check), 걸린 필드만 상위 모델로 다시 요청한다.
+# 일본어 원문 글은 검사가 잡지 못하는 오류(이름 표기, 뜻)가 많아 첫 요청부터 상위 모델로 한다.
 # 과거 글 보완 도구(tweet_summary_backfill)와 단건 URL CLI 는 게이트를 주지 않으므로 해당하지 않는다.
 
 # 게이트를 켜고 끄는 환경 변수. main 이 불릴 때 읽는다 (build_quality_gate)
@@ -478,15 +479,16 @@ QUALITY_GATE_ON = "on"          # 교정·검사·다시 요청 (변수가 없�
 QUALITY_GATE_CHECK = "check"    # 검사하고 로그·집계만 남긴다. 값은 Gemini 가 돌려준 그대로 두고 다시 요청하지 않는다
 QUALITY_GATE_OFF = "off"
 
-# 걸린 필드를 다시 요청할 때 쓰는 모델. 과거 글 보완의 SUMMARIZE_MODEL·SUMMARIZE_THINKING_LEVEL 과 같은 값이어야 한다
+# 상위 모델: 걸린 필드의 재요청과 일본어 원문 글의 첫 요청에 쓴다.
+# 과거 글 보완의 SUMMARIZE_MODEL·SUMMARIZE_THINKING_LEVEL 과 같은 값이어야 한다
 QUALITY_RETRY_MODEL = "gemini-helium"
 QUALITY_RETRY_THINKING_LEVEL = "MINIMAL"
 QUALITY_RETRY_COOLDOWN_KEY = "quality_retry"    # 상위 모델의 장애가 기본 모델 호출을 막지 않도록 쿨다운을 따로 둔다
-QUALITY_RETRY_CALL_TIME_LIMIT = 60.0            # 다시 요청하는 호출 한 번의 시간 한도(초)
+QUALITY_RETRY_CALL_TIME_LIMIT = 60.0            # 상위 모델 호출 한 번의 시간 한도(초)
 QUALITY_RETRY_MAX_PER_FIELD = 2                 # 필드 하나를 다시 요청하는 최대 횟수 (처음 포함 3번. 과거 글 보완과 같다)
 # 실행 한 번(main 한 번)의 한도. 모델 이상이나 오탐 폭증으로 배치가 길어지지 않게 한다 (평소에는 실행당 2회 미만으로 예상)
-QUALITY_RETRY_MAX_CALLS_PER_RUN = 40            # 다시 요청하는 횟수
-QUALITY_RETRY_TIME_BUDGET = 180.0               # 다시 요청하는 데 쓴 시간의 합계(초)
+QUALITY_RETRY_MAX_CALLS_PER_RUN = 40            # 다시 요청하는 횟수 (일본어 원문 글의 첫 요청은 세지 않는다)
+QUALITY_RETRY_TIME_BUDGET = 180.0               # 상위 모델에 쓴 시간(재요청 + 일본어 원문 글의 첫 요청)의 합계(초)
 
 def _is_usable_answer(answer: str) -> bool:
     """Gemini 의 답이 쓸 수 있는 글인지 (실패 문구와 공백뿐인 답은 아님)"""
@@ -495,13 +497,15 @@ def _is_usable_answer(answer: str) -> bool:
 @dataclass
 class QualityGate:
     """
-    실행 한 번(main 한 번)의 품질 게이트. process_posts 가 글마다 check_post 를 부르고, main 이 끝에 log_summary 를 부른다.
-    다시 요청한 횟수·시간의 한도와 집계는 여러 사용자에 걸쳐 이 객체 하나에 쌓인다.
+    실행 한 번(main 한 번)의 품질 게이트. process_posts 가 새로 만들 필드마다 request_first_answer 를, 글마다 check_post 를 부르고,
+    main 이 끝에 log_summary 를 부른다.
+    상위 모델을 쓴 횟수·시간의 한도와 집계는 여러 사용자에 걸쳐 이 객체 하나에 쌓인다.
     """
     mode: str                              # QUALITY_GATE_ON 또는 QUALITY_GATE_CHECK
     terms: tweet_term_fix.TermList         # 깨진 용어를 고칠 때 쓰는 용어 목록
     retry_calls: int = 0                   # 다시 요청한 횟수
-    retry_seconds: float = 0.0             # 다시 요청하는 데 쓴 시간의 합계(초)
+    first_request_calls: int = 0           # 일본어 원문 글의 첫 요청을 상위 모델로 한 횟수 (횟수 한도에는 넣지 않는다)
+    retry_seconds: float = 0.0             # 상위 모델에 쓴 시간(재요청 + 일본어 원문 글의 첫 요청)의 합계(초)
     limit_warned: bool = False             # 한도를 다 썼다는 로그를 남겼는지 (실행당 한 번)
     # 상위 모델이 실제로 쓴 양 (call_gemini_api 의 usage)
     retry_usage: Counter = field(default_factory=Counter)          # 걸린 필드의 재요청
@@ -509,12 +513,41 @@ class QualityGate:
     # 필드 수: checked, fixed, flagged, retry_passed, unresolved, retry_blocked
     stats: Counter = field(default_factory=Counter)
 
+    def request_first_answer(self, post: dict, name: str, prompt_text: str, stats: Counter, client=None):
+        """
+        일본어 원문 글(가나가 있음)이면 필드의 첫 요청을 상위 모델로 합니다. 프롬프트 끝에 first_request_instructions 를 덧붙입니다.
+        (과거 글 보완의 첫 요청과 같다) 게이트 안에서 난 예외는 ERROR 로그를 남기고 기본 모델에 맡깁니다.
+        :param Counter stats: process_posts 의 통계. 상위 모델로 요청하면 gemini_calls 를 1 더한다
+        :return: 상위 모델의 답. 기본 모델로 요청해야 하면 None (check 모드, 일본어 원문이 아님, 쿨다운 중, 한도를 다 씀,
+                 상위 모델의 답이 실패 문구이거나 공백뿐임)
+        :raises gemini_config.GeminiConfigError: 설정 오류는 그대로 올립니다.
+        """
+        try:
+            source = post["text"]
+            if self.mode != QUALITY_GATE_ON or not tweet_quality_check.has_kana(source) or not self._can_retry():
+                return None
+            instruction = tweet_quality_check.first_request_instructions(source)[name]
+            stats['gemini_calls'] += 1
+            self.first_request_calls += 1
+            logger.info(f"[품질 검사] 일본어 원문이라 첫 요청부터 상위 모델로 요청 ({name}, 이번 실행 첫 요청 {self.first_request_calls}건째): "
+                        f"{post.get('url')}")
+            answer = self._call_retry_model(f"{prompt_text}\n{instruction}", self.first_request_usage, client)
+            if _is_usable_answer(answer):
+                return answer
+            logger.warning(f"[품질 검사] 상위 모델의 첫 요청에서 쓸 수 있는 답을 받지 못해 기본 모델로 요청합니다 ({name}): {post.get('url')}")
+        except gemini_config.GeminiConfigError:
+            raise
+        except Exception as e:
+            logger.error(f"[품질 검사] 오류가 나 기본 모델로 첫 요청을 합니다 ({name}): {post.get('url')} => {type(e).__name__}: {e}",
+                         exc_info=True)
+        return None
+
     def check_post(self, post: dict, prompts: dict, client=None):
         """
         글 한 건에서 이번에 Gemini 로 새로 만든 필드를 교정·검사하고, 걸린 필드만 다시 요청해 post 의 값을 최종 값으로 바꿉니다.
         실패 문구와 빈 답은 보지 않습니다. (지금 값 그대로 저장되고 다음 배치가 다시 요청한다)
         게이트 안에서 난 예외는 배치를 멈추지 않습니다. 그 필드는 Gemini 가 처음 돌려준 값 그대로 두고 ERROR 로그를 남깁니다.
-        :param dict prompts: 이번에 새로 만든 필드 이름 -> 첫 요청의 프롬프트
+        :param dict prompts: 이번에 새로 만든 필드 이름 -> 첫 요청의 프롬프트 (first_request_instructions 를 붙이기 전의 것)
         :raises gemini_config.GeminiConfigError: 다시 요청할 때 난 설정 오류는 그대로 올립니다.
         """
         for name, prompt_text in prompts.items():
@@ -586,9 +619,7 @@ class QualityGate:
             logger.info(f"[품질 검사] 걸림 ({tweet_quality_check.describe_problems({name: problem})}) → 상위 모델로 다시 요청 "
                         f"({attempt}/{QUALITY_RETRY_MAX_PER_FIELD}, 이번 실행 {self.retry_calls}건째): {post.get('url')}")
             retry_instruction = tweet_quality_check.retry_instruction(value, source, problem, name)
-            started_at = time.monotonic()
             answer = self._call_retry_model(f"{prompt_text}\n{first_instruction}\n{retry_instruction}", self.retry_usage, client)
-            self.retry_seconds += time.monotonic() - started_at
             if not _is_usable_answer(answer):
                 break
             value, problem, fixed = self._fix_and_check(post, name, answer)
@@ -614,13 +645,15 @@ class QualityGate:
             logger.warning(f"[품질 검사] 재요청 한도({limit})를 다 써 남은 필드는 다시 요청하지 않습니다.")
         return False
 
-    @staticmethod
-    def _call_retry_model(prompt_text: str, usage: Counter, client) -> str:
-        """상위 모델 호출 한 번. 실패해도 기본 모델의 쿨다운(_gemini_blocked_until)은 건드리지 않습니다."""
+    def _call_retry_model(self, prompt_text: str, usage: Counter, client) -> str:
+        """상위 모델 호출 한 번. 쓴 시간을 더합니다. 실패해도 기본 모델의 쿨다운(_gemini_blocked_until)은 건드리지 않습니다."""
         options = {} if client is None else {"client": client}
-        return call_gemini_api(prompt_text, model=QUALITY_RETRY_MODEL, thinking_level=QUALITY_RETRY_THINKING_LEVEL,
-                               time_limit=QUALITY_RETRY_CALL_TIME_LIMIT, cooldown_key=QUALITY_RETRY_COOLDOWN_KEY,
-                               usage=usage, **options)
+        started_at = time.monotonic()
+        answer = call_gemini_api(prompt_text, model=QUALITY_RETRY_MODEL, thinking_level=QUALITY_RETRY_THINKING_LEVEL,
+                                 time_limit=QUALITY_RETRY_CALL_TIME_LIMIT, cooldown_key=QUALITY_RETRY_COOLDOWN_KEY,
+                                 usage=usage, **options)
+        self.retry_seconds += time.monotonic() - started_at
+        return answer
 
     def log_summary(self):
         """실행 끝의 집계 로그: 필드 수 여섯 줄과 상위 모델 사용 건수 한 줄 (한 건도 쓰지 않았어도 남긴다)"""
@@ -675,7 +708,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                              None 이면 빈 맵으로 시작하므로 이전 누적에서 재사용하는 것은 없지만,
                              같은 호출 안에서 같은 url(같은 원문)이 다시 나오면 앞서 처리한 결과를 재사용한다
     :param Counter stats: 실행 통계를 누적할 Counter
-                          (gemini_calls: Gemini API 호출 횟수, reused_posts: 필요한 필드를 모두 재사용한 게시물 수,
+                          (gemini_calls: Gemini API 호출 횟수. quality_gate 의 재요청은 세지 않는다,
+                           reused_posts: 필요한 필드를 모두 재사용한 게시물 수,
                            partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수,
                            korean_posts: 한국어 원문이라 번역을 생략한 게시물 수)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 실제 Gemini 호출 시점에 get_gemini_client() 로 지연 초기화합니다.
@@ -684,7 +718,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
     :param dict gemini_options: call_gemini_api 에 그대로 넘길 선택 인자 (model, thinking_level). 위와 같은 배치만 쓴다.
                                 None 이면(일일 배치) 기본 모델과 기본 요청 설정을 쓴다
     :param QualityGate quality_gate: 이번에 Gemini 로 새로 만든 필드를 교정·검사하고 걸린 필드만 다시 요청할 게이트. 일일 배치(main)만
-                                     준다. 재사용한 필드는 보지 않는다. None 이면 Gemini 가 돌려준 값을 그대로 쓴다
+                                     준다. 일본어 원문 글은 첫 요청부터 상위 모델로 한다. 재사용한 필드는 보지 않는다.
+                                     None 이면 기본 모델이 돌려준 값을 그대로 쓴다
     :raises ValueError: quality_gate 를 extra_instructions 나 gemini_options 와 함께 줬을 때 (과거 글 보완의 재요청과 겹치지 않도록)
     :raises gemini_config.GeminiConfigError: Gemini 호출이 필요한 게시물 처리 중 client 가 None 이고 설정이 유효하지 않을 때 전파됩니다.
     """
@@ -791,13 +826,18 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 post[field] = reusable_value
                 reused_fields.append(field)
             else:
-                stats['gemini_calls'] += 1
-                if extra_instructions and field in extra_instructions:
-                    prompt_text = f"{prompt_text}\n{extra_instructions[field]}"
-                options = dict(gemini_options or {})
-                if client is not None:
-                    options['client'] = client
-                post[field] = call_gemini_api(prompt_text, **options)
+                answer = None
+                if quality_gate is not None:
+                    answer = quality_gate.request_first_answer(post, field, prompt_text, stats, client)
+                if answer is None:
+                    stats['gemini_calls'] += 1
+                    if extra_instructions and field in extra_instructions:
+                        prompt_text = f"{prompt_text}\n{extra_instructions[field]}"
+                    options = dict(gemini_options or {})
+                    if client is not None:
+                        options['client'] = client
+                    answer = call_gemini_api(prompt_text, **options)
+                post[field] = answer
                 requested_prompts[field] = prompt_text
 
         if quality_gate is not None:
@@ -926,6 +966,7 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
     gcs_mode=False 이면 GCS 에 접근하지 않고 summarized_posts.json 만 로컬에 씁니다.
 
     새로 만든 번역·제목·요약은 저장하기 전에 품질 검사를 하고 걸린 필드만 상위 모델로 다시 요청합니다. (QualityGate)
+    일본어 원문 글은 첫 요청부터 상위 모델로 합니다.
     환경 변수 TWEET_QUALITY_GATE 로 끄거나(off) 관찰만(check) 할 수 있고, 이 함수가 불릴 때마다 읽습니다.
 
     summarized_posts.json 은 이번 실행에서 처리한 게시물만 담는 메일용 산출물이라 gcs_mode 와 관계없이 작업 폴더(data_dir)에만

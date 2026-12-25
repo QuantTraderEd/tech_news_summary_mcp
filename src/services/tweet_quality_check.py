@@ -496,8 +496,9 @@ AS_EARLY_AS_INSTRUCTION = (
 
 def first_request_instructions(source: str) -> dict:
     """
-    (summarize, resummarize) 필드 이름 -> 첫 요청부터 프롬프트에 덧붙일 지시. FIRST_REQUEST_INSTRUCTIONS 에, 원문이 일본어이고
-    그 표현이 있을 때만 DOMESTIC_WORDS_INSTRUCTION·AS_EARLY_AS_INSTRUCTION 을 더한다. (일일 게이트는 다시 요청할 때 덧붙인다)
+    (일일 게이트, summarize, resummarize) 필드 이름 -> 첫 요청부터 프롬프트에 덧붙일 지시. FIRST_REQUEST_INSTRUCTIONS 에, 원문이 일본어이고
+    그 표현이 있을 때만 DOMESTIC_WORDS_INSTRUCTION·AS_EARLY_AS_INSTRUCTION 을 더한다.
+    (일일 게이트는 일본어 원문 글만 첫 요청부터 덧붙이고, 그 밖의 글은 다시 요청할 때 덧붙인다)
     """
     extra = []
     if has_kana(source):
