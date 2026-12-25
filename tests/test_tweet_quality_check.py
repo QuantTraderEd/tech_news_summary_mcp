@@ -151,6 +151,7 @@ ENGLISH_PREFACES = [
     "Here is the translation into Korean:",
     "Here is the translation of the text into Korean:",
     "Here is the natural Korean translation of the text:",
+    "Here's the Korean translation:",
 ]
 
 
@@ -160,6 +161,11 @@ def test_strip_translation_preface_removes_only_the_preface(preface, separator):
     """P-1·P-2: 첫 줄과 빈 줄·구분선을 지우고 본문은 그대로 둔다. 본문 안의 구분선과 끝의 공백도 그대로다"""
     for body in (PREFACE_BODY, f"{PREFACE_BODY}\n\n---\n\n이어지는 본문 \n"):
         assert qc.strip_translation_preface(preface + separator + body) == (body, True)
+
+
+def test_strip_translation_preface_ignores_blank_before_preface():
+    """P-1: 머리말 앞에 공백·빈 줄이 있어도 지운다"""
+    assert qc.strip_translation_preface(f"\n 다음은 한국어 번역입니다:\n\n---\n{PREFACE_BODY}") == (PREFACE_BODY, True)
 
 
 @pytest.mark.parametrize("ending", ["\n---", "\n\n---\n", " \n---  \n\n"])
