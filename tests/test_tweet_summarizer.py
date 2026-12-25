@@ -4,8 +4,10 @@ import site
 import subprocess
 import sys
 import json
+import random
 import threading
 import time
+from collections import Counter
 from unittest.mock import MagicMock
 
 import httpx2
@@ -19,7 +21,10 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
+from src.services import tweet_quality_check
 from src.services import tweet_summarizer
+from src.services import tweet_summary_backfill
+from src.services import tweet_term_fix
 from src.services.gemini_config import GeminiConfigError
 
 BASE_YMD = "20250628"
@@ -133,6 +138,12 @@ def _ok_response(text):
     return types.GenerateContentResponse(candidates=[types.Candidate(
         content=types.Content(role="model", parts=[types.Part(text=text)]),
         finish_reason=types.FinishReason.STOP)])
+
+
+@pytest.fixture(autouse=True)
+def _reset_keyed_cooldowns(mocker):
+    """cooldown_key 별 쿨다운을 비우고 시작해, 테스트가 끝나면 되돌린다 (모듈 전역이라 다음 테스트로 새지 않게)."""
+    mocker.patch.dict(tweet_summarizer._gemini_blocked_until_by_key, clear=True)
 
 
 @pytest.fixture
@@ -550,6 +561,281 @@ def test_call_gemini_api_handles_httpx_backend_errors(gemini):
     assert tweet_summarizer._gemini_blocked_until == fake_time.now + tweet_summarizer.GEMINI_COOLDOWN
 
 
+# --- call_gemini_api: 호출별 시간 한도(time_limit) / 쿨다운 구분(cooldown_key) / 사용 건수(usage) ---
+
+KEY = "quality_retry"
+SKIP_LOG = ("WARNING", "Gemini API 를 당분간 쓸 수 없는 상태라 호출을 건너뜁니다.")
+KEY_SKIP_LOG = ("WARNING", f"Gemini API 를 당분간 쓸 수 없는 상태라 '{KEY}' 용 호출을 건너뜁니다.")
+BLOCK_LOG_TAIL = " -> 이후 600초 동안 Gemini API 호출을 건너뜁니다."
+KEY_BLOCK_LOG_TAIL = f" -> 이후 600초 동안 '{KEY}' 용 Gemini API 호출만 건너뜁니다."
+
+
+def _empty_response():
+    """안전 필터로 내용이 빈 응답 (response.text 가 None)"""
+    return types.GenerateContentResponse(candidates=[types.Candidate(finish_reason=types.FinishReason.SAFETY)])
+
+
+def _logs(caplog):
+    return [(record.levelname, record.getMessage()) for record in caplog.records]
+
+
+def _retry_log(name, delay, attempt):
+    return "WARNING", f"Gemini API {name}. {delay:.1f}초 대기 후 재시도합니다. (시도 {attempt}/4)"
+
+
+@pytest.mark.parametrize("with_usage", [False, True], ids=["no_new_args", "usage_only"])
+@pytest.mark.parametrize("side_effect, expected_text, expected_timeouts, expected_logs, expect_cooldown", [
+    ([_ok_response("번역 결과")], "번역 결과", [170.0], [], False),
+    ([_quota_error(), _overloaded_error(), _ok_response("번역 결과")], "번역 결과", [170.0, 160.0, 140.0],
+     [_retry_log("429", 10, 1), _retry_log("503", 20, 2)], False),
+    ([httpx2.ConnectError("refused")] * 4, tweet_summarizer.API_ERROR_TEXT, [170.0, 160.0, 140.0, 100.0],
+     [_retry_log("ConnectError", 10, 1), _retry_log("ConnectError", 20, 2), _retry_log("ConnectError", 40, 3),
+      ("ERROR", "Gemini API 오류로 포기합니다 (4회 시도 후에도 해결되지 않음): ConnectError: refused" + BLOCK_LOG_TAIL)], True),
+    ([_quota_error(retry_delay_seconds=60)] * 3, tweet_summarizer.API_ERROR_TEXT, [170.0, 109.0, 48.0],
+     [_retry_log("429", 61, 1), _retry_log("429", 61, 2),
+      ("ERROR", f"Gemini API 오류로 포기합니다 (호출당 시간 한도(170초) 안에 재시도할 수 없음): "
+                f"{_quota_error(retry_delay_seconds=60)}" + BLOCK_LOG_TAIL)], True),
+    ([httpx2.ReadTimeout("timed out")], tweet_summarizer.API_ERROR_TEXT, [170.0],
+     [("ERROR", "Gemini API 가 시간 한도 안에 응답하지 않았습니다: timed out" + BLOCK_LOG_TAIL)], True),
+    ([_empty_response()], tweet_summarizer.API_ERROR_TEXT, [170.0],
+     [("ERROR", f"Gemini API 응답에 텍스트가 없습니다: block_reason=None, finish_reason={types.FinishReason.SAFETY}")], False),
+    ([_api_error(400, "INVALID_ARGUMENT", "bad request")], tweet_summarizer.API_ERROR_TEXT, [170.0],
+     [("ERROR", f"Gemini API 호출 중 예기치 않은 오류 발생: {_api_error(400, 'INVALID_ARGUMENT', 'bad request')}")], False),
+], ids=["success", "retry_then_success", "max_attempts", "over_time_limit", "timeout", "no_text", "bad_request"])
+def test_call_gemini_api_without_new_arguments_is_unchanged(gemini, caplog, side_effect, expected_text, expected_timeouts,
+                                                            expected_logs, expect_cooldown, with_usage):
+    """C-1: 새 인자를 주지 않으면 결과·로그·시간 한도(170초)·전역 쿨다운이 그대로다. usage 만 줄 때도 같다(C-5)."""
+    mock_models, fake_time = gemini
+    caplog.set_level("INFO")
+    mock_models.generate_content.side_effect = side_effect
+    options = {"usage": Counter()} if with_usage else {}
+
+    assert tweet_summarizer.call_gemini_api("prompt", **options) == expected_text
+    assert _timeouts(mock_models) == expected_timeouts
+    assert _logs(caplog) == expected_logs
+    assert tweet_summarizer._gemini_blocked_until == (
+        fake_time.now + tweet_summarizer.GEMINI_COOLDOWN if expect_cooldown else 0.0)
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+    # 쿨다운이 걸렸으면 다음 호출은 요청 없이 건너뛴다
+    if expect_cooldown:
+        caplog.clear()
+        assert tweet_summarizer.call_gemini_api("next prompt", **options) == tweet_summarizer.API_ERROR_TEXT
+        assert mock_models.generate_content.call_count == len(expected_timeouts)
+        assert _logs(caplog) == [SKIP_LOG]
+
+
+def test_call_gemini_api_time_limit_sets_timeout_and_retry_plan(gemini, caplog):
+    """C-2: time_limit=60 이면 응답 대기 시간도 재시도 계획도 60초 기준이다. 170초라면 할 세 번째 대기(40초)를 하지 않는다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = _overloaded_error()
+    started_at = fake_time.now
+
+    assert tweet_summarizer.call_gemini_api("prompt", time_limit=60) == tweet_summarizer.API_ERROR_TEXT
+    assert _timeouts(mock_models) == [60.0, 50.0, 30.0]
+    assert fake_time.sleeps == [10.0, 20.0]
+    assert fake_time.now - started_at <= 60
+    assert _logs(caplog)[-1] == (
+        "ERROR", f"Gemini API 오류로 포기합니다 (호출당 시간 한도(60초) 안에 재시도할 수 없음): {_overloaded_error()}" + BLOCK_LOG_TAIL)
+    # 이름(cooldown_key)을 주지 않았으므로 전역 쿨다운이 걸린다
+    assert tweet_summarizer._gemini_blocked_until == fake_time.now + tweet_summarizer.GEMINI_COOLDOWN
+
+    # 한도는 그 호출에만 적용된다
+    fake_time.now += tweet_summarizer.GEMINI_COOLDOWN
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = [_ok_response("번역 결과")]
+    assert tweet_summarizer.call_gemini_api("prompt") == "번역 결과"
+    assert _timeouts(mock_models) == [170.0]
+
+
+@pytest.mark.parametrize("elapsed, expect_retry", [
+    (40.0, True),     # 40 + 대기 10 + 최소 시도 시간 10 == 60: 한도 안이므로 재시도
+    (40.001, False),  # 한도를 넘으므로 포기
+])
+def test_call_gemini_api_retry_boundary_against_given_time_limit(gemini, elapsed, expect_retry):
+    """C-2: 재시도할지 정하는 경계도 time_limit 기준이다."""
+    mock_models, fake_time = gemini
+    started_at = fake_time.now
+
+    def slow_then_ok(model, contents, config):
+        if mock_models.generate_content.call_count == 1:
+            fake_time.now = started_at + elapsed
+            raise _overloaded_error()
+        return _ok_response("번역 결과")
+
+    mock_models.generate_content.side_effect = slow_then_ok
+
+    result = tweet_summarizer.call_gemini_api("prompt", time_limit=60)
+
+    if expect_retry:
+        assert result == "번역 결과"
+        assert _timeouts(mock_models) == [60.0, 10.0]
+    else:
+        assert result == tweet_summarizer.API_ERROR_TEXT
+        assert _timeouts(mock_models) == [60.0]
+
+
+@pytest.mark.parametrize("failure, options, expected_requests, reason", [
+    (_quota_error(), {}, 4, f"Gemini API 오류로 포기합니다 (4회 시도 후에도 해결되지 않음): {_quota_error()}"),
+    (_quota_error(retry_delay_seconds=3600), {}, 1,
+     f"Gemini API 오류로 포기합니다 (서버 권장 대기 시간(3600초)이 너무 김): {_quota_error(retry_delay_seconds=3600)}"),
+    (httpx2.ConnectError("refused"), {"time_limit": 60}, 3,
+     "Gemini API 오류로 포기합니다 (호출당 시간 한도(60초) 안에 재시도할 수 없음): ConnectError: refused"),
+    (httpx2.ReadTimeout("timed out"), {}, 1, "Gemini API 가 시간 한도 안에 응답하지 않았습니다: timed out"),
+    (_api_error(504, "DEADLINE_EXCEEDED", "Deadline expired"), {}, 1,
+     f"Gemini API 가 시간 한도 안에 응답하지 않았습니다: {_api_error(504, 'DEADLINE_EXCEEDED', 'Deadline expired')}"),
+    (_quota_error(), {"time_limit": 0.0005}, 0, "Gemini API 호출당 시간 한도(0초)를 모두 썼습니다"),
+], ids=["max_attempts", "server_delay_too_long", "over_time_limit", "client_timeout", "server_504", "no_time_left"])
+def test_call_gemini_api_keyed_failure_does_not_block_default_calls(gemini, caplog, failure, options, expected_requests,
+                                                                    reason):
+    """C-3: cooldown_key 를 준 호출이 포기하거나 시간을 넘겨도 전역 쿨다운은 그대로이고, 다음 기본 호출은 API 를 부른다."""
+    mock_models, fake_time = gemini
+    tweet_summarizer._gemini_blocked_until = 500.0  # 이미 지난 쿨다운 (지금은 1000.0). 값이 바뀌지 않는지 본다
+    mock_models.generate_content.side_effect = failure
+
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY, **options) == tweet_summarizer.API_ERROR_TEXT
+    assert mock_models.generate_content.call_count == expected_requests
+    assert tweet_summarizer._gemini_blocked_until == 500.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {KEY: fake_time.now + tweet_summarizer.GEMINI_COOLDOWN}
+    assert _logs(caplog)[-1] == ("ERROR", reason + KEY_BLOCK_LOG_TAIL)
+
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = [_ok_response("번역 결과")]
+    assert tweet_summarizer.call_gemini_api("next prompt") == "번역 결과"
+    mock_models.generate_content.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [_empty_response(), _api_error(400, "INVALID_ARGUMENT", "bad request")],
+                         ids=["no_text", "bad_request"])
+def test_call_gemini_api_keyed_failure_without_giving_up_sets_no_cooldown(gemini, failure):
+    """C-3: 지금도 쿨다운을 걸지 않는 실패(글이 없는 응답, 그 밖의 오류)는 cooldown_key 를 줘도 쿨다운을 걸지 않는다."""
+    mock_models, _ = gemini
+    mock_models.generate_content.side_effect = [failure]
+
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+
+def test_call_gemini_api_global_cooldown_also_skips_keyed_calls(gemini, caplog):
+    """C-4: 전역 쿨다운 중에는 cooldown_key 를 준 호출도 API 를 부르지 않는다. 전역 쿨다운이 끝나면 다시 부른다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = httpx2.ReadTimeout("timed out")
+    assert tweet_summarizer.call_gemini_api("prompt") == tweet_summarizer.API_ERROR_TEXT
+    blocked_until = tweet_summarizer._gemini_blocked_until
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = [_ok_response("번역 결과")]
+    caplog.clear()
+
+    fake_time.now = blocked_until - 0.001
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    mock_models.generate_content.assert_not_called()
+    assert _logs(caplog) == [SKIP_LOG]
+    assert tweet_summarizer._gemini_blocked_until == blocked_until
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+    fake_time.now = blocked_until
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == "번역 결과"
+
+
+def test_call_gemini_api_keyed_cooldown_skips_only_the_same_key(gemini, caplog):
+    """C-4: 키 쿨다운(600초) 중에는 같은 키의 호출만 건너뛴다. 기본 호출과 다른 키의 호출은 API 를 부른다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = httpx2.ReadTimeout("timed out")
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    blocked_until = fake_time.now + tweet_summarizer.GEMINI_COOLDOWN
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = lambda model, contents, config: _ok_response(f"{contents} 결과")
+    caplog.clear()
+
+    fake_time.now = blocked_until - 0.001
+    assert tweet_summarizer.call_gemini_api("같은 키", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    mock_models.generate_content.assert_not_called()
+    assert _logs(caplog) == [KEY_SKIP_LOG]
+    assert tweet_summarizer.call_gemini_api("기본") == "기본 결과"
+    assert tweet_summarizer.call_gemini_api("다른 키", cooldown_key="other") == "다른 키 결과"
+    # 건너뛴 호출이 쿨다운을 늘리지 않는다
+    assert tweet_summarizer._gemini_blocked_until_by_key == {KEY: blocked_until}
+
+    fake_time.now = blocked_until
+    assert tweet_summarizer.call_gemini_api("같은 키", cooldown_key=KEY) == "같은 키 결과"
+
+
+@pytest.mark.parametrize("side_effect, options, expected", [
+    ([_ok_response("번역 결과")], {}, Counter(calls=1, requests=1, succeeded=1)),
+    ([_quota_error(), _ok_response("번역 결과")], {}, Counter(calls=1, requests=2, succeeded=1)),
+    ([_overloaded_error(), httpx2.ConnectError("refused"), _ok_response("번역 결과")], {},
+     Counter(calls=1, requests=3, succeeded=1)),
+    ([_quota_error()] * 4, {}, Counter(calls=1, requests=4)),
+    ([httpx2.ReadTimeout("timed out")], {}, Counter(calls=1, requests=1)),
+    ([_empty_response()], {}, Counter(calls=1, requests=1)),
+    ([_api_error(400, "INVALID_ARGUMENT", "bad request")], {}, Counter(calls=1, requests=1)),
+    ([], {"time_limit": 0.0005}, Counter()),
+], ids=["success", "429_then_success", "503_connect_error_then_success", "max_attempts", "timeout", "no_text",
+        "bad_request", "no_time_left"])
+def test_call_gemini_api_usage_counts_what_was_sent(gemini, side_effect, options, expected):
+    """C-5: usage 에 호출 1건·보낸 요청 수·글이 돌아왔는지를 더한다. 시간이 없어 요청을 보내지 않은 호출은 세지 않는다."""
+    mock_models, _ = gemini
+    mock_models.generate_content.side_effect = side_effect
+    usage = Counter()
+
+    result = tweet_summarizer.call_gemini_api("prompt", usage=usage, **options)
+
+    assert usage == expected
+    assert usage["requests"] == mock_models.generate_content.call_count
+    assert usage["succeeded"] == (result != tweet_summarizer.API_ERROR_TEXT)
+
+
+@pytest.mark.parametrize("answer", ["", " \n\t", "\u3000"], ids=["empty", "blank", "full_width_space"])
+def test_call_gemini_api_usage_does_not_count_blank_answer_as_success(gemini, caplog, answer):
+    """C-5: 빈 답이나 공백뿐인 답은 성공으로 세지 않는다. 답은 그대로 돌려주고 쿨다운도 로그도 없다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = [_ok_response(answer)]
+    usage = Counter()
+
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY, usage=usage) == answer
+    assert usage == Counter(calls=1, requests=1)
+    assert mock_models.generate_content.call_count == 1 and fake_time.sleeps == []
+    assert tweet_summarizer._gemini_blocked_until == 0.0 and tweet_summarizer._gemini_blocked_until_by_key == {}
+    assert _logs(caplog) == []
+
+
+def test_call_gemini_api_usage_adds_up_and_skips_calls_without_request(gemini):
+    """C-5: 같은 usage 를 여러 호출에 주면 더해지고, 쿨다운(전역·키)으로 건너뛴 호출은 더하지 않는다."""
+    mock_models, fake_time = gemini
+    usage = Counter()
+
+    def call(*side_effect, **options):
+        mock_models.generate_content.side_effect = side_effect
+        return tweet_summarizer.call_gemini_api("prompt", usage=usage, **options)
+
+    call(_quota_error(), _ok_response("번역 결과"))
+    call(httpx2.ReadTimeout("timed out"), cooldown_key=KEY)
+    assert usage == Counter(calls=2, requests=3, succeeded=1)
+
+    assert call(_ok_response("번역 결과"), cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT  # 키 쿨다운
+    assert usage == Counter(calls=2, requests=3, succeeded=1)
+
+    call(httpx2.ReadTimeout("timed out"))
+    assert usage == Counter(calls=3, requests=4, succeeded=1)
+    assert call(_ok_response("번역 결과")) == tweet_summarizer.API_ERROR_TEXT                    # 전역 쿨다운
+    assert call(_ok_response("번역 결과"), cooldown_key="other") == tweet_summarizer.API_ERROR_TEXT
+    assert usage == Counter(calls=3, requests=4, succeeded=1)
+
+
+def test_call_gemini_api_config_error_is_not_counted_or_blocked(gemini, mocker):
+    """C-5: 설정 오류(GeminiConfigError)는 새 인자를 줘도 그대로 올라가고, 세지도 쿨다운을 걸지도 않는다."""
+    mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=GeminiConfigError("키 없음"))
+    usage = Counter()
+
+    with pytest.raises(GeminiConfigError):
+        tweet_summarizer.call_gemini_api("prompt", time_limit=60, cooldown_key=KEY, usage=usage)
+
+    assert usage == Counter() and not usage
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+
 # --- call_gemini_api: 실제 SDK 경로 테스트 (가짜 HTTP 전송 계층) ---
 #
 # 위 테스트들은 tweet_summarizer.client 를 통째로 대역으로 바꾸므로, SDK 가 실제로 어떤 예외를 올리고
@@ -877,6 +1163,18 @@ def test_sdk_timeout_header_and_transport_timeout_follow_remaining_time(sdk_gemi
         assert set(request.extensions["timeout"].values()) == {request.extensions["timeout"]["read"]}
 
 
+def test_sdk_time_limit_reaches_transport_and_usage_matches_http_requests(sdk_gemini):
+    """C-2·C-5: time_limit 이 전송 계층의 timeout 과 X-Server-Timeout 헤더까지 전달되고, usage 의 요청 수가 HTTP 요청 수와 같다."""
+    server, fake_time, sdk_sleep = sdk_gemini
+    server.respond(_http(503, OVERLOADED_BODY), _http(200, _ok_body("번역 결과")))
+    usage = Counter()
+
+    assert tweet_summarizer.call_gemini_api("prompt", time_limit=60, usage=usage) == "번역 결과"
+    assert server.read_timeouts == [60.0, 50.0]
+    assert server.server_timeout_headers == ["60", "50"]
+    assert usage == Counter(calls=1, requests=len(server.requests), succeeded=1)
+
+
 def test_sdk_timeout_is_rounded_down_to_milliseconds(sdk_gemini, mocker):
     """남은 시간을 밀리초로 내림해 넘긴다: 1.9999초 -> 1999ms -> 전송 계층 1.999초, 헤더 2초"""
     server, fake_time, sdk_sleep = sdk_gemini
@@ -1024,7 +1322,6 @@ def test_sdk_api_key_not_in_logs_or_result(sdk_gemini, caplog, failure):
 #   - GCS 는 업로드 시점의 로컬 파일 내용을 (날짜, 파일명) 키로 보관하는 메모리 기반 가짜로 대체한다.
 #     (로컬 data/summarized_posts_agg.json 은 계속 덮어써지므로 업로드 시점의 내용을 잡아야 한다)
 # ---------------------------------------------------------------------------
-from collections import Counter  # noqa: E402
 
 API_ERR = tweet_summarizer.API_ERROR_TEXT
 
@@ -3380,3 +3677,1424 @@ def test_load_api_key_from_config_raises_gemini_config_error(tmp_path, monkeypat
 
     with pytest.raises(GeminiConfigError):
         tweet_summarizer.load_api_key_from_config()
+
+
+# ---------------------------------------------------------------------------
+# 일일 품질 게이트 (QualityGate, build_quality_gate)
+#   - 실제 process_posts·call_gemini_api·검사 함수를 쓰고 Gemini 클라이언트와 시계만 가짜로 바꾼다.
+#   - 원문과 값은 2026-12-11 ~ 12-22 에 저장된 글에서 가져왔다. (걸린 낱말은 실제로 저장된 것이고, 다시 요청한 답은 지어낸 것)
+#   - tests/conftest.py 가 TWEET_QUALITY_GATE=off 를 기본으로 걸므로, main 을 부르는 테스트는 값을 따로 정한다.
+# ---------------------------------------------------------------------------
+
+BASE_MODEL, UPPER_MODEL = "gemini-3.5-flash-lite", "gemini-helium"
+MODEL_USAGE_LOG = "[상위 모델 사용] gemini-helium/MINIMAL - "
+
+# 짧은 글(번역만). 번역에 다른 문자가 섞임
+GOLD = "TEXAS  NOW OWNS GOLD IN ITS OWN NAME FOR THE FIRST TIME IN MODERN HISTORY: 334 BARS, ~$500 MILLION, PAID FOR WITH ITS RAINY DAY FUND"
+GOLD_BAD = "텍sa스주는 현대 역사상 처음으로 자국 명의의 금을 보유하게 되었습니다. 비상금으로 매입한 334개의 금괴는 약 5억 달러어치에 달합니다."
+GOLD_GOOD = "텍사스주가 현대 역사상 처음으로 주 명의의 금을 보유하게 되었습니다. 비상금으로 산 334개의 금괴는 약 5억 달러어치입니다."
+# 짧은 글. 같은 곳이 두 검사(섞인 문자, 인용 안의 일본어)에 걸려 걸린 곳이 2개
+IBM = '$IBM\n CEO: "IT IS TIME TO BE WORRIED ABOUT CYBERSECURITY"'
+IBM_BAD_2 = 'IBM CEO: "이제 사이バー 보안을 걱정해야 할 때입니다"'
+IBM_BAD_1 = 'IBM CEO: "이제 사이버 보안을 걱정해야 할 때입니da"'
+IBM_ENGLISH = "IT IS TIME TO BE WORRIED ABOUT CYBERSECURITY"
+# 짧은 글. 번역에서 끝 줄의 링크가 빠짐 (자동 교정으로 되살아난다)
+MRAM = ("Avalanche Technology shows off a 2Gb MRAM built with 22nm CMOS from UMC. Reliability is excellent, but the chip is really big! \n"
+        "iedm26.mapyourshow.com/8_0/sessions/s\n…")
+MRAM_NO_LINK = "어벌란치 테크놀로지가 UMC의 22나노 CMOS로 제작한 2Gb MRAM을 공개했는데, 신뢰성은 뛰어나지만 칩 크기가 정말 크네요!"
+MRAM_FIXED = f"{MRAM_NO_LINK}\niedm26.mapyourshow.com/8_0/sessions/s\n…"
+# 긴 글(번역·제목·요약). 번역에만 다른 문자가 섞임
+GTE = ("GTE has launched Edge, an AI agent for financial research and trading.\n\nIt can analyze market data, track trader positioning, "
+       "send market alerts and build custom dashboards from a single prompt.\n\nIt can also execute trades when user-approved conditions are met.")
+GTE_BAD = ("GTE는 금융 리서치 및 트레이딩을 위한 인공지능(AI) 에이전트인 '엣지(Edge)'를 출시했습니다.\n\n이 에이전트는 단 하나의 프롬프트로 "
+           "시장 데이터를 분석하고, 트레이ダー의 포지션을 추적할 수 있습니다.")
+GTE_GOOD = GTE_BAD.replace("트레이ダー의", "트레이더의")
+GTE_TITLE = "GTE, 금융 연구 및 거래를 위한 AI 에이전트 '엣지' 출시"
+GTE_SUMMARY = "* GTE가 금융 조사와 트레이딩을 위한 AI 에이전트 '엣지(Edge)'를 출시했습니다.\n* 직접 거래를 실행할 수도 있습니다."
+# 긴 글. 번역에 머리말과 끝의 구분선이 붙고 제목에 다른 문자가 섞임
+RAMP = ("Ramp has RAISED $3 Billion at a $78 Billion valuation in a Coatue-led round.\n\nThat’s up 30% from $60B in October & 77% from "
+        "$44B in June.\n\nThe corporate card startup’s annualized revenue topped $2.5B, up from $2B in October. It expects to serve 100,000 "
+        "businesses by year-end.")
+RAMP_BODY = "램프(Ramp)가 코투(Coatue)가 주도한 투자 유치를 통해 780억 달러의 기업 가치로 30억 달러를 조달했습니다."
+RAMP_PREFACED = f"다음은 번역본입니다:\n\n---\n{RAMP_BODY}\n---"
+RAMP_TITLE_BAD = "램p, 780억 달러 가치로 30억 달러 투자 유치"
+RAMP_TITLE_GOOD = "램프, 780억 달러 가치로 30억 달러 투자 유치"
+RAMP_SUMMARY = "* 램프가 780억 달러의 기업 가치로 30억 달러를 조달했습니다."
+# 일본어 원문의 긴 글. 제목은 통화만 틀려 교정으로 통과하고, 요약은 통화를 고쳐도 한자가 남아 걸린다
+SIA = ("【10月の世界半導体販売、2.5倍の29兆円　AI需要で36カ月連続プラス】\n\n米国半導体工業会（SIA）が発表した10月の世界半導体販売額は、"
+       "前年同月比2.5倍の1826億9千万ドル（約29兆5000億円）だった。36カ月連続のプラスで、2倍以上の増加は6カ月連続。米国を中心に人工知能（AI）"
+       "向けの需要が高水準で推移している。\n\n主要な半導体メーカーで構成する世界半導体市場統計（WSTS）がとりまとめ、SIAが発表した。"
+       "前月比でも5.9%増と、20カ月連続のプラスだった。\n\n「米州」の販売額が724億1千万ドルと前年同月比で3.1倍となった。")
+SIA_TITLE_WON = "AI 수요에 힘입어 10월 세계 반도체 판매액 29조 원 기록, 36개월 연속 증가"
+SIA_TITLE_YEN = "AI 수요에 힘입어 10월 세계 반도체 판매액 29조 엔 기록, 36개월 연속 증가"
+SIA_SUMMARY_WON = "* 10월 전 세계 반도체 매출이 29조 5천억 원을 기록했습니다.\n* 미州 지역의 판매액이 3.1배 급증했습니다."
+SIA_SUMMARY_YEN = "* 10월 전 세계 반도체 매출이 29조 5천억 엔을 기록했습니다.\n* 미州 지역의 판매액이 3.1배 급증했습니다."
+# 한국어 원문의 긴 글 (번역은 비워 두고 제목·요약만 만든다)
+ALPHABET_KO = ("JP모건, 알파벳(\n$GOOGL\n) 2027년 탑픽, 투자의견 비중확대(Overweight), 목표주가 375달러\n\n투자자들에게 보낸 리서치 노트에서 "
+               "제미나이 에이전트(Gemini Agent) 출시를 계기로 구글이 2027년을 앞두고 강력한 제품 모멘텀을 확보하고 있다고 평가했습니다.\n\n"
+               "JP모건은 이번 출시가 “제미나이를 단순한 챗봇에서 지속적으로 작동하며 업무를 수행하는 AI 에이전트로 전환하는, 시장이 오랫동안 "
+               "기다려온 업데이트”라고 평가했습니다.")
+
+T, TITLE, SUMMARY = "translated_text", "title", "summary"
+PASSING = {T: "검사를 통과하는 번역입니다.", TITLE: "검사를 통과하는 제목", SUMMARY: "* 검사를 통과하는 요약입니다."}
+
+
+class GateGemini:
+    """
+    가짜 Gemini 클라이언트 (client.models.generate_content). 받은 요청을 기록하고 정해 둔 답을 돌려준다.
+      - base[(원문, 필드)]: 기본 모델의 답 / upper[(원문, 필드)]: 상위 모델의 답 목록 (차례로). 없으면 PASSING
+      - 답이 예외면 올리고, None 이면 글이 없는 응답을 돌려준다.
+      - seconds[모델]: 요청 한 번에 흐르는 시간(초)
+    """
+
+    def __init__(self, fake_time):
+        self.models = self
+        self.fake_time = fake_time
+        self.base, self.upper, self.seconds = {}, {}, {}
+        self.requests = []      # {"model", "field", "source", "prompt", "config"}
+
+    def generate_content(self, model, contents, config):
+        name, source = _kind_and_text(contents)
+        self.requests.append({"model": model, "field": name, "source": source, "prompt": contents, "config": config})
+        self.fake_time.now += self.seconds.get(model, 0)
+        if model == BASE_MODEL:
+            answer = self.base.get((source, name), PASSING[name])
+        else:
+            assert model == UPPER_MODEL
+            answers = self.upper.get((source, name))
+            answer = answers.pop(0) if answers else PASSING[name]
+        if isinstance(answer, Exception):
+            raise answer
+        return _empty_response() if answer is None else _ok_response(answer)
+
+    def sent(self, model):
+        """그 모델이 받은 요청의 (원문, 필드) 목록"""
+        return [(request["source"], request["field"]) for request in self.requests if request["model"] == model]
+
+
+class GateEnv:
+    def __init__(self, data_dir, gcs, gemini, fake_time, caplog):
+        self.data_dir, self.gcs, self.gemini, self.time, self.caplog = data_dir, gcs, gemini, fake_time, caplog
+        self.reuse, self.stats = {}, Counter()
+
+    def write_user(self, user, *posts):
+        (self.data_dir / f"{user}_posts.json").write_text(json.dumps({"data": list(posts)}, ensure_ascii=False), encoding='utf-8')
+
+    def process(self, gate, *posts):
+        """process_posts 를 직접 부른다. gate 가 None 이면 인자를 주지 않는다"""
+        self.write_user("x", *posts)
+        out, options = [], {} if gate is None else {"quality_gate": gate}
+        tweet_summarizer.process_posts(str(self.data_dir / "x_posts.json"), out, self.reuse, self.stats, **options)
+        return out
+
+    def main(self, *users, **options):
+        tweet_summarizer.main(BASE_YMD, tweet_usernames=list(users), **options)
+        return json.loads((self.data_dir / "summarized_posts.json").read_text(encoding="utf-8"))
+
+    def logs(self, text):
+        return [log for log in _logs(self.caplog) if text in log[1]]
+
+
+@pytest.fixture
+def gate_env(tmp_path, mocker, caplog):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    fake_time = FakeTime()
+    gemini, gcs = GateGemini(fake_time), FakeGcs()
+    gcs.patch(mocker)
+    mocker.patch.object(tweet_summarizer, 'pjt_home_path', str(tmp_path))
+    mocker.patch.object(tweet_summarizer, 'time', fake_time)
+    mocker.patch.object(tweet_summarizer, '_gemini_blocked_until', 0.0)
+    mocker.patch.object(tweet_summarizer, 'client', gemini)
+    caplog.set_level("INFO")
+    return GateEnv(data_dir, gcs, gemini, fake_time, caplog)
+
+
+def _gate(mode="on"):
+    return tweet_summarizer.QualityGate(mode, tweet_term_fix.load_terms())
+
+
+def _problem(value, source, name):
+    problem = tweet_quality_check.find_value_problem(value, source, name)
+    assert problem is not None
+    return problem
+
+
+def _flagged_log(url, name, finding, attempt, count):
+    return "INFO", f"[품질 검사] 걸림 ({name}: {finding}) → 상위 모델로 다시 요청 ({attempt}/2, 이번 실행 {count}건째): {url}"
+
+
+def _limit_log(limit):
+    return "WARNING", f"[품질 검사] 상위 모델 한도({limit})를 다 써 이번 실행의 남은 필드는 상위 모델로 요청하지 않습니다."
+
+
+GOLD_FINDING = "'sa' (텍sa스주는): 한글 바로 뒤의 로마자 소문자"
+
+
+def test_gate_retry_model_matches_backfill_model():
+    """상위 모델·생각 수준·필드당 횟수가 과거 글 보완 도구와 같고, 실행 한도는 40회·180초, 호출 한 번은 60초다."""
+    assert tweet_summarizer.QUALITY_RETRY_MODEL == tweet_summary_backfill.SUMMARIZE_MODEL == UPPER_MODEL
+    assert tweet_summarizer.QUALITY_RETRY_THINKING_LEVEL == tweet_summary_backfill.SUMMARIZE_THINKING_LEVEL == "MINIMAL"
+    assert tweet_summarizer.QUALITY_RETRY_MAX_PER_FIELD + 1 == tweet_summary_backfill.RESUMMARIZE_MAX_ATTEMPTS == 3
+    assert (tweet_summarizer.QUALITY_RETRY_MAX_CALLS_PER_RUN, tweet_summarizer.QUALITY_RETRY_TIME_BUDGET,
+            tweet_summarizer.QUALITY_RETRY_CALL_TIME_LIMIT) == (40, 180, 60)
+
+
+def test_gate_none_keeps_answers_as_they_are(gate_env):
+    """G-1: 게이트를 주지 않으면 걸릴 값도 그대로 저장하고, 다시 요청하지도 로그를 남기지도 않는다."""
+    env = gate_env
+    env.gemini.base = {(GOLD, T): GOLD_BAD, (RAMP, T): RAMP_PREFACED}
+
+    gold, ramp = env.process(None, _make_post("1", GOLD), _make_post("2", RAMP))
+
+    assert (gold[T], ramp[T]) == (GOLD_BAD, RAMP_PREFACED)
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert env.stats["gemini_calls"] == len(env.gemini.requests) == 4
+    assert env.logs("품질 검사") == [] and env.logs("상위 모델") == []
+
+
+def test_gate_keeps_passing_answers_byte_for_byte(gate_env):
+    """G-2: 모든 필드가 통과하면 추가 호출이 없고 값이 Gemini 응답과 글자까지 같다. (앞뒤 공백·빈 줄도 정리하지 않는다)"""
+    env, gate = gate_env, _gate()
+    answers = {T: f" {GTE_GOOD}  \n", TITLE: f"{GTE_TITLE}\n", SUMMARY: f"\n{GTE_SUMMARY}\n\n---\n"}
+    env.gemini.base = {(GTE, name): answer for name, answer in answers.items()}
+
+    [post] = env.process(gate, _make_post("1", GTE))
+
+    assert {name: post[name] for name in answers} == answers
+    assert env.gemini.sent(BASE_MODEL) == [(GTE, T), (GTE, TITLE), (GTE, SUMMARY)]
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert gate.stats == Counter(checked=3)
+    assert env.logs("품질 검사") == []
+
+
+@pytest.mark.parametrize("source, name, bad, good", [
+    (GTE, T, GTE_BAD, GTE_GOOD),
+    (RAMP, TITLE, RAMP_TITLE_BAD, RAMP_TITLE_GOOD),
+    (GTE, SUMMARY, GTE_SUMMARY.replace("트레이딩", "트레이ding"), GTE_SUMMARY),
+], ids=["en_translation", "en_title", "en_summary"])
+def test_gate_retries_only_the_flagged_field_with_upper_model(gate_env, source, name, bad, good):
+    """G-3: 걸린 필드만 상위 모델로 다시 요청하고 통과한 답을 저장한다. 프롬프트는 첫 요청 + 공통 지시 + 식별자 지시 + 걸린 사유의 지시다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(source, name)] = bad
+    env.gemini.upper[(source, name)] = [good]
+    problem = _problem(bad, source, name)
+
+    [post] = env.process(gate, _make_post("1", source))
+
+    assert post == {**_make_post("1", source), **PASSING, name: good}
+    assert list(post)[-3:] == [T, TITLE, SUMMARY]
+    assert env.gemini.sent(BASE_MODEL) == [(source, T), (source, TITLE), (source, SUMMARY)]
+    assert env.gemini.sent(UPPER_MODEL) == [(source, name)]
+    first = next(request for request in env.gemini.requests if request["field"] == name)
+    retry = env.gemini.requests[-1]
+    assert retry["prompt"] == "\n".join([first["prompt"], tweet_quality_check.first_request_instructions(source)[name],
+                                         tweet_quality_check.RETRY_KEEP_IDENTIFIERS,
+                                         tweet_quality_check.retry_instruction(bad, source, problem, name)])
+    assert retry["config"].thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
+    assert retry["config"].http_options.timeout == 60_000
+    assert first["config"].thinking_config is None and first["config"].http_options.timeout == 170_000
+    assert gate.stats == Counter(checked=3, flagged=1, retry_passed=1)
+    assert env.logs("미해결") == []
+
+
+@pytest.mark.parametrize("answers, expected", [
+    ([IBM_BAD_2, IBM_BAD_1, IBM_BAD_2], IBM_BAD_1),                                         # 두 번째 답이 가장 적게 걸림
+    ([IBM_BAD_1, IBM_BAD_1.replace("때입니da", "때이ry니다"), IBM_BAD_2], IBM_BAD_1),           # 같으면 먼저 나온 것
+    ([IBM_ENGLISH, IBM_ENGLISH.lower(), IBM_BAD_2], IBM_BAD_2),                             # 한국어가 아닌 값이 가장 나쁨
+    ([IBM_BAD_1, IBM_ENGLISH, IBM_BAD_2], IBM_BAD_1),                                       # 직전 답이 첫 답보다 나쁨
+], ids=["second_is_best", "tie_keeps_first", "non_korean_is_worst", "first_is_best"])
+def test_gate_saves_least_flagged_answer_after_two_retries(gate_env, answers, expected):
+    """G-4: 2번 다시 요청해도 걸리면 가장 적게 걸린 값을 저장하고 WARNING 을 남긴다. 세 번째 재요청은 없다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(IBM, T)] = answers[0]
+    env.gemini.upper[(IBM, T)] = answers[1:] + ["세 번째 답"]
+    post = _make_post("1", IBM)
+
+    [result] = env.process(gate, post)
+
+    assert result[T] == expected
+    assert env.gemini.sent(UPPER_MODEL) == [(IBM, T)] * 2
+    # 두 번째 재요청의 지시는 첫 답이나 가장 나은 답이 아니라 직전 답이 걸린 사유로 만든다
+    assert env.gemini.requests[-1]["prompt"].endswith(
+        "\n" + tweet_quality_check.retry_instruction(answers[1], IBM, _problem(answers[1], IBM, T), T))
+    problem = _problem(expected, IBM, T)
+    assert env.logs("미해결") == [
+        ("WARNING", f"[품질 검사 미해결] {post['url']} {T} {problem['reason']}: {'; '.join(problem['findings'])}")]
+    assert gate.stats == Counter(checked=1, flagged=1, unresolved=1)
+
+
+@pytest.mark.parametrize("answer", [_api_error(400, "INVALID_ARGUMENT", "bad request"), None, "", " \n"],
+                         ids=["api_error", "no_text", "empty", "blank"])
+def test_gate_failed_or_blank_retry_keeps_corrected_first_answer(gate_env, answer):
+    """G-5: 재요청이 실패 문구나 공백뿐인 답이면 그 필드의 재요청을 멈추고 교정한 첫 값을 저장한다."""
+    env, gate = gate_env, _gate()
+    # 일본어 원문이라 첫 요청 셋도 상위 모델로 간다
+    env.gemini.upper[(SIA, SUMMARY)] = [SIA_SUMMARY_WON, answer, "* 통과할 두 번째 답입니다."]
+
+    [post] = env.process(gate, _make_post("1", SIA))
+
+    assert post[SUMMARY] == SIA_SUMMARY_YEN
+    assert env.gemini.sent(UPPER_MODEL) == [(SIA, T), (SIA, TITLE), (SIA, SUMMARY), (SIA, SUMMARY)]
+    assert gate.stats == Counter(checked=3, fixed=1, flagged=1, unresolved=1)
+    assert len(env.logs("미해결")) == 1
+
+
+@pytest.mark.parametrize("last_answer", [_api_error(400, "INVALID_ARGUMENT", "bad request"), ""], ids=["api_error", "empty"])
+def test_gate_failed_second_retry_keeps_best_answer_so_far(gate_env, last_answer):
+    """G-5: 두 번째 재요청이 실패하면 첫 값이 아니라 그때까지 가장 적게 걸린 값을 저장한다."""
+    env = gate_env
+    env.gemini.base[(IBM, T)] = IBM_BAD_2
+    env.gemini.upper[(IBM, T)] = [IBM_BAD_1, last_answer]
+
+    [post] = env.process(_gate(), _make_post("1", IBM))
+
+    assert post[T] == IBM_BAD_1
+
+
+def test_gate_corrects_without_calling_upper_model(gate_env):
+    """G-6: 교정만으로 통과하면 다시 요청하지 않는다. (영어 번역의 끝 줄 링크, 일본어 원문의 통화)"""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(MRAM, T)] = MRAM_NO_LINK
+    env.gemini.upper[(SIA, TITLE)] = [SIA_TITLE_WON]      # 일본어 원문은 첫 요청부터 상위 모델
+    mram_post, sia_post = _make_post("1", MRAM), _make_post("2", SIA)
+
+    mram, sia = env.process(gate, mram_post, sia_post)
+
+    assert (mram[T], sia[TITLE]) == (MRAM_FIXED, SIA_TITLE_YEN)
+    assert env.gemini.sent(UPPER_MODEL) == [(SIA, T), (SIA, TITLE), (SIA, SUMMARY)] and gate.retry_calls == 0
+    assert gate.stats == Counter(checked=4, fixed=2)
+    shown = MRAM_FIXED.replace("\n", "\\n")
+    assert env.logs("자동 교정 (") == [
+        ("INFO", f"[품질 검사] 자동 교정 ({T}: {MRAM_NO_LINK} → {shown}): {mram_post['url']}"),
+        ("INFO", f"[품질 검사] 자동 교정 ({TITLE}: 29조 원 → 29조 엔): {sia_post['url']}")]
+
+
+def test_gate_corrects_retried_answers_too(gate_env):
+    """G-6: 재요청한 답도 교정한 뒤 검사한다. 여러 번 교정해도 필드 하나로 센다."""
+    env, gate = gate_env, _gate()
+    env.gemini.upper[(SIA, SUMMARY)] = [SIA_SUMMARY_WON, "* 10월 전 세계 반도체 매출이 29조 5천억 원을 기록했습니다."]
+
+    [post] = env.process(gate, _make_post("1", SIA))
+
+    assert post[SUMMARY] == "* 10월 전 세계 반도체 매출이 29조 5천억 엔을 기록했습니다."
+    assert gate.stats == Counter(checked=3, fixed=1, flagged=1, retry_passed=1)
+
+
+def test_gate_does_not_check_reused_values(gate_env):
+    """G-7: 재사용한 필드는 걸릴 값이어도 검사하지 않는다. 일부만 재사용한 글은 새로 만든 필드만 본다."""
+    env, gate = gate_env, _gate()
+    gold, ramp = _make_post("1", GOLD), _make_post("2", RAMP)
+    env.reuse = {gold["url"]: {**gold, T: GOLD_BAD},
+                 ramp["url"]: {**ramp, T: RAMP_PREFACED, SUMMARY: "* 램p 요약입니다."}}
+    env.gemini.base[(RAMP, TITLE)] = RAMP_TITLE_BAD
+    env.gemini.upper[(RAMP, TITLE)] = [RAMP_TITLE_GOOD]
+
+    gold_result, ramp_result = env.process(gate, gold, ramp)
+
+    assert gold_result[T] == GOLD_BAD
+    assert (ramp_result[T], ramp_result[TITLE], ramp_result[SUMMARY]) == (RAMP_PREFACED, RAMP_TITLE_GOOD, "* 램p 요약입니다.")
+    assert [(request["model"], request["field"]) for request in env.gemini.requests] == [(BASE_MODEL, TITLE), (UPPER_MODEL, TITLE)]
+    assert gate.stats == Counter(checked=1, flagged=1, retry_passed=1)
+
+
+def test_gate_leaves_empty_translation_of_korean_source(gate_env):
+    """G-8: 한국어 원문의 translated_text 는 "" 로 남고 제목·요약만 본다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(ALPHABET_KO, TITLE)] = "JP모건, 알파벳을 2027년 탑픽으로 선ding"
+    env.gemini.upper[(ALPHABET_KO, TITLE)] = ["JP모건, 알파벳을 2027년 탑픽으로 선정"]
+
+    [post] = env.process(gate, _make_post("1", ALPHABET_KO))
+
+    assert (post[T], post[TITLE], post[SUMMARY]) == ("", "JP모건, 알파벳을 2027년 탑픽으로 선정", PASSING[SUMMARY])
+    assert env.gemini.sent(UPPER_MODEL) == [(ALPHABET_KO, TITLE)]
+    assert gate.stats == Counter(checked=2, flagged=1, retry_passed=1)
+
+
+@pytest.mark.parametrize("answer, saved", [
+    (_api_error(400, "INVALID_ARGUMENT", "bad request"), tweet_summarizer.API_ERROR_TEXT),
+    (None, tweet_summarizer.API_ERROR_TEXT), ("", ""), (" \n", " \n"),
+], ids=["api_error", "no_text", "empty", "blank"])
+def test_gate_ignores_failed_or_blank_first_answer(gate_env, answer, saved):
+    """G-9: 첫 값이 실패 문구이거나 공백뿐이면 지금처럼 그대로 저장하고 게이트가 다시 요청하지 않는다. (다음 배치가 다시 요청한다)"""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(GOLD, T)] = answer
+
+    [post] = env.process(gate, _make_post("1", GOLD))
+
+    assert post[T] == saved
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert gate.stats == Counter()
+    assert env.logs("품질 검사") == []
+
+
+def _gold_posts(count):
+    return [_make_post(str(i), GOLD) for i in range(count)]
+
+
+def test_gate_stops_retrying_after_40_calls_per_run(gate_env):
+    """G-10: 다시 요청한 횟수가 40회가 되면 남은 걸린 필드는 교정한 첫 값을 쓴다. 한도 WARNING 은 한 번이고 기본 모델 요청은 계속된다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_BAD] * 100
+    posts = _gold_posts(23)
+
+    results = env.process(gate, *posts)
+
+    assert [post[T] for post in results] == [GOLD_BAD] * 23
+    assert len(env.gemini.sent(UPPER_MODEL)) == 40
+    assert len(env.gemini.sent(BASE_MODEL)) == 23
+    assert env.logs("상위 모델 한도") == [_limit_log("횟수 40회")]
+    assert gate.stats == Counter(checked=23, flagged=23, unresolved=23, retry_blocked=3)
+    # 한도로 다시 요청하지 못한 값도 걸린 채 저장되므로 미해결 로그는 모두 남는다
+    assert len(env.logs("미해결")) == 23
+    assert env.logs("이번 실행 40건째") == [_flagged_log(posts[19]["url"], T, GOLD_FINDING, 2, 40)]
+
+
+def test_gate_stops_retrying_after_180_seconds_per_run(gate_env):
+    """G-10: 다시 요청하는 데 쓴 시간의 합계가 180초가 되면 멈춘다. 기본 모델에 쓴 시간은 세지 않는다."""
+    env, gate = gate_env, _gate()
+    env.gemini.seconds = {BASE_MODEL: 100, UPPER_MODEL: 45}
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_BAD] * 100
+
+    env.process(gate, *_gold_posts(4))
+
+    assert len(env.gemini.sent(UPPER_MODEL)) == 4      # 45초씩 네 번이면 180초
+    assert gate.retry_seconds == 180
+    assert env.logs("상위 모델 한도") == [_limit_log("시간 180초")]
+    assert gate.stats == Counter(checked=4, flagged=4, unresolved=4, retry_blocked=2)
+
+
+def test_gate_retry_cooldown_stops_only_retries(gate_env):
+    """G-11: 상위 모델이 시간을 넘기면 재요청만 쿨다운(600초)에 들어가고 기본 모델 요청은 계속된다. 쿨다운이 끝나면 다시 요청한다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [httpx2.ReadTimeout("timed out"), GOLD_GOOD]
+    first, second, third = _gold_posts(3)
+
+    results = env.process(gate, first, second)
+
+    assert [post[T] for post in results] == [GOLD_BAD, GOLD_BAD]
+    assert env.gemini.sent(BASE_MODEL) == [(GOLD, T)] * 2
+    assert env.gemini.sent(UPPER_MODEL) == [(GOLD, T)]
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert gate.stats == Counter(checked=2, flagged=2, unresolved=2, retry_blocked=1)
+    # 요청하지 않은 필드에는 "다시 요청" 로그를 남기지 않는다. 쿨다운은 횟수·시간 한도가 아니므로 한도 WARNING 도 없다
+    assert env.logs("다시 요청") == [_flagged_log(first["url"], T, GOLD_FINDING, 1, 1)]
+    assert env.logs("상위 모델 한도") == []
+
+    env.time.now += tweet_summarizer.GEMINI_COOLDOWN
+    assert env.process(gate, third)[0][T] == GOLD_GOOD
+
+
+def test_gate_does_not_retry_during_global_cooldown(gate_env):
+    """G-11: 기본 모델이 막혀 전역 쿨다운이 걸리면 재요청도 하지 않고 교정한 첫 값을 쓴다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base = {(GTE, T): GTE_BAD, (GTE, TITLE): httpx2.ReadTimeout("timed out")}
+
+    [post] = env.process(gate, _make_post("1", GTE))
+
+    assert (post[T], post[TITLE], post[SUMMARY]) == (GTE_BAD, tweet_summarizer.API_ERROR_TEXT, tweet_summarizer.API_ERROR_TEXT)
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert gate.stats == Counter(checked=1, flagged=1, unresolved=1, retry_blocked=1)
+    assert gate.retry_usage == Counter() and gate.retry_calls == 0
+
+
+@pytest.mark.parametrize("broken", ["strip_translation_preface", "fix_summary_value", "find_value_problem", "retry_instruction"])
+def test_gate_error_keeps_first_answer_and_batch_goes_on(gate_env, monkeypatch, broken):
+    """G-12: 게이트 안에서 예외가 나면 그 필드는 Gemini 가 처음 돌려준 값 그대로 두고 ERROR 를 남긴 뒤 다음 글을 처리한다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base = {(RAMP, T): f"다음은 번역본입니다:\n\n---\n{GOLD_BAD}", (GOLD, T): GOLD_BAD}
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+    original, calls = getattr(tweet_quality_check, broken), []
+
+    def fail_first(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("검사 고장")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tweet_quality_check, broken, fail_first)
+    ramp_post = _make_post("1", RAMP)
+
+    ramp, gold = env.process(gate, ramp_post, _make_post("2", GOLD))
+
+    assert ramp[T] == f"다음은 번역본입니다:\n\n---\n{GOLD_BAD}"
+    assert (ramp[TITLE], ramp[SUMMARY]) == (PASSING[TITLE], PASSING[SUMMARY])
+    assert gold[T] == GOLD_GOOD
+    [record] = [record for record in env.caplog.records if record.levelname == "ERROR"]
+    assert record.getMessage() == (f"[품질 검사] 오류가 나 Gemini 가 처음 돌려준 값을 그대로 둡니다 ({T}): {ramp_post['url']} "
+                                   f"=> RuntimeError: 검사 고장")
+    assert record.exc_info
+
+
+def test_gate_propagates_config_error(gate_env, mocker):
+    """G-12: 다시 요청할 때 난 설정 오류(GeminiConfigError)는 삼키지 않고 그대로 올린다."""
+    env = gate_env
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=[env.gemini, GeminiConfigError("키 없음")])
+
+    with pytest.raises(GeminiConfigError):
+        env.process(_gate(), _make_post("1", GOLD))
+
+
+@pytest.mark.parametrize("value, mode, warned", [
+    (None, "on", False), ("", "on", False), ("  ", "on", False), ("on", "on", False), (" ON\n", "on", False),
+    ("check", "check", False), ("Check ", "check", False), ("off", None, False), (" OFF", None, False),
+    ("offf", None, True), ("0", None, True), ("true", None, True),
+])
+def test_build_quality_gate_reads_environment(monkeypatch, caplog, value, mode, warned):
+    """G-13: 변수가 없거나 비어 있으면 on, 모르는 값이면 끄고 WARNING. 앞뒤 공백과 대소문자는 무시한다."""
+    if value is None:
+        monkeypatch.delenv("TWEET_QUALITY_GATE")
+    else:
+        monkeypatch.setenv("TWEET_QUALITY_GATE", value)
+
+    gate = tweet_summarizer.build_quality_gate()
+
+    assert (gate and gate.mode) == mode
+    assert [record.levelname for record in caplog.records] == (["WARNING"] if warned else [])
+    if gate:
+        assert gate.terms is tweet_term_fix.load_terms()
+
+
+def test_main_applies_gate_by_default_and_reads_environment_on_each_call(gate_env, monkeypatch):
+    """G-13: 환경 변수가 없는 운영 기본값에서 main 이 게이트를 켠다. main 을 부를 때마다 읽으므로 그 사이 끄면 꺼진다."""
+    env = gate_env
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+    env.write_user("u1", _make_post("1", GOLD))
+
+    monkeypatch.delenv("TWEET_QUALITY_GATE")
+    assert env.main("u1", gcs_mode=False)[0][T] == GOLD_GOOD
+
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "off")
+    assert env.main("u1", gcs_mode=False)[0][T] == GOLD_BAD
+    assert len(env.gemini.sent(UPPER_MODEL)) == 1
+
+
+def _mixed_batch(env):
+    """걸림·교정·머리말·통과가 섞인 두 사용자의 글"""
+    env.gemini.base = {(GOLD, T): GOLD_BAD, (MRAM, T): MRAM_NO_LINK, (RAMP, T): RAMP_PREFACED, (RAMP, TITLE): RAMP_TITLE_BAD,
+                       (RAMP, SUMMARY): RAMP_SUMMARY}
+    env.gemini.upper = {(GOLD, T): [GOLD_GOOD], (RAMP, TITLE): [RAMP_TITLE_GOOD]}
+    env.write_user("u1", _make_post("1", GOLD), _make_post("2", MRAM))
+    env.write_user("u2", _make_post("3", RAMP), _make_post("4", ALPHABET_KO))
+
+
+def test_gate_check_mode_saves_the_same_bytes_as_off(gate_env, monkeypatch):
+    """G-14: check 는 상위 모델을 부르지 않고 저장 값이 off 와 바이트까지 같으며, 로그와 집계만 남긴다."""
+    env = gate_env
+    _mixed_batch(env)
+    saved = {}
+    for mode in ("off", "check"):
+        monkeypatch.setenv("TWEET_QUALITY_GATE", mode)
+        env.gcs.store.clear()
+        env.gemini.requests.clear()
+        env.caplog.clear()
+        env.main("u1", "u2")
+        saved[mode] = (env.gcs.store[(BASE_YMD, AGG_FILE)], (env.data_dir / "summarized_posts.json").read_bytes())
+        assert len(env.gemini.sent(BASE_MODEL)) == 7 and env.gemini.sent(UPPER_MODEL) == []
+
+    assert saved["check"] == saved["off"]
+    gold_url, mram_url, ramp_url = (_make_post(tag, "")["url"] for tag in "123")
+    shown = MRAM_FIXED.replace("\n", "\\n")
+    assert env.logs("품질 검사") == [
+        ("INFO", f"[품질 검사] 걸림 ({T}: {GOLD_FINDING}) → 관찰만 함: {gold_url}"),
+        ("INFO", f"[품질 검사] 자동 교정 (관찰만 함) ({T}: {MRAM_NO_LINK} → {shown}): {mram_url}"),
+        ("INFO", f"[품질 검사] 자동 교정 (관찰만 함) ({T}: 다음은 번역본입니다: → (번역 머리말 지움)): {ramp_url}"),
+        ("INFO", f"[품질 검사] 걸림 ({TITLE}: 'p' (램p,): 한글 바로 뒤의 로마자 소문자) → 관찰만 함: {ramp_url}"),
+        *_summary_logs(checked=7, fixed=2, flagged=2)]
+
+
+def _summary_logs(checked=0, fixed=0, flagged=0, retry_passed=0, unresolved=0, retry_blocked=0):
+    return [("INFO", f"Tweet 품질 검사 집계 - {label}: {count}개") for label, count in (
+        ("검사한 필드", checked), ("자동 교정한 필드", fixed), ("걸린 필드", flagged), ("재요청으로 통과한 필드", retry_passed),
+        ("끝까지 걸린 필드", unresolved), ("한도·쿨다운으로 재요청하지 못한 필드", retry_blocked))]
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("목록 없음"), ValueError("형식 오류")])
+def test_main_runs_without_gate_when_terms_cannot_be_read(gate_env, monkeypatch, error):
+    """G-15: 용어 목록을 읽지 못하면 ERROR 를 남기고 그 실행은 게이트 없이 끝까지 돈다."""
+    env = gate_env
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.write_user("u1", _make_post("1", GOLD))
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    monkeypatch.setattr(tweet_term_fix, "load_terms", MagicMock(side_effect=error))
+
+    [post] = env.main("u1")
+
+    assert post[T] == GOLD_BAD
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert env.logs("품질 검사") == [
+        ("ERROR", f"[품질 검사] 용어 목록을 읽지 못해 이번 실행은 품질 검사 없이 진행합니다. => {type(error).__name__}: {error}")]
+    assert env.logs("상위 모델") == []
+
+
+def test_gate_logs_and_summary(gate_env, monkeypatch):
+    """G-16: 필드마다의 로그와 끝의 집계 여섯 줄. 기존 "Gemini 호출" 집계는 첫 요청 수 그대로다."""
+    env = gate_env
+    _mixed_batch(env)
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+
+    env.main("u1", "u2")
+
+    gold_url, mram_url, ramp_url = (_make_post(tag, "")["url"] for tag in "123")
+    shown = MRAM_FIXED.replace("\n", "\\n")
+    summary = _summary_logs(checked=7, fixed=2, flagged=2, retry_passed=2)
+    assert env.logs("품질 검사") == [
+        _flagged_log(gold_url, T, GOLD_FINDING, 1, 1),
+        ("INFO", f"[품질 검사] 자동 교정 ({T}: {MRAM_NO_LINK} → {shown}): {mram_url}"),
+        ("INFO", f"[품질 검사] 자동 교정 ({T}: 다음은 번역본입니다: → (번역 머리말 지움)): {ramp_url}"),
+        _flagged_log(ramp_url, TITLE, "'p' (램p,): 한글 바로 뒤의 로마자 소문자", 1, 2),
+        *summary]
+    assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 7회")]
+    # 순서: 기존 집계 다섯 줄 -> 품질 검사 집계 여섯 줄 -> 상위 모델 사용 한 줄
+    logs = _logs(env.caplog)
+    start = logs.index(summary[0])
+    assert all("Tweet 요약 집계 - " in message for _, message in logs[start - 5:start])
+    assert logs[start:start + 6] == summary and logs[start + 6][1].startswith(MODEL_USAGE_LOG)
+
+
+@pytest.mark.parametrize("options", [{"extra_instructions": {T: "지시"}}, {"extra_instructions": {}},
+                                     {"gemini_options": {"model": "gemini-helium"}}])
+def test_process_posts_rejects_gate_with_backfill_options(gate_env, options):
+    """G-17: 과거 글 보완용 인자와 게이트를 함께 주면 재요청이 겹치므로 ValueError. 요청하기 전에 막는다."""
+    env = gate_env
+    env.write_user("x", _make_post("1", GOLD))
+
+    with pytest.raises(ValueError, match="quality_gate"):
+        tweet_summarizer.process_posts(str(env.data_dir / "x_posts.json"), [], quality_gate=_gate(), **options)
+
+    assert env.gemini.requests == []
+
+
+def test_backfill_summarize_does_not_go_through_gate(gate_env, mocker, monkeypatch):
+    """과거 글 보완 도구는 환경 변수가 on 이어도 게이트를 거치지 않는다. (재요청이 두 겹이 되지 않는다)"""
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    gate_env.gemini.upper[(GOLD, T)] = [GOLD_BAD, GOLD_GOOD]
+    process_posts = mocker.spy(tweet_summarizer, "process_posts")
+
+    checked = tweet_summary_backfill.summarize_with_checks(_make_post("1", GOLD), Counter(), tweet_term_fix.load_terms())
+
+    assert checked.post[T] == GOLD_GOOD
+    assert process_posts.call_count == 2 and len(gate_env.gemini.requests) == 2
+    assert all("quality_gate" not in call.kwargs for call in process_posts.call_args_list)
+    assert gate_env.logs("[품질 검사]") == []
+
+
+@pytest.mark.parametrize("users", [None, ["u1", "u2"]], ids=["default_list", "given_list"])
+def test_main_passes_one_gate_and_saves_final_values(gate_env, mocker, monkeypatch, users):
+    """
+    G-18: 사용자 목록을 어떻게 주든(배치 종류) 게이트 하나가 모든 사용자에 전달되고, 최종 값이 누적 파일과
+    summarized_posts.json 에 들어간다. 저장이 다른 실행과 충돌해 다시 합쳐도 같고, 글의 키는 늘지 않는다.
+    """
+    env = gate_env
+    _mixed_batch(env)
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    mocker.patch.object(tweet_summarizer.tweet_scrapper_post, 'TARGET_USERNAMES', ["u1", "u2"])
+    process_posts = mocker.spy(tweet_summarizer, "process_posts")
+    other = _make_post("9", "another run", **{T: "다른 실행의 글"})
+    env.gcs.before_save[2] = lambda: env.gcs.put(BASE_YMD, AGG_FILE, [other, *env.gcs.get(BASE_YMD, AGG_FILE)])
+
+    tweet_summarizer.main(BASE_YMD, tweet_usernames=users)
+
+    gates = [call.kwargs["quality_gate"] for call in process_posts.call_args_list]
+    assert len(gates) == 2 and gates[0] is gates[1] and gates[0].mode == "on"
+    expected = [{**_make_post("1", GOLD), T: GOLD_GOOD}, {**_make_post("2", MRAM), T: MRAM_FIXED},
+                {**_make_post("3", RAMP), T: RAMP_BODY, TITLE: RAMP_TITLE_GOOD, SUMMARY: RAMP_SUMMARY},
+                {**_make_post("4", ALPHABET_KO), T: "", TITLE: PASSING[TITLE], SUMMARY: PASSING[SUMMARY]}]
+    assert json.loads((env.data_dir / "summarized_posts.json").read_text(encoding="utf-8")) == expected
+    assert env.gcs.agg_uploads()[0] == expected[:2]
+    assert (1, None) in env.gcs.saves      # 충돌이 한 번 났다
+    saved = env.gcs.get(BASE_YMD, AGG_FILE)
+    assert saved == expected + [other]
+    assert [list(post) for post in saved[:4]] == [list(post) for post in expected]
+
+
+def test_gate_retries_with_injected_client(gate_env, mocker, monkeypatch):
+    """main 에 client 를 주면 재요청도 그 클라이언트로 한다. (config.json 을 읽어 새 클라이언트를 만들지 않는다)"""
+    env = gate_env
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+    env.write_user("u1", _make_post("1", GOLD))
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    get_client = mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=GeminiConfigError("키 없음"))
+
+    assert env.main("u1", client=env.gemini)[0][T] == GOLD_GOOD
+    get_client.assert_not_called()
+
+
+def test_gate_final_value_is_reused_in_the_same_run(gate_env, monkeypatch):
+    """G-19: 같은 실행에서 같은 글이 다시 나오면 다시 요청한 최종 값을 재사용한다."""
+    env = gate_env
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+    env.write_user("u1", _make_post("1", GOLD))
+    env.write_user("u2", _make_post("1", GOLD))
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+
+    assert [post[T] for post in env.main("u1", "u2")] == [GOLD_GOOD, GOLD_GOOD]
+    assert len(env.gemini.requests) == 2
+
+
+def test_upper_model_usage_log_counts_the_whole_run(gate_env, monkeypatch):
+    """G-20: 여러 계정의 재요청이 실행 한 번의 합계로 한 줄만 남고, 가짜 클라이언트가 받은 요청 수와 같다. 다음 main 은 0 부터 센다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.base = {(GOLD, T): GOLD_BAD, (IBM, T): IBM_BAD_2, (RAMP, TITLE): RAMP_TITLE_BAD}
+    env.gemini.upper = {(GOLD, T): [_overloaded_error(), GOLD_GOOD],        # 503 뒤 성공: 1건, 요청 2회
+                        (IBM, T): [IBM_BAD_1, IBM_BAD_1],                   # 글은 왔지만 걸림: 성공 2건
+                        (RAMP, TITLE): [_api_error(400, "INVALID_ARGUMENT", "bad request")]}     # 실패 1건
+    env.write_user("u1", _make_post("1", GOLD), _make_post("2", IBM))
+    env.write_user("u2", _make_post("3", RAMP))
+
+    env.main("u1", "u2")
+
+    assert len(env.gemini.sent(UPPER_MODEL)) == 5
+    assert env.logs("상위 모델 사용") == [
+        ("INFO", f"{MODEL_USAGE_LOG}4건 (재요청 4건, 일본어 원문 첫 요청 0건) · 성공 3건 · 실패 1건 · API 요청 5회")]
+    assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 5회")]
+
+    env.caplog.clear()
+    env.gcs.store.clear()
+    env.gemini.base = {}
+    env.main("u1", "u2")
+    assert env.logs("상위 모델 사용") == [
+        ("INFO", f"{MODEL_USAGE_LOG}0건 (재요청 0건, 일본어 원문 첫 요청 0건) · 성공 0건 · 실패 0건 · API 요청 0회")]
+
+
+@pytest.mark.parametrize("mode, lines", [("check", 1), ("off", 0)])
+def test_upper_model_usage_log_without_calls(gate_env, monkeypatch, mode, lines):
+    """G-20: check 는 0건으로 한 줄 남기고, off 는 지금과 로그가 같아야 하므로 남기지 않는다."""
+    env = gate_env
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.write_user("u1", _make_post("1", GOLD))
+    monkeypatch.setenv("TWEET_QUALITY_GATE", mode)
+
+    env.main("u1")
+
+    assert [message.startswith(f"{MODEL_USAGE_LOG}0건 ") for _, message in env.logs("상위 모델 사용")] == [True] * lines
+    assert len(env.logs("품질 검사 집계")) == 6 * lines
+
+
+def test_gate_strips_preface_only_from_translation(gate_env):
+    """P-4: 머리말은 번역에서만 지운다. 제목·요약은 같은 꼴이어도 그대로 둔다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base = {(RAMP, name): RAMP_PREFACED for name in (T, TITLE, SUMMARY)}
+
+    [post] = env.process(gate, _make_post("1", RAMP))
+
+    assert (post[T], post[TITLE], post[SUMMARY]) == (RAMP_BODY, RAMP_PREFACED, RAMP_PREFACED)
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert gate.stats == Counter(checked=3, fixed=1)
+
+
+# --- 일본어 원문 글의 첫 요청 (계획서 F2-4 3.6) ---
+
+# 일본어 원문의 짧은 글(번역만). 원문은 저장된 글을 줄인 것이고 번역은 지어낸 것
+IIT = ("IIT Bombayのキャンパスには夜になると豹が出る。東北大学の青葉山キャンパスには熊が出る。再来年、IIT BombayにSemiXのクリーンルーム棟が"
+       "でき、先端パッケージング分野等への投資は30M米ドルにもなり、大半が成功者からの寄付らしい。")
+IIT_BAD = "IIT 봄베이 캠パス에는 밤이 되면 표범이 나타난다. 내후년에는 이곳에 세미엑스의 클린룸 동이 세워진다고 한다."
+IIT_GOOD = "IIT 봄베이 캠퍼스에는 밤이 되면 표범이 나타난다. 내후년에는 이곳에 세미엑스의 클린룸 동이 세워진다고 한다."
+# 중국어 원문 (가나 없음)
+DUV_ZH = "中国囤了多少台光刻机，能撑多久？美国智库CTS估算，截至2026年第一季度，中国大陆累计进口约396台浸没式DUV光刻机。"
+
+
+def _first_log(url, name, count):
+    return "INFO", f"[품질 검사] 일본어 원문이라 첫 요청부터 상위 모델로 요청 ({name}, 이번 실행 첫 요청 {count}건째): {url}"
+
+
+def _fallback_log(url, name):
+    return "WARNING", f"[품질 검사] 상위 모델의 첫 요청에서 쓸 수 있는 답을 받지 못해 기본 모델로 요청합니다 ({name}): {url}"
+
+
+def _base_prompts(env, *sources):
+    """게이트 없이(off) 기본 모델에 보내는 첫 요청의 프롬프트: (원문, 필드) -> 프롬프트. 기록은 비워 둔다"""
+    env.process(None, *[_make_post(f"base{i}", source) for i, source in enumerate(sources)])
+    prompts = {(request["source"], request["field"]): request["prompt"] for request in env.gemini.requests}
+    env.gemini.requests.clear()
+    env.stats.clear()
+    env.caplog.clear()
+    return prompts
+
+
+@pytest.mark.parametrize("source, names", [(IIT, [T]), (SIA, [T, TITLE, SUMMARY])], ids=["short", "long"])
+def test_japanese_source_uses_upper_model_from_first_request(gate_env, source, names):
+    """일본어 원문 글은 새로 만드는 필드 전부를 첫 요청부터 상위 모델로 하고, 지금의 프롬프트 끝에 공통 지시를 붙인다."""
+    env, gate = gate_env, _gate()
+    prompts, post = _base_prompts(env, source), _make_post("1", source)
+    answers = {name: f"{PASSING[name]} " for name in names}
+    env.gemini.upper = {(source, name): [answer] for name, answer in answers.items()}
+
+    [result] = env.process(gate, post)
+
+    assert result == {**post, **answers}
+    assert env.gemini.sent(BASE_MODEL) == []
+    assert env.gemini.sent(UPPER_MODEL) == [(source, name) for name in names]
+    instructions = tweet_quality_check.first_request_instructions(source)
+    for name, request in zip(names, env.gemini.requests):
+        assert request["prompt"] == f"{prompts[(source, name)]}\n{instructions[name]}"
+        assert request["config"].thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
+        assert request["config"].http_options.timeout == 60_000
+    assert env.logs("품질 검사") == [_first_log(post["url"], name, i) for i, name in enumerate(names, 1)]
+    assert env.stats["gemini_calls"] == len(names)
+    assert gate.first_request_usage == Counter(calls=len(names), requests=len(names), succeeded=len(names))
+    assert gate.retry_usage == Counter() and gate.retry_calls == 0
+    assert gate.stats == Counter(checked=len(names))
+
+
+def test_japanese_first_request_is_the_same_as_backfill(gate_env):
+    """첫 요청의 모델·프롬프트·생각 수준이 과거 글 보완(summarize_with_checks)의 첫 요청과 같다. (시간 한도만 60초로 짧다)"""
+    env = gate_env
+    env.process(_gate(), _make_post("1", SIA))
+    daily = list(env.gemini.requests)
+    env.gemini.requests.clear()
+
+    tweet_summary_backfill.summarize_with_checks(_make_post("1", SIA), Counter(), tweet_term_fix.load_terms())
+
+    def shown(requests):
+        return [(request["model"], request["prompt"], request["config"].thinking_config) for request in requests]
+    assert len(daily) == 3 and shown(daily) == shown(env.gemini.requests)
+
+
+@pytest.mark.parametrize("source, mode", [
+    (GTE, "on"), (GOLD, "on"), (ALPHABET_KO, "on"), (DUV_ZH, "on"), (SIA, "check"), (IIT, "check"), (SIA, None),
+], ids=["en_long", "en_short", "ko", "zh", "ja_check", "ja_check_short", "ja_gate_off"])
+def test_other_sources_and_modes_use_base_model(gate_env, source, mode):
+    """영어·한국어·중국어 원문과 check·off 는 지금과 같은 프롬프트로 기본 모델에 첫 요청을 한다."""
+    env = gate_env
+    prompts = _base_prompts(env, source)
+
+    env.process(_gate(mode) if mode else None, _make_post("1", source))
+
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert {(request["source"], request["field"]): request["prompt"] for request in env.gemini.requests} == prompts
+    assert all(request["config"].thinking_config is None for request in env.gemini.requests)
+    assert env.stats["gemini_calls"] == len(prompts)
+    assert env.logs("첫 요청") == []
+
+
+def test_japanese_check_mode_saves_the_same_bytes_as_off(gate_env, monkeypatch):
+    """G-14: 일본어 원문 글도 check 의 저장 값이 off 와 바이트까지 같다."""
+    env = gate_env
+    env.gemini.base = {(SIA, TITLE): SIA_TITLE_WON, (SIA, SUMMARY): SIA_SUMMARY_WON, (IIT, T): IIT_BAD}
+    env.write_user("u1", _make_post("1", SIA), _make_post("2", IIT))
+    saved = {}
+    for mode in ("off", "check"):
+        monkeypatch.setenv("TWEET_QUALITY_GATE", mode)
+        env.gcs.store.clear()
+        env.main("u1")
+        saved[mode] = env.gcs.store[(BASE_YMD, AGG_FILE)]
+
+    assert saved["check"] == saved["off"]
+    assert env.gemini.sent(UPPER_MODEL) == []
+
+
+def test_reused_japanese_values_are_not_requested(gate_env):
+    """재사용한 필드는 일본어 원문이어도 요청하지 않는다. 없는 필드만 상위 모델로 만든다."""
+    env, post = gate_env, _make_post("1", SIA)
+    env.reuse = {post["url"]: {**post, T: "저장된 번역", SUMMARY: SIA_SUMMARY_WON}}
+
+    [result] = env.process(_gate(), post)
+
+    assert (result[T], result[TITLE], result[SUMMARY]) == ("저장된 번역", PASSING[TITLE], SIA_SUMMARY_WON)
+    assert [(request["model"], request["field"]) for request in env.gemini.requests] == [(UPPER_MODEL, TITLE)]
+
+
+@pytest.mark.parametrize("blocked", ["cooldown", "calls", "seconds"])
+def test_japanese_first_request_uses_base_model_when_upper_model_is_blocked(gate_env, blocked):
+    """재요청 쿨다운 중이거나 실행 한도(횟수·시간)가 찼으면 기본 모델과 지금의 프롬프트로 첫 요청을 한다."""
+    env, gate = gate_env, _gate()
+    prompts = _base_prompts(env, SIA)
+    if blocked == "cooldown":
+        tweet_summarizer._gemini_blocked_until_by_key["quality_retry"] = env.time.now + 1
+    elif blocked == "calls":
+        gate.retry_calls = 40
+    else:
+        gate.retry_seconds = 180.0
+
+    env.process(gate, _make_post("1", SIA))
+
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert {(request["source"], request["field"]): request["prompt"] for request in env.gemini.requests} == prompts
+    assert env.stats["gemini_calls"] == 3
+    assert gate.first_request_calls == 0 and gate.first_request_usage == Counter()
+    assert gate.stats == Counter(checked=3)
+    assert env.logs("첫 요청") == []
+    assert env.logs("상위 모델 한도") == {"cooldown": [], "calls": [_limit_log("횟수 40회")],
+                                         "seconds": [_limit_log("시간 180초")]}[blocked]
+
+
+@pytest.mark.parametrize("answer", [_api_error(400, "INVALID_ARGUMENT", "bad request"), None, "", " \n"],
+                         ids=["api_error", "no_text", "empty", "blank"])
+def test_japanese_first_request_falls_back_to_base_model_once(gate_env, answer):
+    """상위 모델의 첫 답이 실패 문구나 공백뿐이면 그 필드만 기본 모델과 지금의 프롬프트로 한 번 요청한다. 호출은 2회로 센다."""
+    env, gate, post = gate_env, _gate(), _make_post("1", SIA)
+    prompts = _base_prompts(env, SIA)
+    env.gemini.upper[(SIA, TITLE)] = [answer]
+    env.gemini.base[(SIA, TITLE)] = SIA_TITLE_WON
+
+    [result] = env.process(gate, post)
+
+    assert result[TITLE] == SIA_TITLE_YEN      # 기본 모델의 답도 교정·검사한다
+    assert [(request["model"], request["field"]) for request in env.gemini.requests] == [
+        (UPPER_MODEL, T), (UPPER_MODEL, TITLE), (BASE_MODEL, TITLE), (UPPER_MODEL, SUMMARY)]
+    assert env.gemini.requests[2]["prompt"] == prompts[(SIA, TITLE)]
+    assert env.gemini.requests[2]["config"].thinking_config is None
+    assert env.stats["gemini_calls"] == 4
+    assert gate.first_request_calls == 3 and gate.first_request_usage["calls"] == 3
+    assert gate.stats == Counter(checked=3, fixed=1)
+    assert env.logs("기본 모델로 요청") == [_fallback_log(post["url"], TITLE)]
+
+
+def test_japanese_first_request_failure_of_both_models_saves_error_text(gate_env):
+    """기본 모델도 실패하면 지금처럼 실패 문구를 저장하고 더 요청하지 않는다. (다음 배치가 다시 요청한다)"""
+    env, gate = gate_env, _gate()
+    error = _api_error(400, "INVALID_ARGUMENT", "bad request")
+    env.gemini.upper[(IIT, T)], env.gemini.base[(IIT, T)] = [error], error
+
+    [post] = env.process(gate, _make_post("1", IIT))
+
+    assert post[T] == tweet_summarizer.API_ERROR_TEXT
+    assert [request["model"] for request in env.gemini.requests] == [UPPER_MODEL, BASE_MODEL]
+    assert env.stats["gemini_calls"] == 2
+    assert gate.stats == Counter()
+
+
+def test_japanese_first_request_timeout_blocks_only_upper_model(gate_env):
+    """첫 요청이 시간을 넘기면 재요청과 같은 쿨다운에 들어간다. 남은 필드는 기본 모델로 만들고 전역 쿨다운은 걸리지 않는다."""
+    env, gate, post = gate_env, _gate(), _make_post("1", SIA)
+    env.gemini.upper[(SIA, T)] = [httpx2.ReadTimeout("timed out")]
+    env.gemini.base[(SIA, SUMMARY)] = SIA_SUMMARY_WON
+
+    [result] = env.process(gate, post)
+
+    assert [(request["model"], request["field"]) for request in env.gemini.requests] == [
+        (UPPER_MODEL, T), (BASE_MODEL, T), (BASE_MODEL, TITLE), (BASE_MODEL, SUMMARY)]
+    assert (result[T], result[TITLE], result[SUMMARY]) == (PASSING[T], PASSING[TITLE], SIA_SUMMARY_YEN)
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert list(tweet_summarizer._gemini_blocked_until_by_key) == ["quality_retry"]
+    assert gate.stats == Counter(checked=3, fixed=1, flagged=1, unresolved=1, retry_blocked=1)
+
+
+@pytest.mark.parametrize("source, name, bad, good", [
+    (IIT, T, IIT_BAD, IIT_GOOD),
+    (SIA, SUMMARY, SIA_SUMMARY_YEN, SIA_SUMMARY_YEN.replace("미州", "미주")),
+], ids=["translation", "summary"])
+@pytest.mark.parametrize("first_model", [UPPER_MODEL, BASE_MODEL])
+def test_flagged_japanese_first_answer_is_retried_with_instruction_once(gate_env, source, name, bad, good, first_model):
+    """첫 답이 걸리면 재요청으로 이어지고, 재요청 프롬프트에 공통 지시는 한 번만 들어간다. 기본 모델로 돌아간 첫 답도 같다."""
+    env, gate = gate_env, _gate()
+    prompts = _base_prompts(env, source)
+    env.gemini.base[(source, name)] = bad
+    env.gemini.upper[(source, name)] = [bad if first_model == UPPER_MODEL else "", good]
+
+    [post] = env.process(gate, _make_post("1", source))
+
+    assert post[name] == good
+    instruction = tweet_quality_check.first_request_instructions(source)[name]
+    retry = env.gemini.requests[-1]
+    assert (retry["model"], retry["field"]) == (UPPER_MODEL, name)
+    assert retry["prompt"] == "\n".join([prompts[(source, name)], instruction, tweet_quality_check.RETRY_KEEP_IDENTIFIERS,
+                                         tweet_quality_check.retry_instruction(bad, source, _problem(bad, source, name), name)])
+    assert retry["prompt"].count(instruction) == 1
+    assert gate.stats == Counter(checked=len(prompts), flagged=1, retry_passed=1)
+    assert gate.retry_calls == gate.retry_usage["calls"] == 1 and gate.first_request_calls == len(prompts)
+
+
+def test_japanese_first_requests_do_not_use_up_the_call_limit(gate_env):
+    """첫 요청은 횟수 한도(40회)에 넣지 않는다. 40건을 넘겨도 첫 요청과 재요청을 계속한다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+
+    results = env.process(gate, *[_make_post(f"ja{i}", IIT) for i in range(42)], _make_post("en", GOLD))
+
+    assert env.gemini.sent(UPPER_MODEL) == [(IIT, T)] * 42 + [(GOLD, T)]
+    assert results[-1][T] == GOLD_GOOD
+    assert (gate.first_request_calls, gate.retry_calls) == (42, 1)
+    assert env.logs("상위 모델 한도") == []
+
+
+def test_japanese_first_request_time_counts_toward_the_time_budget(gate_env):
+    """첫 요청에 쓴 시간도 실행당 180초에 넣는다. 다 쓰면 일본어 원문의 첫 요청은 기본 모델로 하고 재요청은 하지 않는다."""
+    env, gate = gate_env, _gate()
+    env.gemini.seconds = {UPPER_MODEL: 45, BASE_MODEL: 100}
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD, GOLD_GOOD]
+    gold, late = _make_post("en1", GOLD), _make_post("ja5", IIT)
+
+    results = env.process(gate, *[_make_post(f"ja{i}", IIT) for i in range(3)], gold, late, _make_post("en2", GOLD))
+
+    # 첫 요청 45초 x 3 + 재요청 45초 = 180초
+    assert env.gemini.sent(UPPER_MODEL) == [(IIT, T)] * 3 + [(GOLD, T)]
+    assert env.gemini.sent(BASE_MODEL) == [(GOLD, T), (IIT, T), (GOLD, T)]
+    assert gate.retry_seconds == 180
+    assert (results[3][T], results[5][T]) == (GOLD_GOOD, GOLD_BAD)
+    assert env.logs("상위 모델 한도") == [_limit_log("시간 180초")]
+
+
+def test_upper_model_usage_log_counts_japanese_first_requests_separately(gate_env, monkeypatch):
+    """G-20: 일본어 원문의 첫 요청은 재요청과 따로 세고(a + b = calls), 기본 모델 호출은 섞이지 않는다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper = {(IIT, T): [_overloaded_error(), IIT_BAD, IIT_GOOD],                          # 503 뒤 걸린 답, 재요청 통과
+                        (SIA, TITLE): [_api_error(400, "INVALID_ARGUMENT", "bad request")],         # 실패 -> 기본 모델
+                        (GOLD, T): [GOLD_GOOD]}
+    env.write_user("u1", _make_post("1", IIT), _make_post("2", GOLD))
+    env.write_user("u2", _make_post("3", SIA), _make_post("4", GTE))
+
+    env.main("u1", "u2")
+
+    # 상위 모델 첫 요청 4건(IIT 1, SIA 3), 재요청 2건(IIT, GOLD)
+    assert len(env.gemini.sent(UPPER_MODEL)) == 7
+    assert env.logs("상위 모델 사용") == [
+        ("INFO", f"{MODEL_USAGE_LOG}6건 (재요청 2건, 일본어 원문 첫 요청 4건) · 성공 5건 · 실패 1건 · API 요청 7회")]
+    # 첫 요청 수: 일본어 4 + 기본 모델로 돌아간 1 + 영어 4
+    assert len(env.gemini.sent(BASE_MODEL)) == 5
+    assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 9회")]
+
+
+@pytest.mark.parametrize("blank", ["", " \n"], ids=["empty", "blank"])
+def test_upper_model_usage_log_counts_blank_answers_as_failures(gate_env, monkeypatch, blank):
+    """G-20: 게이트가 쓰지 못한 빈 답은 첫 요청이든 재요청이든 성공이 아니라 실패로 센다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper = {(IIT, T): [blank, IIT_GOOD], (GOLD, T): [blank]}
+    first = _make_post("1", IIT)
+    env.write_user("u1", first, _make_post("2", IIT), _make_post("3", GOLD))
+
+    results = env.main("u1")
+
+    assert [post[T] for post in results] == [PASSING[T], IIT_GOOD, GOLD_BAD]
+    assert env.logs("쓸 수 있는 답을 받지 못해") == [_fallback_log(first["url"], T)]
+    assert env.logs("상위 모델 사용") == [
+        ("INFO", f"{MODEL_USAGE_LOG}3건 (재요청 1건, 일본어 원문 첫 요청 2건) · 성공 1건 · 실패 2건 · API 요청 3회")]
+
+
+def test_japanese_first_request_uses_injected_client(gate_env, mocker, monkeypatch):
+    """main 에 준 client 로 첫 요청도 한다."""
+    env = gate_env
+    env.write_user("u1", _make_post("1", IIT))
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    get_client = mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=GeminiConfigError("키 없음"))
+
+    assert env.main("u1", client=env.gemini)[0][T] == PASSING[T]
+    assert env.gemini.sent(UPPER_MODEL) == [(IIT, T)]
+    get_client.assert_not_called()
+
+
+def test_japanese_first_request_error_falls_back_to_base_model(gate_env, monkeypatch):
+    """G-12: 첫 요청을 준비하다 예외가 나면 ERROR 를 남기고 기본 모델로 요청한다. 보내지 않은 상위 모델 요청은 세지 않는다."""
+    env, gate, post = gate_env, _gate(), _make_post("1", IIT)
+    monkeypatch.setattr(tweet_quality_check, "first_request_instructions", MagicMock(side_effect=RuntimeError("지시 고장")))
+
+    [result] = env.process(gate, post)
+
+    assert result[T] == PASSING[T]
+    assert env.gemini.sent(BASE_MODEL) == [(IIT, T)] and env.gemini.sent(UPPER_MODEL) == []
+    assert env.stats["gemini_calls"] == 1 and gate.first_request_calls == 0
+    assert [log for log in _logs(env.caplog) if log[0] == "ERROR"] == [
+        ("ERROR", f"[품질 검사] 오류가 나 기본 모델로 첫 요청을 합니다 ({T}): {post['url']} => RuntimeError: 지시 고장")]
+
+
+def test_japanese_first_request_propagates_config_error(gate_env, mocker):
+    """G-12: 첫 요청에서 난 설정 오류(GeminiConfigError)는 그대로 올린다. 기본 모델로 다시 해 보지 않는다."""
+    get_client = mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=GeminiConfigError("키 없음"))
+
+    with pytest.raises(GeminiConfigError):
+        gate_env.process(_gate(), _make_post("1", IIT))
+    get_client.assert_called_once()
+    assert gate_env.gemini.requests == []
+
+
+# --- 독립 검증에서 더한 경우 (한도·쿨다운·실패가 겹칠 때) ---
+
+def _usage_log(retries, firsts, succeeded, requests):
+    calls = retries + firsts
+    return "INFO", (f"{MODEL_USAGE_LOG}{calls}건 (재요청 {retries}건, 일본어 원문 첫 요청 {firsts}건) "
+                    f"· 성공 {succeeded}건 · 실패 {calls - succeeded}건 · API 요청 {requests}회")
+
+
+def test_time_budget_used_up_by_japanese_first_requests_blocks_retries(gate_env, monkeypatch):
+    """일본어 원문의 첫 요청만으로 180초를 다 쓰면 뒤의 걸린 필드는 영어 글도 재요청하지 못한다. 교정한 값을 저장하고 미해결·한도로 센다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.seconds = {UPPER_MODEL: 45, BASE_MODEL: 1}
+    env.gemini.upper[(IIT, T)] = [IIT_GOOD, IIT_GOOD, IIT_GOOD, IIT_BAD]      # 한도를 다 쓴 마지막 첫 요청의 답이 걸린다
+    env.gemini.base = {(GOLD, T): GOLD_BAD, (MRAM, T): MRAM_NO_LINK, (IIT, T): f"{IIT_GOOD} "}
+    ja_posts, gold, mram, late = [_make_post(f"ja{i}", IIT) for i in range(4)], *(
+        _make_post(tag, source) for tag, source in (("en1", GOLD), ("en2", MRAM), ("ja4", IIT)))
+    env.write_user("u1", *ja_posts)
+    env.write_user("u2", gold, mram, late)
+
+    results = env.main("u1", "u2")
+
+    assert [post[T] for post in results] == [IIT_GOOD] * 3 + [IIT_BAD, GOLD_BAD, MRAM_FIXED, f"{IIT_GOOD} "]
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == results
+    assert env.gemini.sent(UPPER_MODEL) == [(IIT, T)] * 4
+    assert env.gemini.sent(BASE_MODEL) == [(GOLD, T), (MRAM, T), (IIT, T)]
+    assert env.logs("상위 모델 한도") == [_limit_log("시간 180초")]
+    assert env.logs("상위 모델로 다시 요청") == []
+    assert [message.split()[3:5] for _, message in env.logs("[품질 검사 미해결]")] == [[ja_posts[3]["url"], T], [gold["url"], T]]
+    assert env.logs("품질 검사 집계") == _summary_logs(checked=7, fixed=1, flagged=2, unresolved=2, retry_blocked=2)
+    assert env.logs("상위 모델 사용") == [_usage_log(retries=0, firsts=4, succeeded=4, requests=4)]
+    assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 7회")]
+
+
+def test_time_of_failed_upper_model_calls_counts_toward_the_budget(gate_env):
+    """답을 받지 못한 상위 모델 호출의 시간도 180초에 넣는다. (느린 장애가 배치를 끌지 않게)"""
+    env, gate = gate_env, _gate()
+    env.gemini.seconds = {UPPER_MODEL: 60}
+    env.gemini.upper = {(IIT, T): [None, ""], (GOLD, T): [None, GOLD_GOOD]}
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+
+    results = env.process(gate, _make_post("1", IIT), _make_post("2", IIT), _make_post("3", GOLD), _make_post("4", GOLD))
+
+    assert [post[T] for post in results] == [PASSING[T], PASSING[T], GOLD_BAD, GOLD_BAD]
+    assert env.gemini.sent(UPPER_MODEL) == [(IIT, T), (IIT, T), (GOLD, T)] and gate.retry_seconds == 180
+    # 세 번째 글은 재요청이 실패한 것이라 "한도·쿨다운으로 재요청하지 못한 필드"에 넣지 않는다
+    assert gate.stats == Counter(checked=4, flagged=2, unresolved=2, retry_blocked=1)
+
+
+def test_upper_model_timeout_in_japanese_post_lets_later_posts_use_base_model(gate_env, monkeypatch):
+    """
+    일본어 글의 번역이 상위 모델에서 시간 초과하면 그 글의 제목·요약과 뒤의 글은 기본 모델로 만들고, 걸려도 재요청하지 않는다.
+    전역 쿨다운은 걸리지 않아 배치가 끝까지 가고, 쿨다운(600초)이 지난 다음 실행은 다시 상위 모델을 쓴다.
+    """
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.upper[(SIA, T)] = [httpx2.ReadTimeout("timed out")]
+    env.gemini.base = {(SIA, SUMMARY): SIA_SUMMARY_WON, (GOLD, T): GOLD_BAD}
+    env.write_user("u1", _make_post("1", SIA), _make_post("2", GOLD))
+    env.write_user("u2", _make_post("3", GTE), _make_post("4", IIT))
+
+    sia, gold, gte, iit = env.main("u1", "u2")
+
+    assert (sia[T], sia[TITLE], sia[SUMMARY]) == (PASSING[T], PASSING[TITLE], SIA_SUMMARY_YEN)
+    assert gold[T] == GOLD_BAD and iit[T] == PASSING[T]
+    assert {name: gte[name] for name in PASSING} == PASSING
+    assert env.gemini.sent(UPPER_MODEL) == [(SIA, T)]
+    assert len(env.gemini.sent(BASE_MODEL)) == 8
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    [error] = [message for level, message in _logs(env.caplog) if level == "ERROR"]
+    assert error.endswith("이후 600초 동안 'quality_retry' 용 Gemini API 호출만 건너뜁니다.")
+    assert env.logs("상위 모델 한도") == [] and env.logs("상위 모델로 다시 요청") == []
+    assert env.logs("품질 검사 집계") == _summary_logs(checked=8, fixed=1, flagged=2, unresolved=2, retry_blocked=2)
+    assert env.logs("상위 모델 사용") == [_usage_log(retries=0, firsts=1, succeeded=0, requests=1)]
+    assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 9회")]
+
+    env.time.now += tweet_summarizer.GEMINI_COOLDOWN
+    env.write_user("u3", _make_post("5", IIT))
+    env.main("u3")
+    assert env.gemini.sent(UPPER_MODEL) == [(SIA, T), (IIT, T)]
+
+
+def test_japanese_first_request_during_global_cooldown_calls_nothing(gate_env):
+    """기본 모델이 막힌 전역 쿨다운 중에는 상위 모델도 부르지 않는다. 지금처럼 실패 문구를 저장한다."""
+    env, gate = gate_env, _gate()
+    tweet_summarizer._gemini_blocked_until = env.time.now + 1
+
+    [post] = env.process(gate, _make_post("1", IIT))
+
+    assert post[T] == tweet_summarizer.API_ERROR_TEXT
+    assert env.gemini.requests == []
+    assert env.stats["gemini_calls"] == 1 and gate.first_request_calls == 0 and gate.stats == Counter()
+
+
+def test_gate_keeps_best_answer_when_limit_is_reached_between_retries(gate_env):
+    """G-10: 필드의 첫 재요청 뒤에 한도가 차면 두 번째는 하지 않고, 그때까지 가장 적게 걸린 값(재요청한 답)을 저장한다."""
+    env, gate = gate_env, _gate()
+    gate.retry_calls = 39
+    env.gemini.base[(IBM, T)] = IBM_BAD_2
+    env.gemini.upper[(IBM, T)] = [IBM_BAD_1, "통과할 답입니다."]
+
+    [post] = env.process(gate, _make_post("1", IBM))
+
+    assert post[T] == IBM_BAD_1
+    assert env.gemini.sent(UPPER_MODEL) == [(IBM, T)]
+    assert gate.stats == Counter(checked=1, flagged=1, unresolved=1, retry_blocked=1)
+    assert env.logs("상위 모델 한도") == [_limit_log("횟수 40회")]
+
+
+def test_retry_instruction_is_made_from_the_corrected_answer(gate_env):
+    """재요청의 지시는 Gemini 가 돌려준 글자가 아니라 교정한 값으로 만든다. (이미 고친 통화를 틀렸다고 하지 않는다)"""
+    env = gate_env
+    # 첫 답과 재요청한 답 모두 통화(교정된다)와 한자(걸린다)가 틀렸다
+    env.gemini.upper[(SIA, SUMMARY)] = [SIA_SUMMARY_WON, SIA_SUMMARY_WON, SIA_SUMMARY_YEN.replace("미州", "미주")]
+    problem = _problem(SIA_SUMMARY_YEN, SIA, SUMMARY)
+    corrected, raw = (tweet_quality_check.retry_instruction(value, SIA, problem, SUMMARY) for value in (SIA_SUMMARY_YEN, SIA_SUMMARY_WON))
+    assert corrected != raw
+
+    env.process(_gate(), _make_post("1", SIA))
+
+    retries = env.gemini.requests[3:]
+    assert len(retries) == 2
+    for request in retries:
+        assert request["prompt"].endswith(f"\n{corrected}")
+
+
+def test_passing_retry_answer_is_saved_as_is_except_preface(gate_env):
+    """재요청한 답도 첫 답과 같이 다룬다: 머리말만 지우고, 통과하면 앞뒤 공백까지 그대로 저장한다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base = {(GOLD, T): GOLD_BAD, (GTE, T): GTE_BAD}
+    env.gemini.upper = {(GOLD, T): [f"다음은 한국어 번역입니다:\n\n---\n{GOLD_GOOD}"], (GTE, T): [f" {GTE_GOOD}\n\n"]}
+
+    gold, gte = env.process(gate, _make_post("1", GOLD), _make_post("2", GTE))
+
+    assert (gold[T], gte[T]) == (GOLD_GOOD, f" {GTE_GOOD}\n\n")
+    assert gate.stats == Counter(checked=4, fixed=1, flagged=2, retry_passed=2)
+
+
+def test_error_while_checking_retry_answer_keeps_raw_first_answer(gate_env, monkeypatch):
+    """G-12: 재요청한 답을 검사하다 예외가 나도 Gemini 가 처음 돌려준 값(교정하기 전)이 남는다. 쓴 상위 모델 호출은 그대로 센다."""
+    env, gate = gate_env, _gate()
+    first_answer = f"다음은 한국어 번역입니다:\n\n---\n{GOLD_BAD}"
+    env.gemini.base[(GOLD, T)] = first_answer
+    monkeypatch.setattr(tweet_quality_check, "find_value_problem",
+                        MagicMock(side_effect=[_problem(GOLD_BAD, GOLD, T), RuntimeError("검사 고장")]))
+
+    [post] = env.process(gate, _make_post("1", GOLD))
+
+    assert post[T] == first_answer
+    assert [level for level, _ in _logs(env.caplog) if level == "ERROR"] == ["ERROR"]
+    assert gate.retry_usage == Counter(calls=1, requests=1, succeeded=1)
+
+
+def test_main_aborts_when_retry_hits_config_error(gate_env, mocker, monkeypatch):
+    """G-12: 재요청에서 난 설정 오류는 main 까지 올라가 중단한다. 앞 사용자까지 저장한 누적 파일은 남고 걸린 글은 저장되지 않는다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.write_user("u1", _make_post("1", MRAM))
+    env.write_user("u2", _make_post("2", GOLD))
+    mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=[env.gemini, env.gemini, GeminiConfigError("키 없음")])
+
+    with pytest.raises(SystemExit) as exit_info:
+        env.main("u1", "u2")
+
+    assert exit_info.value.code == 1
+    assert [post["id"] for post in env.gcs.get(BASE_YMD, AGG_FILE)] == ["1"]
+    assert not (env.data_dir / "summarized_posts.json").exists()
+
+
+def test_backfill_summarize_post_does_not_go_through_gate(gate_env, monkeypatch):
+    """단건 URL CLI 의 --mode daily 가 쓰는 summarize_post 는 환경 변수가 on 이어도 게이트를 거치지 않는다. 일본어 원문도 기본 모델이다."""
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env = gate_env
+    env.gemini.base[(IIT, T)] = IIT_BAD
+
+    assert tweet_summary_backfill.summarize_post(_make_post("1", IIT), Counter())[T] == IIT_BAD
+    assert env.gemini.sent(BASE_MODEL) == [(IIT, T)] and env.gemini.sent(UPPER_MODEL) == []
+    assert env.logs("품질 검사") == []
+
+
+# 끝 줄이 아닌 곳의 링크라 자동 교정으로 되살리지 못한다 (실제로 저장된 글)
+APPLE = ("#Apple reportedly plans its most new iPhones in a single year in 2027, plus its first smart glasses; Bloomberg's Mark Gurman expects "
+         "at least the glasses to be unveiled at WWDC in June—though plans could change.More: \ntrendforce.com/news/  \n$AAPL")
+APPLE_NO_LINK = "애플이 2027년에 연간 기준 역대 최다 신형 아이폰과 첫 스마트 안경을 출시할 계획인 것으로 알려졌습니다."
+
+
+def test_gate_retries_translation_without_link_and_names_the_link(gate_env):
+    """G-3: 원문의 링크가 빠진 번역도 걸리고, 재요청의 지시에 빠진 링크를 적어 준다."""
+    env, gate = gate_env, _gate()
+    good = f"{APPLE_NO_LINK}\n자세히 보기:\ntrendforce.com/news/\n$AAPL"
+    env.gemini.base[(APPLE, T)] = APPLE_NO_LINK
+    env.gemini.upper[(APPLE, T)] = [good]
+
+    [post] = env.process(gate, _make_post("1", APPLE))
+
+    assert post[T] == good
+    assert env.gemini.requests[-1]["prompt"].endswith(f"{tweet_quality_check.RETRY_CHANGED_LINKS}\ntrendforce.com/news/")
+    assert gate.stats == Counter(checked=1, flagged=1, retry_passed=1)
+
+
+def test_gate_checks_other_fields_when_one_field_failed(gate_env):
+    """G-9: 앞 필드의 첫 값이 실패 문구여도 같은 글의 나머지 필드는 검사하고 다시 요청한다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base = {(RAMP, T): _api_error(400, "INVALID_ARGUMENT", "bad request"), (RAMP, TITLE): RAMP_TITLE_BAD}
+    env.gemini.upper[(RAMP, TITLE)] = [RAMP_TITLE_GOOD]
+
+    [post] = env.process(gate, _make_post("1", RAMP))
+
+    assert (post[T], post[TITLE]) == (tweet_summarizer.API_ERROR_TEXT, RAMP_TITLE_GOOD)
+    assert env.gemini.sent(UPPER_MODEL) == [(RAMP, TITLE)]
+    assert gate.stats == Counter(checked=2, flagged=1, retry_passed=1)
+
+
+def test_field_corrected_only_in_a_middle_answer_is_counted_once(gate_env):
+    """자동 교정 집계: 첫 답과 마지막 답은 고칠 것이 없고 가운데 답만 고쳤어도 교정한 필드 하나로 센다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [f"다음은 한국어 번역입니다:\n\n---\n{GOLD_BAD}", GOLD_GOOD]
+
+    [post] = env.process(gate, _make_post("1", GOLD))
+
+    assert post[T] == GOLD_GOOD
+    assert gate.stats == Counter(checked=1, fixed=1, flagged=1, retry_passed=1)
+
+
+def test_process_posts_rejects_gate_with_empty_gemini_options(gate_env):
+    """G-17: gemini_options 가 빈 dict 여도 함께 주면 ValueError. (extra_instructions 의 빈 dict 와 같다)"""
+    with pytest.raises(ValueError, match="quality_gate"):
+        tweet_summarizer.process_posts("없는 파일", [], quality_gate=_gate(), gemini_options={})
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_logs_and_saved_values_match_actual_calls_when_failures_are_mixed(gate_env, mocker, monkeypatch, seed):
+    """
+    통과·걸림·빈 답·글 없는 응답·400·503·연결 오류·시간 초과를 마구 섞어, 실제 호출 기록에서 따로 센 수와 집계 로그를 맞춰 본다.
+    한도와 쿨다운도 섞인다. 필드마다 쓸 수 있는 답이 하나라도 있었으면 실패 문구나 빈 값이 저장되지 않고, 걸린 채 저장된 필드는 모두 미해결로 남는다.
+    """
+    env, rng = gate_env, random.Random(seed)
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    monkeypatch.setattr(tweet_summarizer, "QUALITY_RETRY_MAX_CALLS_PER_RUN", rng.choice([2, 5, 40]))
+    monkeypatch.setattr(tweet_summarizer, "GEMINI_COOLDOWN", rng.choice([5.0, 600.0]))
+    # 원문이 겹치지 않아 (원문, 필드)로 어느 글의 필드인지 알 수 있다. (#숫자는 언어 판별에서 빠진다)
+    posts = [_make_post(str(i), f"{rng.choice([GOLD, IBM, GTE, RAMP, SIA, IIT, IIT, ALPHABET_KO])}\n#{i}") for i in range(12)]
+    env.write_user("u1", *posts[:6])
+    env.write_user("u2", *posts[6:])
+    kinds = ["pass"] * 9 + ["flagged"] * 6 + ["blank", None, 400, 503, 503, "connect"] + ["timeout"] * (seed % 2)
+
+    def generate_content(model, contents, config):
+        name, source = _kind_and_text(contents)
+        env.time.now += rng.choice([1, 10, 40]) if model == UPPER_MODEL else 1
+        kind = rng.choice(kinds)
+        answer = {"pass": PASSING[name], "flagged": f"{PASSING[name]} 램p" + rng.choice(["", " 텍sa스"]), "blank": " \n", None: None,
+                  400: _api_error(400, "INVALID_ARGUMENT", "bad request"), 503: _overloaded_error(),
+                  "connect": httpx2.ConnectError("끊김"), "timeout": httpx2.ReadTimeout("timed out")}[kind]
+        requests.append((model, answer))
+        if isinstance(answer, Exception):
+            raise answer
+        return _empty_response() if answer is None else _ok_response(answer)
+
+    requests, calls, call_gemini_api = [], [], tweet_summarizer.call_gemini_api
+
+    def record_call(prompt_text, **options):
+        before = len(requests)
+        answer = call_gemini_api(prompt_text, **options)
+        name, source = _kind_and_text(prompt_text)
+        calls.append({"key": (source, name), "upper": options.get("model") == UPPER_MODEL, "answer": answer,
+                      "retry": "Your previous answer" in prompt_text, "sent": requests[before:]})
+        return answer
+
+    env.gemini.generate_content = generate_content
+    mocker.patch.object(tweet_summarizer, "call_gemini_api", record_call)
+
+    results = env.main("u1", "u2")
+
+    def usable(call):
+        return call["answer"] != tweet_summarizer.API_ERROR_TEXT and call["answer"].strip() != ""
+
+    def flagged(value, key):
+        return tweet_quality_check.find_value_problem(value, *key) is not None
+
+    # 상위 모델: 부르기로 한 호출은 모두 실제로 요청을 보냈고, 로그의 네 수가 그 기록과 같다
+    upper = [call for call in calls if call["upper"]]
+    assert all(call["sent"] and {model for model, _ in call["sent"]} == {UPPER_MODEL} for call in upper)
+    assert {model for call in calls if not call["upper"] for model, _ in call["sent"]} <= {BASE_MODEL}
+    assert env.logs("상위 모델 사용") == [_usage_log(
+        retries=sum(call["retry"] for call in upper), firsts=sum(not call["retry"] for call in upper),
+        succeeded=sum(isinstance(call["sent"][-1][1], str) and call["sent"][-1][1].strip() != "" for call in upper),
+        requests=sum(len(call["sent"]) for call in upper))]
+    assert env.logs("Gemini 호출") == [("INFO", f"Tweet 요약 집계 - Gemini 호출: {sum(not call['retry'] for call in calls)}회")]
+    assert all(call["upper"] for call in calls if call["retry"])
+    assert len(env.logs("상위 모델로 다시 요청")) == sum(call["retry"] for call in upper)
+    assert len(env.logs("일본어 원문이라 첫 요청부터")) == sum(not call["retry"] for call in upper)
+
+    # 필드마다: 저장한 값과 집계
+    counts, unresolved_keys = Counter(), set()
+    for post in results:
+        assert set(post) - {T, TITLE, SUMMARY} == {"url", "id", "created_at", "text"}      # 다른 키를 더하지 않는다
+        for name in (T, TITLE, SUMMARY):
+            field_calls = [call for call in calls if call["key"] == (post["text"], name)]
+            if not field_calls:
+                continue
+            key = (post["text"], name)
+            firsts, retries = ([call for call in field_calls if call["retry"] is retry] for retry in (False, True))
+            answers = [call["answer"] for call in field_calls if usable(call)]
+            if not usable(firsts[-1]):
+                assert post[name] == firsts[-1]["answer"] and not answers and not retries
+                continue
+            counts["checked"] += 1
+            assert post[name] in answers
+            if not flagged(firsts[-1]["answer"], key):
+                assert not retries and post[name] == firsts[-1]["answer"]
+                continue
+            counts["flagged"] += 1
+            scores = [len(tweet_quality_check.find_value_problem(answer, *key)["findings"]) if flagged(answer, key) else 0
+                      for answer in answers]
+            assert post[name] == answers[scores.index(min(scores))]
+            if min(scores) == 0:
+                counts["retry_passed"] += 1
+                continue
+            counts["unresolved"] += 1
+            unresolved_keys.add((post["url"], name))
+            counts["retry_blocked"] += len(retries) < 2 and (not retries or usable(retries[-1]))
+    assert env.logs("품질 검사 집계") == _summary_logs(**counts)
+    assert {tuple(message.split()[3:5]) for _, message in env.logs("[품질 검사 미해결]")} == unresolved_keys
+    assert len(env.logs("상위 모델 한도")) <= 1
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == results
+
+
+# --- 재요청에만 넣는 식별자 지시 (RETRY_KEEP_IDENTIFIERS) ---
+
+# 자동 교정으로 되살리지 못하는 링크와 国内(DOMESTIC_WORDS_INSTRUCTION 이 붙는다)가 있는 일본어 원문의 긴 글
+SIA_LINK = f"{SIA}\n\n国内の動向は semiconductors.org/news/ を参照。"
+RETRY_PROMPT_CASES = [
+    # 언어, 원문, 필드, 걸리는 값, 사유 (금액은 일본어 원문만, 링크는 번역만 본다)
+    ("en", GTE, (T, TITLE, SUMMARY), "트레이ダー의 포지션을 추적합니다.", "mixed_script"),
+    ("en", GTE, (T, TITLE, SUMMARY), "GTE has launched Edge.", "non_korean"),
+    ("en", APPLE, (T,), APPLE_NO_LINK, "link_changed"),
+    ("ja", SIA, (T, TITLE, SUMMARY), "블룸버グ에 따르면 반도체 판매가 늘었습니다.", "mixed_script"),
+    ("ja", SIA, (T, TITLE, SUMMARY), "10月の世界半導体販売", "non_korean"),
+    ("ja", SIA, (T, TITLE, SUMMARY), "10월 세계 반도체 판매액은 500억 달러였습니다.", "amount_mismatch"),
+    ("ja", SIA_LINK, (T,), "10월 세계 반도체 판매액이 2.5배로 늘었습니다.", "link_changed"),
+    ("ko", ALPHABET_KO, (TITLE, SUMMARY), "JP모건, 알파벳을 2027년 탑픽으로 선ding", "mixed_script"),
+    ("zh", DUV_ZH, (T,), "중국이 확보한 노광기는 약 396台입니da.", "mixed_script"),
+]
+
+
+@pytest.mark.parametrize("source, name, bad, reason", [
+    pytest.param(source, name, bad, reason, id=f"{lang}-{name}-{reason}")
+    for lang, source, names, bad, reason in RETRY_PROMPT_CASES for name in names])
+def test_every_retry_prompt_has_identifier_instruction_between_the_others(gate_env, source, name, bad, reason):
+    """
+    G-3: 원문 언어·필드·사유와 관계없이 모든 재요청(두 번째 포함)에 식별자 지시가 한 번 들어간다. 자리는 첫 요청 지시 뒤, 사유별 지시 앞이다.
+    같은 글의 첫 요청에는 없다.
+    """
+    env, gate = gate_env, _gate()
+    prompts, problem = _base_prompts(env, source), _problem(bad, source, name)
+    assert problem["reason"] == reason
+    japanese = tweet_quality_check.has_kana(source)
+    env.gemini.base[(source, name)] = bad
+    env.gemini.upper[(source, name)] = [bad] * (2 if japanese else 1) + ["통과하는 답입니다. semiconductors.org/news/ trendforce.com/news/"]
+
+    env.process(gate, _make_post("1", source))
+
+    first_instructions, keep = tweet_quality_check.first_request_instructions(source), tweet_quality_check.RETRY_KEEP_IDENTIFIERS
+    firsts, retries = env.gemini.requests[:-2], env.gemini.requests[-2:]
+    assert gate.retry_calls == 2 and [(retry["model"], retry["field"]) for retry in retries] == [(UPPER_MODEL, name)] * 2
+    for retry in retries:
+        assert retry["prompt"] == "\n".join([prompts[(source, name)], first_instructions[name], keep,
+                                             tweet_quality_check.retry_instruction(bad, source, problem, name)])
+        assert retry["prompt"].count(keep) == 1
+    first_prompts = [request["prompt"] for request in firsts if request["field"] == name]
+    assert first_prompts == [f"{prompts[(source, name)]}\n{first_instructions[name]}" if japanese else prompts[(source, name)]]
+
+
+def test_first_requests_have_no_identifier_instruction(gate_env):
+    """첫 요청(기본 모델, 일본어 원문의 상위 모델, 거기서 기본 모델로 돌아간 것)에는 원문에 티커·모델 이름이 있어도 식별자 지시가 없다."""
+    env, gate = gate_env, _gate()
+    env.gemini.upper[(IIT, T)] = [""]      # 기본 모델로 돌아간다
+    sources = [GTE, IBM, ALPHABET_KO, DUV_ZH, SIA, IIT, "Kimi K3.1 Pro と gpt-oss-120b を比べた。$NVDA", "gpt-oss-120b vs Three.js, $NKE"]
+
+    env.process(gate, *[_make_post(str(i), source) for i, source in enumerate(sources)])
+
+    assert (len(env.gemini.sent(BASE_MODEL)), len(env.gemini.sent(UPPER_MODEL)), gate.retry_calls) == (9, 5, 0)
+    for request in env.gemini.requests:
+        assert tweet_quality_check.RETRY_KEEP_IDENTIFIERS not in request["prompt"] and "one more exception" not in request["prompt"]

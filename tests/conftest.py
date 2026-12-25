@@ -618,3 +618,17 @@ class _ExternalGuardView:
 @pytest.fixture
 def external_guard():
     return _ExternalGuardView()
+
+
+# ============================================================
+# 외부 접속과 관계없는 테스트 공통 기본값
+# ============================================================
+
+@pytest.fixture(autouse=True)
+def _tweet_quality_gate_off(monkeypatch):
+    """
+    일일 요약의 품질 게이트(tweet_summarizer.build_quality_gate)를 기본으로 끈다. 운영 기본값은 on 이다.
+    기존 main 테스트의 가짜 Gemini 응답은 한글이 없는 표시 글자라, 켜져 있으면 모두 품질 검사에 걸려 다시 요청하기 때문이다.
+    게이트를 시험하는 테스트만 이 환경 변수를 따로 정하거나 지운다.
+    """
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "off")
