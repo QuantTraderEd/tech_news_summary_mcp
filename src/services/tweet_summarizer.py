@@ -31,6 +31,7 @@ site.addsitedir(pjt_home_path)
 from src.services import gcs_upload_json
 from src.services import gcs_download_json
 from src.services import gemini_config
+from src.services import tweet_quality_check
 from src.services import tweet_scrapper_post
 
 # 로깅 설정
@@ -395,7 +396,7 @@ def _get_reusable_value(reuse_candidate, field: str):
 KOREAN_TEXT_MIN_RATIO = 0.3
 
 # 한글 비율을 셀 때 원문에서 지우는 부분: URL, @계정, #태그, $티커
-_KOREAN_RATIO_EXCLUDE_PATTERN = re.compile(r"https?://\S+|[@#$]\w+")
+_KOREAN_RATIO_EXCLUDE_PATTERN = tweet_quality_check._KOREAN_RATIO_EXCLUDE_PATTERN
 
 def is_korean_text(text: str) -> bool:
     """
