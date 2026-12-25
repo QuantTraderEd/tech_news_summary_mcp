@@ -118,3 +118,79 @@ def test_summarizer_ratio_pattern_is_same_object():
         value = getattr(node, "value", None)
         assert isinstance(value, (ast.Attribute, ast.Name))
         assert getattr(value, "attr", getattr(value, "id", None)) == "_KOREAN_RATIO_EXCLUDE_PATTERN"
+
+
+# ------------------------------------------------------------------ P 번역 머리말 (strip_translation_preface)
+
+PREFACE_BODY = "수정된 시장 중립형(market neutral) 롱/숏 포트폴리오 현황.\n\n현금 70%, 주식 30%."
+
+# 2026-12-11 ~ 12-17 저장분에서 많이 나온 첫 줄 12가지
+FREQUENT_PREFACES = [
+    "다음은 요청하신 텍스트의 자연스러운 한국어 번역입니다.",
+    "다음은 요청하신 텍스트의 한국어 번역입니다:",
+    "다음은 제공해주신 텍스트의 자연스러운 한국어 번역입니다:",
+    "다음은 요청하신 텍스트의 자연스러운 한국어 번역입니다:",
+    "다음은 자연스러운 한국어 번역입니다:",
+    "다음은 제공해주신 텍스트의 한국어 번역입니다.",
+    "다음은 제공해주신 텍스트의 한국어 번역입니다:",
+    "다음은 한국어 번역입니다:",
+    "다음은 제시된 텍스트의 한국어 번역입니다:",
+    "다음은 제시된 텍스트의 자연스러운 한국어 번역입니다.",
+    "다음은 제시된 영문 텍스트의 자연스러운 한국어 번역입니다.",
+    "다음은 제시된 영문 텍스트의 한국어 번역입니다.",
+]
+# 끝에 메모가 붙어 하류(tech_news_search)의 패턴으로 지워지지 않은 첫 줄 4건
+PREFACES_WITH_NOTE = [
+    "다음은 요청하신 텍스트의 자연스러운 한국어 번역입니다. (금융/투자 업계의 실무적인 톤을 살렸습니다.)",
+    "다음은 자연스러운 한국어 번역입니다 (인터넷/커뮤니티 톤 반영):",
+    "다음은 자연스러운 한국어 번역입니다 (코인/주식 커뮤니티의 은어와 톤을 살렸습니다):",
+    "다음은 제시해주신 영문 텍스트의 한국어 번역입니다. 문장의 잘린 부분(colla...)은 문맥상 '금융붕괴(financial collapse)'를 "
+    "의미하므로 자연스럽게 완성하여 번역했습니다.",
+]
+ENGLISH_PREFACES = [
+    "Here is the translation into Korean:",
+    "Here is the translation of the text into Korean:",
+    "Here is the natural Korean translation of the text:",
+]
+
+
+@pytest.mark.parametrize("separator", ["\n\n---\n", "\n\n---\n\n"], ids=["body_next_line", "blank_line_before_body"])
+@pytest.mark.parametrize("preface", FREQUENT_PREFACES + PREFACES_WITH_NOTE + ENGLISH_PREFACES + ["아래는 번역된 텍스트입니다:"])
+def test_strip_translation_preface_removes_only_the_preface(preface, separator):
+    """P-1·P-2: 첫 줄과 빈 줄·구분선을 지우고 본문은 그대로 둔다. 본문 안의 구분선과 끝의 공백도 그대로다"""
+    for body in (PREFACE_BODY, f"{PREFACE_BODY}\n\n---\n\n이어지는 본문 \n"):
+        assert qc.strip_translation_preface(preface + separator + body) == (body, True)
+
+
+@pytest.mark.parametrize("ending", ["\n---", "\n\n---\n", " \n---  \n\n"])
+def test_strip_translation_preface_removes_last_separator_only_with_preface(ending):
+    """P-1: 값 끝에 홀로 남은 구분선은 머리말을 지웠을 때만 지운다"""
+    assert qc.strip_translation_preface(f"다음은 한국어 번역입니다:\n\n---\n{PREFACE_BODY}{ending}") == (PREFACE_BODY, True)
+    assert qc.strip_translation_preface(PREFACE_BODY + ending) == (PREFACE_BODY + ending, False)
+
+
+@pytest.mark.parametrize("value", [
+    "",
+    PREFACE_BODY,
+    "다음은 ERCOT의 전체 배치 제로 검증 및 감사 보고서입니다. ercot.com/files/docs/202…",
+    "다음은 2027년 메타의 주요 과제입니다:\n\n1. 2027년 상반기에 대기업용 AI 비서를 출시합니다.",
+    "다음은 삼성전자의 3분기 실적입니다.\n\n---\n매출 79조 원",                       # "번역"이 없음
+    "Here is the full report:\n\n---\n매출 79조 원",                                # translation 이 없음
+    "다음은 딥엘의 번역 품질 평가 결과입니다:\n\n1. 영어 92점",                          # 구분선이 없음
+    "다음은 한국어 번역입니다:\n---\n본문",                                           # 빈 줄이 없음 (마크다운 제목 꼴)
+    f"{PREFACE_BODY}\n\n다음은 한국어 번역입니다:\n\n---\n본문",                      # 첫 줄이 아님
+    "다음은 요청하신 텍스트의 한국어 번역입니다:",                                          # 본문이 없음
+    "다음은 요청하신 텍스트의 한국어 번역입니다:\n\n---\n",
+    "다음은 요청하신 텍스트의 한국어 번역입니다:\n\n---\n\n---",
+])
+def test_strip_translation_preface_leaves_other_values(value):
+    """P-3: 머리말이 아닌 첫 줄과 본문이 없는 값은 그대로 둔다"""
+    assert qc.strip_translation_preface(value) == (value, False)
+
+
+def test_backfill_does_not_strip_preface():
+    """일일 게이트만 머리말을 지운다. 과거 글 보완 도구의 결과는 그대로다"""
+    assert not hasattr(sb, "strip_translation_preface")
+    preface = f"다음은 한국어 번역입니다:\n\n---\n{PREFACE_BODY}"
+    assert sb.fix_summary_value(preface, "Updated mkt neutral long/short book.", tweet_term_fix.load_terms(),
+                                "translated_text") == (preface, [])

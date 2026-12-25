@@ -1,5 +1,5 @@
 """
-번역·제목·요약의 품질을 검사하고 고치는 함수 모음 (tweet_summary_backfill 의 명령들이 쓴다)
+번역·제목·요약의 품질을 검사하고 고치는 함수 모음 (일일 배치의 품질 게이트 tweet_summarizer.QualityGate 와 tweet_summary_backfill 의 명령들이 쓴다)
 
 Gemini 결과는 낱말 일부가 다른 문자로 깨지거나, 일본어가 남거나, 금액·링크가 원문과 달라질 수 있다. 여기서 확실한 것은 고치고,
 나머지는 걸린 곳을 찾아 다시 요청할 때 쓸 지시를 만든다. 글자만 다루는 순수 함수이며 GCS·Gemini 등 외부에 접속하지 않는다.
@@ -7,10 +7,11 @@ Gemini 결과는 낱말 일부가 다른 문자로 깨지거나, 일본어가 �
   fix_summary_value                              : 깨진 용어·통화·약어·끝 줄의 링크를 고친다
   find_value_problem                             : 품질 검사. 걸린 사유(REASON_*)와 걸린 곳을 돌려준다
   first_request_instructions, retry_instruction  : 첫 요청과 다시 요청할 때 프롬프트 끝에 덧붙이는 지시
+  strip_translation_preface                      : 번역 앞에 붙은 머리말을 지운다 (일일 게이트만 쓴다)
 
 tweet_summarizer 가 이 파일을 가져다 쓰므로, 여기서 tweet_summarizer·tweet_summary_backfill 을 import 하지 않는다. (순환 import)
 아래 주석의 RESUMMARIZE_MAX_ATTEMPTS·SUMMARIZE_MODEL 과 명령 이름(summarize·resummarize·restore-source·patch)은
-tweet_summary_backfill 의 것이다.
+tweet_summary_backfill 의 것이고, "일일 게이트"는 tweet_summarizer.QualityGate 다.
 """
 import re
 import unicodedata
@@ -34,7 +35,8 @@ def has_kana(text) -> bool:
     return isinstance(text, str) and _KANA_LETTER_PATTERN.search(text) is not None
 
 
-# 품질 검사에 걸린 사유 (find_value_problem 의 reason)
+# 품질 검사에 걸린 사유 (find_value_problem 의 reason). 옆의 설명은 tweet_summary_backfill 의 보고서에 남을 때의 뜻이다.
+# 일일 게이트는 로그([품질 검사 미해결])에만 쓴다
 REASON_NON_KOREAN = "non_korean"                      # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과가 한국어가 아님
 REASON_MIXED_SCRIPT = "mixed_script"                  # RESUMMARIZE_MAX_ATTEMPTS 번 모두 쓸 수 없는 결과이고 마지막 결과에 다른 문자가 섞임
 REASON_UNTRANSLATED_QUOTE = "untranslated_quote"      # (summarize, resummarize) 위와 같고 마지막 결과의 인용·머리글 안에 일본어가 남음
@@ -61,7 +63,8 @@ def looks_non_korean(text: str) -> bool:
     원문이 고유명사뿐이라 한글 없는 결과가 맞을 수 있는 경우(예: "NVIDIA GTC 2026")도 한국어가 아닌 것으로 봅니다.
     결과 값만으로는 번역하지 않은 영어 문장과 구별할 수 없기 때문입니다. 잘못 걸리면 그 필드를 다시 요청하고 실행 보고서에 남기므로
     (summarize 는 quality_flagged 와 함께 저장, 그 밖의 명령은 기존 값을 두고 rejected) 사람이 확인하면 되지만,
-    놓치면 번역되지 않은 값을 저장하게 됩니다. 그래서 놓치지 않는 쪽을 택합니다. (일일 배치는 이 판정을 쓰지 않는다)
+    놓치면 번역되지 않은 값을 저장하게 됩니다. 그래서 놓치지 않는 쪽을 택합니다.
+    (일일 게이트도 같다: 다시 요청해도 걸리면 그 값을 저장하고 로그에 남긴다)
     """
     if not isinstance(text, str):
         return False
@@ -200,8 +203,8 @@ def _mixed_script_reason(text: str, runs: list, k: int, source: str, source_scri
 def find_mixed_script(text: str, source: str) -> list:
     """
     한국어 결과 값에서 단어 일부가 다른 문자로 깨진 곳을 찾습니다. (예: "도쿄일렉ตร론", "블룸버グ", "전자显미경", "이wate가")
-    looks_non_korean 은 값 전체의 비율만 보므로 이런 값을 통과시킨다. summarize·resummarize·restore-source 의 새 결과와 patch 로 고친
-    필드에 쓴다. (일일 배치는 쓰지 않는다)
+    looks_non_korean 은 값 전체의 비율만 보므로 이런 값을 통과시킨다. 일일 게이트와 summarize·resummarize·restore-source 의
+    새 결과와 patch 로 고친 필드에 쓴다.
     원문(source)과 대조하며, 링크(http(s)://)는 값과 원문 모두에서 뺀다. 2026-12 저장된 값 2,249건에서 측정해 정한 규칙:
       - 한글·로마자·한자·가나·그리스 문자가 아닌 문자(태국·아랍·키릴·히브리 문자 등)가 원문에 없음. 원문에 있어도 한글에 붙으면 걸린다
       - 가나: 한글 바로 뒤, 원문에 가나가 없음, 또는 인용·괄호 밖에 남은 가나(원문에 있는 이름 + 조사는 정상)
@@ -210,7 +213,7 @@ def find_mixed_script(text: str, source: str) -> list:
       - 그리스 문자: 한글 바로 뒤 (숫자 뒤 단위 900µm 는 정상)
       - 수를 나타내는 한글 뒤의 단위(수십nm, 47만m²)는 정상
     원문에 있는지 볼 때 전각과 반각은 같은 글자로 본다. (_in_source)
-    애매한 표기(번역하지 않은 소문자 낱말 등)는 걸리는 쪽으로 정했다. 걸리면 다시 요약하고, 끝내 걸리면 실행 보고서에
+    애매한 표기(번역하지 않은 소문자 낱말 등)는 걸리는 쪽으로 정했다. 걸리면 다시 요약하고, 끝내 걸리면 실행 보고서(일일 게이트는 로그)에
     남겨 사람이 확인하지만, 놓치면 깨진 값을 그대로 쓰게 되기 때문이다. (looks_non_korean 과 같은 이유)
     :return: 걸린 곳 설명 목록 ("'ตร' (도쿄일렉ตร론의): 원문에 없는 문자(THAI)"). 같은 설명은 한 번만. 없으면 []
     """
@@ -246,10 +249,10 @@ def find_mixed_script(text: str, source: str) -> list:
 
 def find_japanese_leftover(text: str) -> list:
     """
-    (summarize·resummarize·restore-source) 한국어 결과 값에 일본어가 번역되지 않고 남은 곳을 찾습니다.
+    (일일 게이트, summarize·resummarize·restore-source) 한국어 결과 값에 일본어가 번역되지 않고 남은 곳을 찾습니다.
     find_mixed_script 는 원문에 있는 낱말을 통과시키므로, 원문이 일본어이면 "삼성전자의 半導体 생산", "拡張합니다" 같은 결과가
     통과한다. 그래서 원문과 대조하지 않고 다음을 걸린 것으로 본다. 원문이 일본어인 글에만 쓴다. (restore-source 의 원문은
-    모두 일본어이고, summarize·resummarize 는 원문에 가나가 있을 때만 본다. patch 는 쓰지 않는다)
+    모두 일본어이고, 일일 게이트와 summarize·resummarize 는 원문에 가나가 있을 때만 본다. patch 는 쓰지 않는다)
       - 가나(히라가나·가타카나, 장음 부호 포함) 글자가 하나라도 있음
       - 한자(々〆 포함)가 2글자 이상 이어진 곳이 있음. 한 글자짜리 한자는 한국어 기사의 약칭(美, 日, 中)일 수 있어 허용한다
     링크·@계정·#태그·$티커(looks_non_korean 과 같은 제외 규칙)와 괄호·따옴표 안(find_mixed_script 와 같은 인용 규칙.
@@ -291,7 +294,7 @@ _PAREN_PATTERN = re.compile(r"\([^()\n]*\)|（[^（）\n]*）")
 
 def find_untranslated_quote(text: str, source: str) -> list:
     """
-    (summarize·resummarize 전용) 인용·머리글 안에 번역되지 않고 남은 일본어를 찾습니다.
+    (일일 게이트, summarize·resummarize 전용) 인용·머리글 안에 번역되지 않고 남은 일본어를 찾습니다.
     find_mixed_script 는 따옴표·【】·[]·「」 안을 원문 표기의 인용으로 보고 통과시키는데, 번역한 머리글이나 인용문 안에도 일본어가 남는다.
     (예: "【TDK、太陽誘電異例の協業 AI特需가 흔드는 전자부품업계】", "“성공한,いわば(말하자면) NTT발 반도체다”")
       - 한 구간 안에 한글과 가나가 함께 있으면 번역이 덜 된 것으로 본다. 한글이 없는 인용('はる')은 정상이다
@@ -360,6 +363,31 @@ def fix_summary_value(value: str, source: str, terms: tweet_term_fix.TermList, n
     return fixed, fixes
 
 
+# 번역 앞에 붙은 머리말: 첫 줄 "다음은 요청하신 텍스트의 한국어 번역입니다:"(끝에 괄호 메모가 붙기도 한다) 또는
+# "Here is the translation into Korean:" 뒤에 빈 줄과 구분선(---)이 오는 것. 본문은 구분선 다음의 글자가 있는 첫 줄부터다
+_TRANSLATION_PREFACE_PATTERN = re.compile(
+    r"\s*(?:(?:다음은|아래는)[^\n]*번역[^\n]*(?:입니다|습니다)[^\S\n]*[.:]*[^\S\n]*(?:\([^\n]*\)[^\S\n]*[.:]*)?"
+    r"|here(?:'s| is)[^\n]*\btranslation\b[^\n]*:)"
+    r"[^\S\n]*\n(?:[^\S\n]*\n)+[^\S\n]*-{3,}[^\S\n]*\n(?:[^\S\n]*\n)*", re.IGNORECASE)
+_LAST_SEPARATOR_PATTERN = re.compile(r"\s*\n[^\S\n]*-{3,}\s*\Z")
+
+
+def strip_translation_preface(value: str) -> tuple:
+    """
+    (일일 게이트) 번역(translated_text) 앞에 붙은 머리말과 그 뒤의 구분선을 지웁니다. 머리말을 지웠을 때만 값 끝에 홀로 남은 구분선도 지웁니다.
+    "번역"이 없는 첫 줄(다음은 삼성전자의 3분기 실적입니다.)과 구분선이 따르지 않는 첫 줄은 본문일 수 있어 지우지 않습니다.
+    본문이 남지 않으면 지우지 않습니다.
+    :return: (값, 지웠는지). 지우지 않았으면 (value, False)
+    """
+    match = _TRANSLATION_PREFACE_PATTERN.match(value)
+    if not match:
+        return value, False
+    body = _LAST_SEPARATOR_PATTERN.sub("", value[match.end():])
+    if not body.strip().strip("-"):
+        return value, False
+    return body, True
+
+
 def _finding_word(finding: str) -> str:
     """품질 검사의 설명 "'グ' (블룸버グ에): 사유" 에서 낱말(블룸버グ에)"""
     return finding.partition("' (")[2].rpartition("): ")[0]
@@ -370,7 +398,7 @@ _MISSING_LINK_FINDING = ": 번역에 없는 원문의 링크"      # 빠진 링�
 
 def find_value_problem(value: str, source: str, name: str = None):
     """
-    (summarize, resummarize) 요약 필드 값의 품질 검사. 사유는 앞에 있는 것을 쓴다:
+    (일일 게이트, summarize, resummarize) 요약 필드 값의 품질 검사. 사유는 앞에 있는 것을 쓴다:
     한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음 -> (원문이 일본어일 때만) 일본어가 남음, 원문과 맞지 않는 금액
     -> (번역일 때만) 원문의 링크가 빠지거나 바뀜
     :param name: 필드 이름 (링크는 translated_text 에서만 본다)
@@ -401,7 +429,7 @@ def find_value_problem(value: str, source: str, name: str = None):
 
 def _problem_score(problem) -> tuple:
     """
-    (summarize, resummarize) 끝까지 걸린 필드에서 저장할 값을 고르는 점수. 낮을수록 낫다.
+    (일일 게이트, summarize, resummarize) 끝까지 걸린 필드에서 저장할 값을 고르는 점수. 낮을수록 낫다.
     한국어가 아닌 값이 가장 나쁘고, 다음은 링크를 뺀 걸린 곳 수, 그다음이 빠진 링크 수다. 틀린 금액은 잘못된 사실이므로 일본어가 남은 곳보다
     가볍게 세지 않는다. 링크는 원문에서 찾을 수 있으므로 링크만 빠진 값은 금액이 틀리거나 낱말이 깨진 값보다 항상 낫다.
     :param problem: find_value_problem 결과 (통과했으면 None)
@@ -469,7 +497,7 @@ AS_EARLY_AS_INSTRUCTION = (
 def first_request_instructions(source: str) -> dict:
     """
     (summarize, resummarize) 필드 이름 -> 첫 요청부터 프롬프트에 덧붙일 지시. FIRST_REQUEST_INSTRUCTIONS 에, 원문이 일본어이고
-    그 표현이 있을 때만 DOMESTIC_WORDS_INSTRUCTION·AS_EARLY_AS_INSTRUCTION 을 더한다.
+    그 표현이 있을 때만 DOMESTIC_WORDS_INSTRUCTION·AS_EARLY_AS_INSTRUCTION 을 더한다. (일일 게이트는 다시 요청할 때 덧붙인다)
     """
     extra = []
     if has_kana(source):
@@ -496,7 +524,7 @@ RETRY_CHANGED_LINKS = ("Your previous answer left out or changed web addresses i
 
 def retry_instruction(value: str, source: str, problem: dict, name: str = None) -> str:
     """
-    (summarize, resummarize) 품질 검사에 걸린 필드를 다시 요청할 때 덧붙일 지시. 직전 답과 원문은 다시 넣지 않는다.
+    (일일 게이트, summarize, resummarize) 품질 검사에 걸린 필드를 다시 요청할 때 덧붙일 지시. 직전 답과 원문은 다시 넣지 않는다.
     금액이 틀렸으면 원문의 금액과 그 한국어 표기를 함께 준다. (1209億ドル = 1,209억 달러. 어림수와 나라 이름 없는 元 은 빠지므로 전체 목록이라고 하지 않는다)
     번역에서 링크가 빠지거나 바뀌었으면 그 링크를 적어 준다.
     :param value: 걸린 값

@@ -5,12 +5,11 @@ import logging
 import traceback
 import json
 import math
-import re
 import threading
 import time
 import datetime as dt
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx2
 from google import genai
@@ -33,6 +32,7 @@ from src.services import gcs_download_json
 from src.services import gemini_config
 from src.services import tweet_quality_check
 from src.services import tweet_scrapper_post
+from src.services import tweet_term_fix
 
 # 로깅 설정
 logger = logging.getLogger(__file__)
@@ -265,6 +265,13 @@ def _plan_retry(exc, attempt: int, deadline: float, time_limit: float):
 
     return delay, None
 
+def _is_gemini_blocked(cooldown_key: str = None) -> bool:
+    """지금 쿨다운 중이라 호출을 건너뛰는지. 전역 쿨다운을 보고, cooldown_key 를 주면 그 키의 쿨다운도 봅니다."""
+    blocked_until = _gemini_blocked_until
+    if cooldown_key is not None:
+        blocked_until = max(blocked_until, _gemini_blocked_until_by_key.get(cooldown_key, 0.0))
+    return time.monotonic() < blocked_until
+
 def _block_gemini_calls(reason: str, cooldown_key: str = None):
     """
     Gemini API 를 당분간 쓸 수 없는 것으로 보고 GEMINI_COOLDOWN 동안 호출을 건너뛰도록 표시합니다.
@@ -302,8 +309,8 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
 
     :param str prompt_text: Gemini API 에 전달할 프롬프트 텍스트
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
-    :param str model: 사용할 모델. None 이면(일일 배치) GEMINI_MODEL
-    :param str thinking_level: 생각 수준 (예: "MINIMAL"). None 이면(일일 배치) 요청에 넣지 않는다
+    :param str model: 사용할 모델. None 이면(일일 배치의 첫 요청) GEMINI_MODEL
+    :param str thinking_level: 생각 수준 (예: "MINIMAL"). None 이면(일일 배치의 첫 요청) 요청에 넣지 않는다
     :param float time_limit: 호출 한 번의 시간 한도(초). None 이면 GEMINI_CALL_TIME_LIMIT
     :param str cooldown_key: 쿨다운을 따로 둘 이름. None 이면 전역 쿨다운(_gemini_blocked_until)을 쓴다.
                              이름을 주면 포기·시간 초과가 같은 이름의 호출만 막고 다른 호출은 막지 않는다.
@@ -314,10 +321,10 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
     :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
                                              API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
     """
-    if time.monotonic() < _gemini_blocked_until:
+    if _is_gemini_blocked():
         logger.warning("Gemini API 를 당분간 쓸 수 없는 상태라 호출을 건너뜁니다.")
         return API_ERROR_TEXT
-    if cooldown_key is not None and time.monotonic() < _gemini_blocked_until_by_key.get(cooldown_key, 0.0):
+    if _is_gemini_blocked(cooldown_key):
         logger.warning(f"Gemini API 를 당분간 쓸 수 없는 상태라 '{cooldown_key}' 용 호출을 건너뜁니다.")
         return API_ERROR_TEXT
 
@@ -460,8 +467,195 @@ def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER
     """프롬프트 끝에 붙는 원문 부분: --- 로 감싼 원문과 그 뒤의 언어 지시"""
     return f"\n\n---\n{original_text}\n---\n{reminder}"
 
+# --- 일일 요약의 품질 게이트 ---
+#
+# main 이 새로 만든 번역·제목·요약을 저장하기 전에 교정·검사하고(tweet_quality_check), 걸린 필드만 상위 모델로 다시 요청한다.
+# 과거 글 보완 도구(tweet_summary_backfill)와 단건 URL CLI 는 게이트를 주지 않으므로 해당하지 않는다.
+
+# 게이트를 켜고 끄는 환경 변수. main 이 불릴 때 읽는다 (build_quality_gate)
+QUALITY_GATE_ENV = "TWEET_QUALITY_GATE"
+QUALITY_GATE_ON = "on"          # 교정·검사·다시 요청 (변수가 없거나 비어 있을 때의 기본값)
+QUALITY_GATE_CHECK = "check"    # 검사하고 로그·집계만 남긴다. 값은 Gemini 가 돌려준 그대로 두고 다시 요청하지 않는다
+QUALITY_GATE_OFF = "off"
+
+# 걸린 필드를 다시 요청할 때 쓰는 모델. 과거 글 보완의 SUMMARIZE_MODEL·SUMMARIZE_THINKING_LEVEL 과 같은 값이어야 한다
+QUALITY_RETRY_MODEL = "gemini-helium"
+QUALITY_RETRY_THINKING_LEVEL = "MINIMAL"
+QUALITY_RETRY_COOLDOWN_KEY = "quality_retry"    # 상위 모델의 장애가 기본 모델 호출을 막지 않도록 쿨다운을 따로 둔다
+QUALITY_RETRY_CALL_TIME_LIMIT = 60.0            # 다시 요청하는 호출 한 번의 시간 한도(초)
+QUALITY_RETRY_MAX_PER_FIELD = 2                 # 필드 하나를 다시 요청하는 최대 횟수 (처음 포함 3번. 과거 글 보완과 같다)
+# 실행 한 번(main 한 번)의 한도. 모델 이상이나 오탐 폭증으로 배치가 길어지지 않게 한다 (평소에는 실행당 2회 미만으로 예상)
+QUALITY_RETRY_MAX_CALLS_PER_RUN = 40            # 다시 요청하는 횟수
+QUALITY_RETRY_TIME_BUDGET = 180.0               # 다시 요청하는 데 쓴 시간의 합계(초)
+
+def _is_usable_answer(answer: str) -> bool:
+    """Gemini 의 답이 쓸 수 있는 글인지 (실패 문구와 공백뿐인 답은 아님)"""
+    return answer != API_ERROR_TEXT and bool(answer.strip())
+
+@dataclass
+class QualityGate:
+    """
+    실행 한 번(main 한 번)의 품질 게이트. process_posts 가 글마다 check_post 를 부르고, main 이 끝에 log_summary 를 부른다.
+    다시 요청한 횟수·시간의 한도와 집계는 여러 사용자에 걸쳐 이 객체 하나에 쌓인다.
+    """
+    mode: str                              # QUALITY_GATE_ON 또는 QUALITY_GATE_CHECK
+    terms: tweet_term_fix.TermList         # 깨진 용어를 고칠 때 쓰는 용어 목록
+    retry_calls: int = 0                   # 다시 요청한 횟수
+    retry_seconds: float = 0.0             # 다시 요청하는 데 쓴 시간의 합계(초)
+    limit_warned: bool = False             # 한도를 다 썼다는 로그를 남겼는지 (실행당 한 번)
+    # 상위 모델이 실제로 쓴 양 (call_gemini_api 의 usage)
+    retry_usage: Counter = field(default_factory=Counter)          # 걸린 필드의 재요청
+    first_request_usage: Counter = field(default_factory=Counter)  # 일본어 원문 글의 첫 요청
+    # 필드 수: checked, fixed, flagged, retry_passed, unresolved, retry_blocked
+    stats: Counter = field(default_factory=Counter)
+
+    def check_post(self, post: dict, prompts: dict, client=None):
+        """
+        글 한 건에서 이번에 Gemini 로 새로 만든 필드를 교정·검사하고, 걸린 필드만 다시 요청해 post 의 값을 최종 값으로 바꿉니다.
+        실패 문구와 빈 답은 보지 않습니다. (지금 값 그대로 저장되고 다음 배치가 다시 요청한다)
+        게이트 안에서 난 예외는 배치를 멈추지 않습니다. 그 필드는 Gemini 가 처음 돌려준 값 그대로 두고 ERROR 로그를 남깁니다.
+        :param dict prompts: 이번에 새로 만든 필드 이름 -> 첫 요청의 프롬프트
+        :raises gemini_config.GeminiConfigError: 다시 요청할 때 난 설정 오류는 그대로 올립니다.
+        """
+        for name, prompt_text in prompts.items():
+            if not _is_usable_answer(post[name]):
+                continue
+            try:
+                value = self._check_field(post, name, prompt_text, client)
+            except gemini_config.GeminiConfigError:
+                raise
+            except Exception as e:
+                logger.error(f"[품질 검사] 오류가 나 Gemini 가 처음 돌려준 값을 그대로 둡니다 ({name}): {post.get('url')} "
+                             f"=> {type(e).__name__}: {e}", exc_info=True)
+            else:
+                if self.mode == QUALITY_GATE_ON:
+                    post[name] = value
+
+    def _check_field(self, post: dict, name: str, prompt_text: str, client) -> str:
+        """필드 하나를 교정·검사하고, 걸리면 다시 요청합니다. :return: 저장할 값 (check 모드에서는 쓰지 않는다)"""
+        self.stats["checked"] += 1
+        value, problem, fixed = self._fix_and_check(post, name, post[name])
+        if problem:
+            self.stats["flagged"] += 1
+            if self.mode == QUALITY_GATE_ON:
+                value, problem, retry_fixed = self._retry_field(post, name, prompt_text, value, problem, client)
+                fixed = fixed or retry_fixed
+                if problem:
+                    self.stats["unresolved"] += 1
+                    logger.warning(f"[품질 검사 미해결] {post.get('url')} {name} {problem['reason']}: {'; '.join(problem['findings'])}")
+                else:
+                    self.stats["retry_passed"] += 1
+            else:
+                logger.info(f"[품질 검사] 걸림 ({tweet_quality_check.describe_problems({name: problem})}) "
+                            f"→ 관찰만 함: {post.get('url')}")
+        self.stats["fixed"] += fixed
+        return value
+
+    def _fix_and_check(self, post: dict, name: str, answer: str) -> tuple:
+        """
+        Gemini 의 답을 교정하고 검사합니다. 고칠 것이 없으면 답을 글자 그대로 돌려줍니다.
+        :return: (교정한 값, find_value_problem 결과(통과했으면 None), 교정했는지)
+        """
+        source, value, fixes = post["text"], answer, []
+        if name == "translated_text":
+            value, stripped = tweet_quality_check.strip_translation_preface(answer)
+            if stripped:
+                fixes.append({"before": answer.strip().partition("\n")[0], "after": "(번역 머리말 지움)"})
+        value, value_fixes = tweet_quality_check.fix_summary_value(value, source, self.terms, name)
+        for fix in fixes + value_fixes:
+            before, after = (tweet_quality_check._show_text(fix[key]) for key in ("before", "after"))
+            observed = "" if self.mode == QUALITY_GATE_ON else " (관찰만 함)"
+            logger.info(f"[품질 검사] 자동 교정{observed} ({name}: {before} → {after}): {post.get('url')}")
+        return value, tweet_quality_check.find_value_problem(value, source, name), value != answer
+
+    def _retry_field(self, post: dict, name: str, prompt_text: str, value: str, problem: dict, client) -> tuple:
+        """
+        걸린 필드를 상위 모델에 다시 요청합니다. 답마다 교정·검사하고, 통과한 답이 나오면 멈춥니다.
+        끝까지 걸리거나 한도·쿨다운·실패(실패 문구, 빈 답)로 멈추면 그때까지 나온 값 중 가장 적게 걸린 것(같으면 먼저 나온 것)을 씁니다.
+        :param value: 교정한 첫 값
+        :param problem: 그 값의 find_value_problem 결과
+        :return: (쓸 값, 그 값의 문제 또는 None, 재요청한 답을 교정했는지)
+        """
+        source, best, any_fixed = post["text"], (value, problem), False
+        first_instruction = tweet_quality_check.first_request_instructions(source)[name]
+        for attempt in range(1, QUALITY_RETRY_MAX_PER_FIELD + 1):
+            if not self._can_retry():
+                self.stats["retry_blocked"] += 1
+                break
+            self.retry_calls += 1
+            logger.info(f"[품질 검사] 걸림 ({tweet_quality_check.describe_problems({name: problem})}) → 상위 모델로 다시 요청 "
+                        f"({attempt}/{QUALITY_RETRY_MAX_PER_FIELD}, 이번 실행 {self.retry_calls}건째): {post.get('url')}")
+            retry_instruction = tweet_quality_check.retry_instruction(value, source, problem, name)
+            started_at = time.monotonic()
+            answer = self._call_retry_model(f"{prompt_text}\n{first_instruction}\n{retry_instruction}", self.retry_usage, client)
+            self.retry_seconds += time.monotonic() - started_at
+            if not _is_usable_answer(answer):
+                break
+            value, problem, fixed = self._fix_and_check(post, name, answer)
+            any_fixed = any_fixed or fixed
+            if problem is None:
+                return value, None, any_fixed
+            if tweet_quality_check._problem_score(problem) < tweet_quality_check._problem_score(best[1]):
+                best = (value, problem)
+        return *best, any_fixed
+
+    def _can_retry(self) -> bool:
+        """지금 상위 모델을 부를 수 있는지. 쿨다운 중이거나 이번 실행의 한도를 다 썼으면 False (한도를 처음 다 썼을 때 WARNING)"""
+        if _is_gemini_blocked(QUALITY_RETRY_COOLDOWN_KEY):
+            return False
+        if self.retry_calls >= QUALITY_RETRY_MAX_CALLS_PER_RUN:
+            limit = f"횟수 {QUALITY_RETRY_MAX_CALLS_PER_RUN}회"
+        elif self.retry_seconds >= QUALITY_RETRY_TIME_BUDGET:
+            limit = f"시간 {QUALITY_RETRY_TIME_BUDGET:.0f}초"
+        else:
+            return True
+        if not self.limit_warned:
+            self.limit_warned = True
+            logger.warning(f"[품질 검사] 재요청 한도({limit})를 다 써 남은 필드는 다시 요청하지 않습니다.")
+        return False
+
+    @staticmethod
+    def _call_retry_model(prompt_text: str, usage: Counter, client) -> str:
+        """상위 모델 호출 한 번. 실패해도 기본 모델의 쿨다운(_gemini_blocked_until)은 건드리지 않습니다."""
+        options = {} if client is None else {"client": client}
+        return call_gemini_api(prompt_text, model=QUALITY_RETRY_MODEL, thinking_level=QUALITY_RETRY_THINKING_LEVEL,
+                               time_limit=QUALITY_RETRY_CALL_TIME_LIMIT, cooldown_key=QUALITY_RETRY_COOLDOWN_KEY,
+                               usage=usage, **options)
+
+    def log_summary(self):
+        """실행 끝의 집계 로그: 필드 수 여섯 줄과 상위 모델 사용 건수 한 줄 (한 건도 쓰지 않았어도 남긴다)"""
+        for label, key in (("검사한 필드", "checked"), ("자동 교정한 필드", "fixed"), ("걸린 필드", "flagged"),
+                           ("재요청으로 통과한 필드", "retry_passed"), ("끝까지 걸린 필드", "unresolved"),
+                           ("한도·쿨다운으로 재요청하지 못한 필드", "retry_blocked")):
+            logger.info(f"Tweet 품질 검사 집계 - {label}: {self.stats[key]}개")
+        usage = self.retry_usage + self.first_request_usage
+        logger.info(f"[상위 모델 사용] {QUALITY_RETRY_MODEL}/{QUALITY_RETRY_THINKING_LEVEL} - {usage['calls']}건 "
+                    f"(재요청 {self.retry_usage['calls']}건, 일본어 원문 첫 요청 {self.first_request_usage['calls']}건) "
+                    f"· 성공 {usage['succeeded']}건 · 실패 {usage['calls'] - usage['succeeded']}건 · API 요청 {usage['requests']}회")
+
+def build_quality_gate():
+    """
+    환경 변수 TWEET_QUALITY_GATE 를 읽어 이번 실행에 쓸 QualityGate 를 만듭니다. (앞뒤 공백과 대소문자는 무시)
+    없거나 비어 있으면 on 입니다. 모르는 값은 끄려다 오타를 낸 것일 수 있어 끄고 WARNING 을 남깁니다.
+    용어 목록을 읽지 못하면 ERROR 를 남기고 이번 실행은 게이트 없이 돕니다.
+    :return: QualityGate. 끄면 None
+    """
+    mode = os.environ.get(QUALITY_GATE_ENV, "").strip().lower() or QUALITY_GATE_ON
+    if mode == QUALITY_GATE_OFF:
+        return None
+    if mode not in (QUALITY_GATE_ON, QUALITY_GATE_CHECK):
+        logger.warning(f"[품질 검사] {QUALITY_GATE_ENV} 의 값을 알 수 없어 품질 검사를 끕니다: {mode!r} "
+                       f"({QUALITY_GATE_ON}·{QUALITY_GATE_CHECK}·{QUALITY_GATE_OFF} 중 하나)")
+        return None
+    try:
+        terms = tweet_term_fix.load_terms()
+    except Exception as e:
+        logger.error(f"[품질 검사] 용어 목록을 읽지 못해 이번 실행은 품질 검사 없이 진행합니다. => {type(e).__name__}: {e}")
+        return None
+    return QualityGate(mode, terms)
+
 def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None,
-                  extra_instructions: dict = None, gemini_options: dict = None):
+                  extra_instructions: dict = None, gemini_options: dict = None, quality_gate: QualityGate = None):
     """
     JSON 파일을 읽고, 각 게시물을 처리한 후, summarized_posts 리스트에 추가
 
@@ -489,8 +683,13 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                                     보완 배치(summarize·resummarize)만 쓴다. None 이면(일일 배치) 프롬프트는 그대로다
     :param dict gemini_options: call_gemini_api 에 그대로 넘길 선택 인자 (model, thinking_level). 위와 같은 배치만 쓴다.
                                 None 이면(일일 배치) 기본 모델과 기본 요청 설정을 쓴다
+    :param QualityGate quality_gate: 이번에 Gemini 로 새로 만든 필드를 교정·검사하고 걸린 필드만 다시 요청할 게이트. 일일 배치(main)만
+                                     준다. 재사용한 필드는 보지 않는다. None 이면 Gemini 가 돌려준 값을 그대로 쓴다
+    :raises ValueError: quality_gate 를 extra_instructions 나 gemini_options 와 함께 줬을 때 (과거 글 보완의 재요청과 겹치지 않도록)
     :raises gemini_config.GeminiConfigError: Gemini 호출이 필요한 게시물 처리 중 client 가 None 이고 설정이 유효하지 않을 때 전파됩니다.
     """
+    if quality_gate is not None and (extra_instructions is not None or gemini_options is not None):
+        raise ValueError("quality_gate 는 extra_instructions·gemini_options 와 함께 쓸 수 없습니다.")
     if reuse_posts is None:
         reuse_posts = {}
     if stats is None:
@@ -585,6 +784,7 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
             reuse_candidate = None
 
         reused_fields = []
+        requested_prompts = {}  # 이번에 Gemini 로 새로 만든 필드 -> 첫 요청의 프롬프트
         for field, prompt_text in field_prompts:
             reusable_value = _get_reusable_value(reuse_candidate, field)
             if reusable_value is not None:
@@ -598,6 +798,10 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 if client is not None:
                     options['client'] = client
                 post[field] = call_gemini_api(prompt_text, **options)
+                requested_prompts[field] = prompt_text
+
+        if quality_gate is not None:
+            quality_gate.check_post(post, requested_prompts, client)
 
         if reused_fields:
             if len(reused_fields) == len(field_prompts):
@@ -721,6 +925,9 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
       3. 모든 사용자를 처리한 뒤 summarized_posts.json 에서 전일 누적 파일에 url 이 있는 게시물에 [중복] 태그를 붙인다.
     gcs_mode=False 이면 GCS 에 접근하지 않고 summarized_posts.json 만 로컬에 씁니다.
 
+    새로 만든 번역·제목·요약은 저장하기 전에 품질 검사를 하고 걸린 필드만 상위 모델로 다시 요청합니다. (QualityGate)
+    환경 변수 TWEET_QUALITY_GATE 로 끄거나(off) 관찰만(check) 할 수 있고, 이 함수가 불릴 때마다 읽습니다.
+
     summarized_posts.json 은 이번 실행에서 처리한 게시물만 담는 메일용 산출물이라 gcs_mode 와 관계없이 작업 폴더(data_dir)에만
     쓰고 GCS 에는 올리지 않습니다. 이 함수가 GCS 에 쓰는 것은 당일 누적 파일뿐입니다.
 
@@ -745,6 +952,8 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
     # tweet_source_list = ['tweet_agg_one']
 
     try:
+        quality_gate = build_quality_gate()
+
         data_dir = _resolve_data_dir(data_dir)
         base_ymd_prev = (dt.datetime.strptime(base_ymd, "%Y%m%d") - dt.timedelta(days=1)).strftime("%Y%m%d")
 
@@ -774,15 +983,18 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
         reuse_posts = build_reuse_posts(agg_snapshot.posts, prev_agg_snapshot.posts)
         logger.info(f"reuse_posts cnt => {len(reuse_posts)}")
 
+        process_options = {}
+        if client is not None:
+            process_options['client'] = client
+        if quality_gate is not None:
+            process_options['quality_gate'] = quality_gate
+
         agg_saved = False
         for tweet_user in tweet_source_list:
             input_filename = os.path.join(data_dir, f'{tweet_user}_posts.json')
             processed_cnt_before = len(summarized_posts)
 
-            if client is not None:
-                process_posts(input_filename, summarized_posts, reuse_posts, summary_stats, client=client)
-            else:
-                process_posts(input_filename, summarized_posts, reuse_posts, summary_stats)
+            process_posts(input_filename, summarized_posts, reuse_posts, summary_stats, **process_options)
 
             # 사용자 한 명의 처리가 끝날 때마다 당일 누적 파일을 저장한다. (처리한 게시물이 없으면 건너뜀)
             if gcs_mode and len(summarized_posts) > processed_cnt_before:
@@ -794,6 +1006,8 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
         logger.info(f"Tweet 요약 집계 - 재사용 게시물: {summary_stats['reused_posts']}건")
         logger.info(f"Tweet 요약 집계 - 일부 필드만 재사용: {summary_stats['partially_reused_posts']}건")
         logger.info(f"Tweet 요약 집계 - 한국어 원문(번역 생략): {summary_stats['korean_posts']}건")
+        if quality_gate is not None:
+            quality_gate.log_summary()
 
         output_filename = os.path.join(data_dir, 'summarized_posts.json')
 
