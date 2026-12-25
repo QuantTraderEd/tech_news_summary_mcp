@@ -45,16 +45,24 @@ def parse_module(module):
         return ast.parse(f.read())
 
 
-def defined_names(module) -> dict:
-    """파일의 맨 바깥에서 정의한 이름 -> 정의한 구문 (import 로 가져온 이름은 넣지 않는다)"""
-    defined = {}
-    for node in parse_module(module).body:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            defined[node.name] = node
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            defined.update({target.id: node for target in targets if isinstance(target, ast.Name)})
-    return defined
+def module_bindings(module) -> dict:
+    """파일의 맨 바깥에서 정의하거나 대입한 이름 -> 그 구문 목록 (import 로 가져온 이름은 넣지 않는다).
+    if·try·for·with 블록 안과 튜플 대입도 넣고, 함수·클래스 안은 넣지 않는다"""
+    bindings = {}
+
+    def visit(node, statement):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings.setdefault(node.name, []).append(node)
+            return
+        if isinstance(node, ast.stmt):
+            statement = node
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.setdefault(node.id, []).append(statement)
+        for child in ast.iter_child_nodes(node):
+            visit(child, statement)
+
+    visit(parse_module(module), None)
+    return bindings
 
 
 def imported_modules(tree) -> set:
@@ -78,7 +86,7 @@ def test_moved_name_is_same_object_in_backfill(name):
 
 def test_backfill_does_not_define_moved_names_again():
     """같은 글자의 문자열과 정규식(re 의 캐시)은 따로 만들어도 is 가 참이므로, 다시 정의한 곳이 없는지도 본다"""
-    defined = defined_names(sb)
+    defined = module_bindings(sb)
     assert "summarize_with_checks" in defined
     assert defined.keys().isdisjoint(MOVED_NAMES)
 
@@ -106,5 +114,7 @@ def test_quality_check_and_its_modules_import_only_each_other_and_stdlib(module)
 def test_summarizer_ratio_pattern_is_same_object():
     assert tweet_summarizer._KOREAN_RATIO_EXCLUDE_PATTERN is qc._KOREAN_RATIO_EXCLUDE_PATTERN
     # 같은 정규식을 다시 compile 해도 is 가 참이므로(re 의 캐시), 새로 만들지 않고 가져다 쓰는지도 본다
-    node = defined_names(tweet_summarizer).get("_KOREAN_RATIO_EXCLUDE_PATTERN")
-    assert node is None or not isinstance(node.value, ast.Call)
+    for node in module_bindings(tweet_summarizer).get("_KOREAN_RATIO_EXCLUDE_PATTERN", []):
+        value = getattr(node, "value", None)
+        assert isinstance(value, (ast.Attribute, ast.Name))
+        assert getattr(value, "attr", getattr(value, "id", None)) == "_KOREAN_RATIO_EXCLUDE_PATTERN"
