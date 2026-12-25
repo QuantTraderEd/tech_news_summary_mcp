@@ -6,6 +6,7 @@ import sys
 import json
 import threading
 import time
+from collections import Counter
 from unittest.mock import MagicMock
 
 import httpx2
@@ -133,6 +134,12 @@ def _ok_response(text):
     return types.GenerateContentResponse(candidates=[types.Candidate(
         content=types.Content(role="model", parts=[types.Part(text=text)]),
         finish_reason=types.FinishReason.STOP)])
+
+
+@pytest.fixture(autouse=True)
+def _reset_keyed_cooldowns(mocker):
+    """cooldown_key 별 쿨다운을 비우고 시작해, 테스트가 끝나면 되돌린다 (모듈 전역이라 다음 테스트로 새지 않게)."""
+    mocker.patch.dict(tweet_summarizer._gemini_blocked_until_by_key, clear=True)
 
 
 @pytest.fixture
@@ -550,6 +557,267 @@ def test_call_gemini_api_handles_httpx_backend_errors(gemini):
     assert tweet_summarizer._gemini_blocked_until == fake_time.now + tweet_summarizer.GEMINI_COOLDOWN
 
 
+# --- call_gemini_api: 호출별 시간 한도(time_limit) / 쿨다운 구분(cooldown_key) / 사용 건수(usage) ---
+
+KEY = "quality_retry"
+SKIP_LOG = ("WARNING", "Gemini API 를 당분간 쓸 수 없는 상태라 호출을 건너뜁니다.")
+KEY_SKIP_LOG = ("WARNING", f"Gemini API 를 당분간 쓸 수 없는 상태라 '{KEY}' 용 호출을 건너뜁니다.")
+BLOCK_LOG_TAIL = " -> 이후 600초 동안 Gemini API 호출을 건너뜁니다."
+KEY_BLOCK_LOG_TAIL = f" -> 이후 600초 동안 '{KEY}' 용 Gemini API 호출만 건너뜁니다."
+
+
+def _empty_response():
+    """안전 필터로 내용이 빈 응답 (response.text 가 None)"""
+    return types.GenerateContentResponse(candidates=[types.Candidate(finish_reason=types.FinishReason.SAFETY)])
+
+
+def _logs(caplog):
+    return [(record.levelname, record.getMessage()) for record in caplog.records]
+
+
+def _retry_log(name, delay, attempt):
+    return "WARNING", f"Gemini API {name}. {delay:.1f}초 대기 후 재시도합니다. (시도 {attempt}/4)"
+
+
+@pytest.mark.parametrize("with_usage", [False, True], ids=["no_new_args", "usage_only"])
+@pytest.mark.parametrize("side_effect, expected_text, expected_timeouts, expected_logs, expect_cooldown", [
+    ([_ok_response("번역 결과")], "번역 결과", [170.0], [], False),
+    ([_quota_error(), _overloaded_error(), _ok_response("번역 결과")], "번역 결과", [170.0, 160.0, 140.0],
+     [_retry_log("429", 10, 1), _retry_log("503", 20, 2)], False),
+    ([httpx2.ConnectError("refused")] * 4, tweet_summarizer.API_ERROR_TEXT, [170.0, 160.0, 140.0, 100.0],
+     [_retry_log("ConnectError", 10, 1), _retry_log("ConnectError", 20, 2), _retry_log("ConnectError", 40, 3),
+      ("ERROR", "Gemini API 오류로 포기합니다 (4회 시도 후에도 해결되지 않음): ConnectError: refused" + BLOCK_LOG_TAIL)], True),
+    ([_quota_error(retry_delay_seconds=60)] * 3, tweet_summarizer.API_ERROR_TEXT, [170.0, 109.0, 48.0],
+     [_retry_log("429", 61, 1), _retry_log("429", 61, 2),
+      ("ERROR", f"Gemini API 오류로 포기합니다 (호출당 시간 한도(170초) 안에 재시도할 수 없음): "
+                f"{_quota_error(retry_delay_seconds=60)}" + BLOCK_LOG_TAIL)], True),
+    ([httpx2.ReadTimeout("timed out")], tweet_summarizer.API_ERROR_TEXT, [170.0],
+     [("ERROR", "Gemini API 가 시간 한도 안에 응답하지 않았습니다: timed out" + BLOCK_LOG_TAIL)], True),
+    ([_empty_response()], tweet_summarizer.API_ERROR_TEXT, [170.0],
+     [("ERROR", f"Gemini API 응답에 텍스트가 없습니다: block_reason=None, finish_reason={types.FinishReason.SAFETY}")], False),
+    ([_api_error(400, "INVALID_ARGUMENT", "bad request")], tweet_summarizer.API_ERROR_TEXT, [170.0],
+     [("ERROR", f"Gemini API 호출 중 예기치 않은 오류 발생: {_api_error(400, 'INVALID_ARGUMENT', 'bad request')}")], False),
+], ids=["success", "retry_then_success", "max_attempts", "over_time_limit", "timeout", "no_text", "bad_request"])
+def test_call_gemini_api_without_new_arguments_is_unchanged(gemini, caplog, side_effect, expected_text, expected_timeouts,
+                                                            expected_logs, expect_cooldown, with_usage):
+    """C-1: 새 인자를 주지 않으면 결과·로그·시간 한도(170초)·전역 쿨다운이 그대로다. usage 만 줄 때도 같다(C-5)."""
+    mock_models, fake_time = gemini
+    caplog.set_level("INFO")
+    mock_models.generate_content.side_effect = side_effect
+    options = {"usage": Counter()} if with_usage else {}
+
+    assert tweet_summarizer.call_gemini_api("prompt", **options) == expected_text
+    assert _timeouts(mock_models) == expected_timeouts
+    assert _logs(caplog) == expected_logs
+    assert tweet_summarizer._gemini_blocked_until == (
+        fake_time.now + tweet_summarizer.GEMINI_COOLDOWN if expect_cooldown else 0.0)
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+    # 쿨다운이 걸렸으면 다음 호출은 요청 없이 건너뛴다
+    if expect_cooldown:
+        caplog.clear()
+        assert tweet_summarizer.call_gemini_api("next prompt", **options) == tweet_summarizer.API_ERROR_TEXT
+        assert mock_models.generate_content.call_count == len(expected_timeouts)
+        assert _logs(caplog) == [SKIP_LOG]
+
+
+def test_call_gemini_api_time_limit_sets_timeout_and_retry_plan(gemini, caplog):
+    """C-2: time_limit=60 이면 응답 대기 시간도 재시도 계획도 60초 기준이다. 170초라면 할 세 번째 대기(40초)를 하지 않는다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = _overloaded_error()
+    started_at = fake_time.now
+
+    assert tweet_summarizer.call_gemini_api("prompt", time_limit=60) == tweet_summarizer.API_ERROR_TEXT
+    assert _timeouts(mock_models) == [60.0, 50.0, 30.0]
+    assert fake_time.sleeps == [10.0, 20.0]
+    assert fake_time.now - started_at <= 60
+    assert _logs(caplog)[-1] == (
+        "ERROR", f"Gemini API 오류로 포기합니다 (호출당 시간 한도(60초) 안에 재시도할 수 없음): {_overloaded_error()}" + BLOCK_LOG_TAIL)
+    # 이름(cooldown_key)을 주지 않았으므로 전역 쿨다운이 걸린다
+    assert tweet_summarizer._gemini_blocked_until == fake_time.now + tweet_summarizer.GEMINI_COOLDOWN
+
+    # 한도는 그 호출에만 적용된다
+    fake_time.now += tweet_summarizer.GEMINI_COOLDOWN
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = [_ok_response("번역 결과")]
+    assert tweet_summarizer.call_gemini_api("prompt") == "번역 결과"
+    assert _timeouts(mock_models) == [170.0]
+
+
+@pytest.mark.parametrize("elapsed, expect_retry", [
+    (40.0, True),     # 40 + 대기 10 + 최소 시도 시간 10 == 60: 한도 안이므로 재시도
+    (40.001, False),  # 한도를 넘으므로 포기
+])
+def test_call_gemini_api_retry_boundary_against_given_time_limit(gemini, elapsed, expect_retry):
+    """C-2: 재시도할지 정하는 경계도 time_limit 기준이다."""
+    mock_models, fake_time = gemini
+    started_at = fake_time.now
+
+    def slow_then_ok(model, contents, config):
+        if mock_models.generate_content.call_count == 1:
+            fake_time.now = started_at + elapsed
+            raise _overloaded_error()
+        return _ok_response("번역 결과")
+
+    mock_models.generate_content.side_effect = slow_then_ok
+
+    result = tweet_summarizer.call_gemini_api("prompt", time_limit=60)
+
+    if expect_retry:
+        assert result == "번역 결과"
+        assert _timeouts(mock_models) == [60.0, 10.0]
+    else:
+        assert result == tweet_summarizer.API_ERROR_TEXT
+        assert _timeouts(mock_models) == [60.0]
+
+
+@pytest.mark.parametrize("failure, options, expected_requests, reason", [
+    (_quota_error(), {}, 4, f"Gemini API 오류로 포기합니다 (4회 시도 후에도 해결되지 않음): {_quota_error()}"),
+    (_quota_error(retry_delay_seconds=3600), {}, 1,
+     f"Gemini API 오류로 포기합니다 (서버 권장 대기 시간(3600초)이 너무 김): {_quota_error(retry_delay_seconds=3600)}"),
+    (httpx2.ConnectError("refused"), {"time_limit": 60}, 3,
+     "Gemini API 오류로 포기합니다 (호출당 시간 한도(60초) 안에 재시도할 수 없음): ConnectError: refused"),
+    (httpx2.ReadTimeout("timed out"), {}, 1, "Gemini API 가 시간 한도 안에 응답하지 않았습니다: timed out"),
+    (_api_error(504, "DEADLINE_EXCEEDED", "Deadline expired"), {}, 1,
+     f"Gemini API 가 시간 한도 안에 응답하지 않았습니다: {_api_error(504, 'DEADLINE_EXCEEDED', 'Deadline expired')}"),
+    (_quota_error(), {"time_limit": 0.0005}, 0, "Gemini API 호출당 시간 한도(0초)를 모두 썼습니다"),
+], ids=["max_attempts", "server_delay_too_long", "over_time_limit", "client_timeout", "server_504", "no_time_left"])
+def test_call_gemini_api_keyed_failure_does_not_block_default_calls(gemini, caplog, failure, options, expected_requests,
+                                                                    reason):
+    """C-3: cooldown_key 를 준 호출이 포기하거나 시간을 넘겨도 전역 쿨다운은 그대로이고, 다음 기본 호출은 API 를 부른다."""
+    mock_models, fake_time = gemini
+    tweet_summarizer._gemini_blocked_until = 500.0  # 이미 지난 쿨다운 (지금은 1000.0). 값이 바뀌지 않는지 본다
+    mock_models.generate_content.side_effect = failure
+
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY, **options) == tweet_summarizer.API_ERROR_TEXT
+    assert mock_models.generate_content.call_count == expected_requests
+    assert tweet_summarizer._gemini_blocked_until == 500.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {KEY: fake_time.now + tweet_summarizer.GEMINI_COOLDOWN}
+    assert _logs(caplog)[-1] == ("ERROR", reason + KEY_BLOCK_LOG_TAIL)
+
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = [_ok_response("번역 결과")]
+    assert tweet_summarizer.call_gemini_api("next prompt") == "번역 결과"
+    mock_models.generate_content.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [_empty_response(), _api_error(400, "INVALID_ARGUMENT", "bad request")],
+                         ids=["no_text", "bad_request"])
+def test_call_gemini_api_keyed_failure_without_giving_up_sets_no_cooldown(gemini, failure):
+    """C-3: 지금도 쿨다운을 걸지 않는 실패(글이 없는 응답, 그 밖의 오류)는 cooldown_key 를 줘도 쿨다운을 걸지 않는다."""
+    mock_models, _ = gemini
+    mock_models.generate_content.side_effect = [failure]
+
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+
+def test_call_gemini_api_global_cooldown_also_skips_keyed_calls(gemini, caplog):
+    """C-4: 전역 쿨다운 중에는 cooldown_key 를 준 호출도 API 를 부르지 않는다. 전역 쿨다운이 끝나면 다시 부른다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = httpx2.ReadTimeout("timed out")
+    assert tweet_summarizer.call_gemini_api("prompt") == tweet_summarizer.API_ERROR_TEXT
+    blocked_until = tweet_summarizer._gemini_blocked_until
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = [_ok_response("번역 결과")]
+    caplog.clear()
+
+    fake_time.now = blocked_until - 0.001
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    mock_models.generate_content.assert_not_called()
+    assert _logs(caplog) == [SKIP_LOG]
+    assert tweet_summarizer._gemini_blocked_until == blocked_until
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+    fake_time.now = blocked_until
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == "번역 결과"
+
+
+def test_call_gemini_api_keyed_cooldown_skips_only_the_same_key(gemini, caplog):
+    """C-4: 키 쿨다운(600초) 중에는 같은 키의 호출만 건너뛴다. 기본 호출과 다른 키의 호출은 API 를 부른다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = httpx2.ReadTimeout("timed out")
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    blocked_until = fake_time.now + tweet_summarizer.GEMINI_COOLDOWN
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = lambda model, contents, config: _ok_response(f"{contents} 결과")
+    caplog.clear()
+
+    fake_time.now = blocked_until - 0.001
+    assert tweet_summarizer.call_gemini_api("같은 키", cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT
+    mock_models.generate_content.assert_not_called()
+    assert _logs(caplog) == [KEY_SKIP_LOG]
+    assert tweet_summarizer.call_gemini_api("기본") == "기본 결과"
+    assert tweet_summarizer.call_gemini_api("다른 키", cooldown_key="other") == "다른 키 결과"
+    # 건너뛴 호출이 쿨다운을 늘리지 않는다
+    assert tweet_summarizer._gemini_blocked_until_by_key == {KEY: blocked_until}
+
+    fake_time.now = blocked_until
+    assert tweet_summarizer.call_gemini_api("같은 키", cooldown_key=KEY) == "같은 키 결과"
+
+
+@pytest.mark.parametrize("side_effect, options, expected", [
+    ([_ok_response("번역 결과")], {}, Counter(calls=1, requests=1, succeeded=1)),
+    ([_quota_error(), _ok_response("번역 결과")], {}, Counter(calls=1, requests=2, succeeded=1)),
+    ([_overloaded_error(), httpx2.ConnectError("refused"), _ok_response("번역 결과")], {},
+     Counter(calls=1, requests=3, succeeded=1)),
+    ([_quota_error()] * 4, {}, Counter(calls=1, requests=4)),
+    ([httpx2.ReadTimeout("timed out")], {}, Counter(calls=1, requests=1)),
+    ([_empty_response()], {}, Counter(calls=1, requests=1)),
+    ([_api_error(400, "INVALID_ARGUMENT", "bad request")], {}, Counter(calls=1, requests=1)),
+    ([], {"time_limit": 0.0005}, Counter()),
+], ids=["success", "429_then_success", "503_connect_error_then_success", "max_attempts", "timeout", "no_text",
+        "bad_request", "no_time_left"])
+def test_call_gemini_api_usage_counts_what_was_sent(gemini, side_effect, options, expected):
+    """C-5: usage 에 호출 1건·보낸 요청 수·글이 돌아왔는지를 더한다. 시간이 없어 요청을 보내지 않은 호출은 세지 않는다."""
+    mock_models, _ = gemini
+    mock_models.generate_content.side_effect = side_effect
+    usage = Counter()
+
+    result = tweet_summarizer.call_gemini_api("prompt", usage=usage, **options)
+
+    assert usage == expected
+    assert usage["requests"] == mock_models.generate_content.call_count
+    assert usage["succeeded"] == (result != tweet_summarizer.API_ERROR_TEXT)
+
+
+def test_call_gemini_api_usage_adds_up_and_skips_calls_without_request(gemini):
+    """C-5: 같은 usage 를 여러 호출에 주면 더해지고, 쿨다운(전역·키)으로 건너뛴 호출은 더하지 않는다."""
+    mock_models, fake_time = gemini
+    usage = Counter()
+
+    def call(*side_effect, **options):
+        mock_models.generate_content.side_effect = side_effect
+        return tweet_summarizer.call_gemini_api("prompt", usage=usage, **options)
+
+    call(_quota_error(), _ok_response("번역 결과"))
+    call(httpx2.ReadTimeout("timed out"), cooldown_key=KEY)
+    assert usage == Counter(calls=2, requests=3, succeeded=1)
+
+    assert call(_ok_response("번역 결과"), cooldown_key=KEY) == tweet_summarizer.API_ERROR_TEXT  # 키 쿨다운
+    assert usage == Counter(calls=2, requests=3, succeeded=1)
+
+    call(httpx2.ReadTimeout("timed out"))
+    assert usage == Counter(calls=3, requests=4, succeeded=1)
+    assert call(_ok_response("번역 결과")) == tweet_summarizer.API_ERROR_TEXT                    # 전역 쿨다운
+    assert call(_ok_response("번역 결과"), cooldown_key="other") == tweet_summarizer.API_ERROR_TEXT
+    assert usage == Counter(calls=3, requests=4, succeeded=1)
+
+
+def test_call_gemini_api_config_error_is_not_counted_or_blocked(gemini, mocker):
+    """C-5: 설정 오류(GeminiConfigError)는 새 인자를 줘도 그대로 올라가고, 세지도 쿨다운을 걸지도 않는다."""
+    mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=GeminiConfigError("키 없음"))
+    usage = Counter()
+
+    with pytest.raises(GeminiConfigError):
+        tweet_summarizer.call_gemini_api("prompt", time_limit=60, cooldown_key=KEY, usage=usage)
+
+    assert usage == Counter() and not usage
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+
 # --- call_gemini_api: 실제 SDK 경로 테스트 (가짜 HTTP 전송 계층) ---
 #
 # 위 테스트들은 tweet_summarizer.client 를 통째로 대역으로 바꾸므로, SDK 가 실제로 어떤 예외를 올리고
@@ -877,6 +1145,18 @@ def test_sdk_timeout_header_and_transport_timeout_follow_remaining_time(sdk_gemi
         assert set(request.extensions["timeout"].values()) == {request.extensions["timeout"]["read"]}
 
 
+def test_sdk_time_limit_reaches_transport_and_usage_matches_http_requests(sdk_gemini):
+    """C-2·C-5: time_limit 이 전송 계층의 timeout 과 X-Server-Timeout 헤더까지 전달되고, usage 의 요청 수가 HTTP 요청 수와 같다."""
+    server, fake_time, sdk_sleep = sdk_gemini
+    server.respond(_http(503, OVERLOADED_BODY), _http(200, _ok_body("번역 결과")))
+    usage = Counter()
+
+    assert tweet_summarizer.call_gemini_api("prompt", time_limit=60, usage=usage) == "번역 결과"
+    assert server.read_timeouts == [60.0, 50.0]
+    assert server.server_timeout_headers == ["60", "50"]
+    assert usage == Counter(calls=1, requests=len(server.requests), succeeded=1)
+
+
 def test_sdk_timeout_is_rounded_down_to_milliseconds(sdk_gemini, mocker):
     """남은 시간을 밀리초로 내림해 넘긴다: 1.9999초 -> 1999ms -> 전송 계층 1.999초, 헤더 2초"""
     server, fake_time, sdk_sleep = sdk_gemini
@@ -1024,7 +1304,6 @@ def test_sdk_api_key_not_in_logs_or_result(sdk_gemini, caplog, failure):
 #   - GCS 는 업로드 시점의 로컬 파일 내용을 (날짜, 파일명) 키로 보관하는 메모리 기반 가짜로 대체한다.
 #     (로컬 data/summarized_posts_agg.json 은 계속 덮어써지므로 업로드 시점의 내용을 잡아야 한다)
 # ---------------------------------------------------------------------------
-from collections import Counter  # noqa: E402
 
 API_ERR = tweet_summarizer.API_ERROR_TEXT
 

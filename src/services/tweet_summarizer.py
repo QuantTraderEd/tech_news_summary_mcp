@@ -160,6 +160,9 @@ API_ERROR_TEXT = "Error during API call."
 # 이 시각(time.monotonic 기준) 전까지는 API 를 호출하지 않고 바로 실패 처리한다.
 _gemini_blocked_until = 0.0
 
+# call_gemini_api 에 cooldown_key 를 준 호출의 쿨다운: 이름 -> 이 시각(time.monotonic 기준) 전까지 그 이름의 호출만 건너뛴다.
+_gemini_blocked_until_by_key = {}
+
 def _get_server_retry_delay(exc):
     """
     429 응답 본문(JSON)에 포함된 서버 권장 대기 시간(google.rpc.RetryInfo 의 retryDelay)을 초 단위로 반환합니다.
@@ -240,9 +243,10 @@ def _describe_gemini_error(exc) -> str:
         return str(exc)
     return f"{type(exc).__name__}: {exc}"
 
-def _plan_retry(exc, attempt: int, deadline: float):
+def _plan_retry(exc, attempt: int, deadline: float, time_limit: float):
     """
     재시도 여부와 대기 시간을 정합니다.
+    :param float time_limit: 호출당 시간 한도(초). 포기 사유에 적는다 (deadline 은 이 한도로 정한 시각)
     :return: (대기 시간(초), None) 또는 재시도하지 않을 때 (None, 포기 사유)
     """
     if attempt >= GEMINI_MAX_ATTEMPTS:
@@ -257,21 +261,30 @@ def _plan_retry(exc, attempt: int, deadline: float):
         delay = server_delay + GEMINI_RETRY_DELAY_MARGIN
 
     if time.monotonic() + delay + GEMINI_MIN_ATTEMPT_TIME > deadline:
-        return None, f"호출당 시간 한도({GEMINI_CALL_TIME_LIMIT:.0f}초) 안에 재시도할 수 없음"
+        return None, f"호출당 시간 한도({time_limit:.0f}초) 안에 재시도할 수 없음"
 
     return delay, None
 
-def _block_gemini_calls(reason: str):
-    """Gemini API 를 당분간 쓸 수 없는 것으로 보고 GEMINI_COOLDOWN 동안 호출을 건너뛰도록 표시합니다."""
+def _block_gemini_calls(reason: str, cooldown_key: str = None):
+    """
+    Gemini API 를 당분간 쓸 수 없는 것으로 보고 GEMINI_COOLDOWN 동안 호출을 건너뛰도록 표시합니다.
+    cooldown_key 를 주면 같은 키의 호출만 건너뛰고, 전역 쿨다운(_gemini_blocked_until)은 건드리지 않습니다.
+    """
     global _gemini_blocked_until
-    _gemini_blocked_until = time.monotonic() + GEMINI_COOLDOWN
-    logger.error(f"{reason} -> 이후 {GEMINI_COOLDOWN:.0f}초 동안 Gemini API 호출을 건너뜁니다.")
+    blocked_until = time.monotonic() + GEMINI_COOLDOWN
+    if cooldown_key is None:
+        _gemini_blocked_until = blocked_until
+        logger.error(f"{reason} -> 이후 {GEMINI_COOLDOWN:.0f}초 동안 Gemini API 호출을 건너뜁니다.")
+    else:
+        _gemini_blocked_until_by_key[cooldown_key] = blocked_until
+        logger.error(f"{reason} -> 이후 {GEMINI_COOLDOWN:.0f}초 동안 '{cooldown_key}' 용 Gemini API 호출만 건너뜁니다.")
 
-def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level: str = None):
+def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level: str = None,
+                    time_limit: float = None, cooldown_key: str = None, usage: Counter = None):
     """
     주어진 프롬프트로 Gemini API를 호출하고 결과를 반환합니다. 실패하면 API_ERROR_TEXT 를 반환합니다.
 
-    호출 한 번은 GEMINI_CALL_TIME_LIMIT(170초) 안에 끝납니다.
+    호출 한 번은 GEMINI_CALL_TIME_LIMIT(170초, time_limit 을 주면 그 시간) 안에 끝납니다.
       - 429(할당량/요청 한도 초과), 503(서버 과부하), 연결 오류(연결 실패·끊김, GEMINI_CONNECTION_ERRORS)는
         기다렸다가 최대 GEMINI_MAX_ATTEMPTS 회까지 시도합니다.
         서버가 대기 시간(RetryInfo)을 알려주면 그 시간만큼, 아니면 10초부터 2배씩 늘려가며 기다립니다.
@@ -291,26 +304,42 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
     :param str model: 사용할 모델. None 이면(일일 배치) GEMINI_MODEL
     :param str thinking_level: 생각 수준 (예: "MINIMAL"). None 이면(일일 배치) 요청에 넣지 않는다
+    :param float time_limit: 호출 한 번의 시간 한도(초). None 이면 GEMINI_CALL_TIME_LIMIT
+    :param str cooldown_key: 쿨다운을 따로 둘 이름. None 이면 전역 쿨다운(_gemini_blocked_until)을 쓴다.
+                             이름을 주면 포기·시간 초과가 같은 이름의 호출만 막고 다른 호출은 막지 않는다.
+                             전역 쿨다운 중에는 이름을 준 호출도 건너뛴다.
+    :param Counter usage: 주면 이 호출이 실제로 쓴 양을 더한다. API 요청을 보내지 않은 호출은 세지 않는다.
+                          calls(요청을 한 번이라도 보냈으면 1), requests(보낸 요청 수, 재시도 포함),
+                          succeeded(글이 돌아왔으면 1)
     :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
                                              API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
     """
     if time.monotonic() < _gemini_blocked_until:
         logger.warning("Gemini API 를 당분간 쓸 수 없는 상태라 호출을 건너뜁니다.")
         return API_ERROR_TEXT
+    if cooldown_key is not None and time.monotonic() < _gemini_blocked_until_by_key.get(cooldown_key, 0.0):
+        logger.warning(f"Gemini API 를 당분간 쓸 수 없는 상태라 '{cooldown_key}' 용 호출을 건너뜁니다.")
+        return API_ERROR_TEXT
 
     # 설정 오류(GeminiConfigError)는 API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 올려
     # 오류 문구가 누적 파일·GCS 에 저장되지 않게 한다.
     active_client = client if client is not None else get_gemini_client()
 
-    deadline = time.monotonic() + GEMINI_CALL_TIME_LIMIT
+    if time_limit is None:
+        time_limit = GEMINI_CALL_TIME_LIMIT
+    deadline = time.monotonic() + time_limit
 
     for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
         timeout_ms = _remaining_timeout_ms(deadline)
         if timeout_ms <= 0:
             # SDK 는 응답 대기 시간이 0 이면 시간 제한 없이 기다리므로, 남은 시간이 없으면 호출하지 않는다.
-            _block_gemini_calls(f"Gemini API 호출당 시간 한도({GEMINI_CALL_TIME_LIMIT:.0f}초)를 모두 썼습니다")
+            _block_gemini_calls(f"Gemini API 호출당 시간 한도({time_limit:.0f}초)를 모두 썼습니다", cooldown_key)
             return API_ERROR_TEXT
 
+        if usage is not None:
+            if attempt == 1:
+                usage["calls"] += 1
+            usage["requests"] += 1
         try:
             response = active_client.models.generate_content(
                 model=model or GEMINI_MODEL,
@@ -322,17 +351,19 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
                 # 안전 필터 차단 등으로 응답에 텍스트가 없음 (구 SDK 는 이때 response.text 에서 ValueError 를 냈다)
                 logger.error(f"Gemini API 응답에 텍스트가 없습니다: {_describe_empty_response(response)}")
                 return API_ERROR_TEXT
+            if usage is not None:
+                usage["succeeded"] += 1
             return text
         except errors.APIError as e:
             if e.code == GEMINI_SERVER_TIMEOUT_STATUS_CODE:
-                _block_gemini_calls(f"Gemini API 가 시간 한도 안에 응답하지 않았습니다: {e}")
+                _block_gemini_calls(f"Gemini API 가 시간 한도 안에 응답하지 않았습니다: {e}", cooldown_key)
                 return API_ERROR_TEXT
             if e.code not in GEMINI_RETRYABLE_STATUS_CODES:
                 logger.error(f"Gemini API 호출 중 예기치 않은 오류 발생: {e}", exc_info=True)
                 return API_ERROR_TEXT
             retry_error = e
         except GEMINI_TIMEOUT_ERRORS as e:
-            _block_gemini_calls(f"Gemini API 가 시간 한도 안에 응답하지 않았습니다: {e}")
+            _block_gemini_calls(f"Gemini API 가 시간 한도 안에 응답하지 않았습니다: {e}", cooldown_key)
             return API_ERROR_TEXT
         except GEMINI_CONNECTION_ERRORS as e:
             retry_error = e
@@ -341,9 +372,10 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
             return API_ERROR_TEXT
 
         # 여기까지 오면 다시 시도할 오류(429, 503, 연결 오류)다.
-        delay, give_up_reason = _plan_retry(retry_error, attempt, deadline)
+        delay, give_up_reason = _plan_retry(retry_error, attempt, deadline, time_limit)
         if give_up_reason:
-            _block_gemini_calls(f"Gemini API 오류로 포기합니다 ({give_up_reason}): {_describe_gemini_error(retry_error)}")
+            _block_gemini_calls(f"Gemini API 오류로 포기합니다 ({give_up_reason}): {_describe_gemini_error(retry_error)}",
+                                cooldown_key)
             return API_ERROR_TEXT
 
         logger.warning(f"Gemini API {_gemini_error_name(retry_error)}. {delay:.1f}초 대기 후 재시도합니다. "
