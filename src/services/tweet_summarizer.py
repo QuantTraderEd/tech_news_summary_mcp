@@ -317,7 +317,7 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
                              전역 쿨다운 중에는 이름을 준 호출도 건너뛴다.
     :param Counter usage: 주면 이 호출이 실제로 쓴 양을 더한다. API 요청을 보내지 않은 호출은 세지 않는다.
                           calls(요청을 한 번이라도 보냈으면 1), requests(보낸 요청 수, 재시도 포함),
-                          succeeded(글이 돌아왔으면 1)
+                          succeeded(공백이 아닌 글자가 있는 글이 돌아왔으면 1)
     :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
                                              API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
     """
@@ -358,7 +358,7 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
                 # 안전 필터 차단 등으로 응답에 텍스트가 없음 (구 SDK 는 이때 response.text 에서 ValueError 를 냈다)
                 logger.error(f"Gemini API 응답에 텍스트가 없습니다: {_describe_empty_response(response)}")
                 return API_ERROR_TEXT
-            if usage is not None:
+            if usage is not None and text.strip():
                 usage["succeeded"] += 1
             return text
         except errors.APIError as e:
@@ -487,6 +487,7 @@ QUALITY_RETRY_COOLDOWN_KEY = "quality_retry"    # 상위 모델의 장애가 기
 QUALITY_RETRY_CALL_TIME_LIMIT = 60.0            # 상위 모델 호출 한 번의 시간 한도(초)
 QUALITY_RETRY_MAX_PER_FIELD = 2                 # 필드 하나를 다시 요청하는 최대 횟수 (처음 포함 3번. 과거 글 보완과 같다)
 # 실행 한 번(main 한 번)의 한도. 모델 이상이나 오탐 폭증으로 배치가 길어지지 않게 한다 (평소에는 실행당 2회 미만으로 예상)
+# 이름은 RETRY 지만 어느 한도든 다 쓰면 재요청과 일본어 원문 글의 첫 요청을 모두 멈춘다
 QUALITY_RETRY_MAX_CALLS_PER_RUN = 40            # 다시 요청하는 횟수 (일본어 원문 글의 첫 요청은 세지 않는다)
 QUALITY_RETRY_TIME_BUDGET = 180.0               # 상위 모델에 쓴 시간(재요청 + 일본어 원문 글의 첫 요청)의 합계(초)
 
@@ -631,7 +632,10 @@ class QualityGate:
         return *best, any_fixed
 
     def _can_retry(self) -> bool:
-        """지금 상위 모델을 부를 수 있는지. 쿨다운 중이거나 이번 실행의 한도를 다 썼으면 False (한도를 처음 다 썼을 때 WARNING)"""
+        """
+        지금 상위 모델을 부를 수 있는지. 쿨다운 중이거나 이번 실행의 한도를 다 썼으면 False (한도를 처음 다 썼을 때 WARNING)
+        이름과 달리 재요청뿐 아니라 일본어 원문 글의 첫 요청도 이 판정을 따른다. (request_first_answer)
+        """
         if _is_gemini_blocked(QUALITY_RETRY_COOLDOWN_KEY):
             return False
         if self.retry_calls >= QUALITY_RETRY_MAX_CALLS_PER_RUN:
@@ -642,7 +646,7 @@ class QualityGate:
             return True
         if not self.limit_warned:
             self.limit_warned = True
-            logger.warning(f"[품질 검사] 재요청 한도({limit})를 다 써 남은 필드는 다시 요청하지 않습니다.")
+            logger.warning(f"[품질 검사] 상위 모델 한도({limit})를 다 써 이번 실행의 남은 필드는 상위 모델로 요청하지 않습니다.")
         return False
 
     def _call_retry_model(self, prompt_text: str, usage: Counter, client) -> str:

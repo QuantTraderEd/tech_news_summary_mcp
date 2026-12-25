@@ -365,11 +365,16 @@ def fix_summary_value(value: str, source: str, terms: tweet_term_fix.TermList, n
 
 # 번역 앞에 붙은 머리말: 첫 줄 "다음은 요청하신 텍스트의 한국어 번역입니다:"(끝에 괄호 메모가 붙기도 한다) 또는
 # "Here is the translation into Korean:" 뒤에 빈 줄과 구분선(---)이 오는 것. 본문은 구분선 다음의 글자가 있는 첫 줄부터다
+# 공백이나 괄호가 길게 이어진 값에서도 걸리는 시간이 길이에 비례하도록 되돌아가지 않는 반복(*+, ++)과 묶음((?>…))을 쓴다.
+#   - (?>[^\n]*?번역), (?>[^\n]*?…\(): 가장 앞의 "번역"과, "입니다" 바로 뒤의 가장 앞 괄호만 본다. 뒤의 것으로 맞는 줄은 앞의 것으로도 맞는다
+#   - 끝맺음(입니다. / 입니다. (메모): / translation …:)마다 줄 끝까지 이어지는지는 그 뒤의 공백·부호만 읽어 정한다
 _TRANSLATION_PREFACE_PATTERN = re.compile(
-    r"\s*(?:(?:다음은|아래는)[^\n]*번역[^\n]*(?:입니다|습니다)[^\S\n]*[.:]*[^\S\n]*(?:\([^\n]*\)[^\S\n]*[.:]*)?"
-    r"|here(?:'s| is)[^\n]*\btranslation\b[^\n]*:)"
-    r"[^\S\n]*\n(?:[^\S\n]*\n)+[^\S\n]*-{3,}[^\S\n]*\n(?:[^\S\n]*\n)*", re.IGNORECASE)
-_LAST_SEPARATOR_PATTERN = re.compile(r"\s*\n[^\S\n]*-{3,}\s*\Z")
+    r"\s*+(?:(?:다음은|아래는)(?>[^\n]*?번역)"
+    r"(?:[^\n]*(?:입니다|습니다)|(?>[^\n]*?(?:입니다|습니다)[^\S\n]*+[.:]*+[^\S\n]*+\()[^\n]*\))[^\S\n]*+[.:]*+"
+    r"|here(?:'s| is)(?>[^\n]*?\btranslation\b)[^\n]*:)"
+    r"[^\S\n]*+\n(?:[^\S\n]*+\n)++[^\S\n]*+-{3,}+[^\S\n]*+\n(?:[^\S\n]*+\n)*+", re.IGNORECASE)
+# 값 끝의 구분선과 그 앞의 공백·빈 줄. (?<!\s): 이어진 공백의 첫 글자에서만 찾기 시작한다 (중간에서 시작하면 공백 수의 제곱만큼 걸린다)
+_LAST_SEPARATOR_PATTERN = re.compile(r"(?<!\s)\s*\n[^\S\n]*+-{3,}+\s*+\Z")
 
 
 def strip_translation_preface(value: str) -> tuple:

@@ -1,5 +1,6 @@
 import ast
 import os
+import signal
 import site
 import sys
 
@@ -192,6 +193,67 @@ def test_strip_translation_preface_removes_last_separator_only_with_preface(endi
 def test_strip_translation_preface_leaves_other_values(value):
     """P-3: 머리말이 아닌 첫 줄과 본문이 없는 값은 그대로 둔다"""
     assert qc.strip_translation_preface(value) == (value, False)
+
+
+@pytest.mark.parametrize("first_line, stripped", [
+    ("다음은 번역입니다. 자연스러운 번역입니다:", True),
+    ("다음은 번역본입니다 (직역입니다. (초안)) :.", True),
+    ("다음은 번역입니다 (직역) 결과입니다 (의역)", True),
+    ("다음은 번역 (직역) 결과입니다.", True),
+    ("다음은 번역입니다 (직역) (의역):", True),
+    ("Here is the translation: Korean translation:", True),
+    ("다음은 번역입니다 (직역) 이어지는 글:", False),                # 괄호 메모 뒤에 글이 있음
+    ("다음은 번역입니다 (직역:", False),                          # 괄호를 닫지 않음
+    ("다음은 번역입니다 . . (직역)", False),                      # 부호가 두 번 떨어져 있음
+    ("다음은 결과입니다: 번역", False),                           # "번역" 뒤에 "입니다"가 없음
+    ("Here is the translations:", False),
+    ("Here is the translation: 본문", False),
+])
+def test_strip_translation_preface_with_repeated_words_in_first_line(first_line, stripped):
+    """첫 줄에 "번역"·"입니다"·괄호가 여러 번 나와도 줄 끝까지 머리말 꼴로 끝나는지로 정한다"""
+    value = f"{first_line}\n\n---\n{PREFACE_BODY}"
+    assert qc.strip_translation_preface(value) == ((PREFACE_BODY, True) if stripped else (value, False))
+
+
+PREFACE_LINE = "다음은 한국어 번역입니다"
+PREFACE = f"{PREFACE_LINE}:\n\n---\n"
+LONG = 20_000
+
+
+@pytest.mark.parametrize("value, body", [
+    (f"{PREFACE_LINE}{' ' * LONG}x", None),
+    (f"{PREFACE_LINE}{' ' * LONG}\n\n본문", None),
+    (f"{PREFACE_LINE}{chr(9) * LONG}x", None),
+    (f"{PREFACE_LINE}{chr(9) * LONG}:\n\n---\n본문", "본문"),
+    (f"{PREFACE_LINE}{'(' * LONG}x", None),
+    (f"{PREFACE_LINE}{'(' * LONG}):\n\n---\n본문", "본문"),
+    (f"{PREFACE_LINE}{'입니다()' * (LONG // 5)}x", None),
+    (f"{PREFACE_LINE}{'번역입니다 ' * (LONG // 6)}x", None),
+    (f"Here is the{' translation:' * (LONG // 13)}x", None),
+    (f"{PREFACE_LINE}:\n\n{'-' * LONG}x", None),
+    (f"{PREFACE_LINE}:\n\n{'-' * LONG}\n본문", "본문"),
+    (f"{PREFACE_LINE}:{chr(10) * LONG}본문", None),
+    (f"{PREFACE_LINE}:{chr(10) * LONG}---{chr(10) * LONG}본문", "본문"),
+    (f"{PREFACE}본문{' ' * LONG}x", f"본문{' ' * LONG}x"),
+    (f"{PREFACE}본문{chr(10) * LONG}x", f"본문{chr(10) * LONG}x"),
+    (f"{PREFACE}본문{chr(10) * LONG}---{chr(10) * LONG}", "본문"),
+    (f"{PREFACE}본문\n{'-' * LONG}x", f"본문\n{'-' * LONG}x"),
+], ids=["spaces", "spaces_no_separator", "tabs", "tabs_preface", "parens", "parens_preface", "repeated_ending_with_parens",
+        "repeated_words", "repeated_english", "dashes", "dashes_preface", "blank_lines", "blank_lines_preface",
+        "spaces_in_body", "blank_lines_in_body", "blank_lines_around_last_separator", "dashes_in_body"])
+def test_strip_translation_preface_is_fast_on_long_runs(value, body):
+    """공백·괄호·구분선·빈 줄이 수만 개 이어져도 1초 안에 끝난다 (길이에 비례). 넘기면 기다리지 않고 멈춰 실패한다"""
+    def stop(signum, frame):
+        raise TimeoutError("1초 안에 끝나지 않음")
+
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        result = qc.strip_translation_preface(value)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert result == ((value, False) if body is None else (body, True))
 
 
 def test_backfill_does_not_strip_preface():

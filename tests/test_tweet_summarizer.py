@@ -786,6 +786,20 @@ def test_call_gemini_api_usage_counts_what_was_sent(gemini, side_effect, options
     assert usage["succeeded"] == (result != tweet_summarizer.API_ERROR_TEXT)
 
 
+@pytest.mark.parametrize("answer", ["", " \n\t", "\u3000"], ids=["empty", "blank", "full_width_space"])
+def test_call_gemini_api_usage_does_not_count_blank_answer_as_success(gemini, caplog, answer):
+    """C-5: 빈 답이나 공백뿐인 답은 성공으로 세지 않는다. 답은 그대로 돌려주고 쿨다운도 로그도 없다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = [_ok_response(answer)]
+    usage = Counter()
+
+    assert tweet_summarizer.call_gemini_api("prompt", cooldown_key=KEY, usage=usage) == answer
+    assert usage == Counter(calls=1, requests=1)
+    assert mock_models.generate_content.call_count == 1 and fake_time.sleeps == []
+    assert tweet_summarizer._gemini_blocked_until == 0.0 and tweet_summarizer._gemini_blocked_until_by_key == {}
+    assert _logs(caplog) == []
+
+
 def test_call_gemini_api_usage_adds_up_and_skips_calls_without_request(gemini):
     """C-5: 같은 usage 를 여러 호출에 주면 더해지고, 쿨다운(전역·키)으로 건너뛴 호출은 더하지 않는다."""
     mock_models, fake_time = gemini
@@ -3811,7 +3825,7 @@ def _flagged_log(url, name, finding, attempt, count):
 
 
 def _limit_log(limit):
-    return "WARNING", f"[품질 검사] 재요청 한도({limit})를 다 써 남은 필드는 다시 요청하지 않습니다."
+    return "WARNING", f"[품질 검사] 상위 모델 한도({limit})를 다 써 이번 실행의 남은 필드는 상위 모델로 요청하지 않습니다."
 
 
 GOLD_FINDING = "'sa' (텍sa스주는): 한글 바로 뒤의 로마자 소문자"
@@ -4029,7 +4043,7 @@ def test_gate_stops_retrying_after_40_calls_per_run(gate_env):
     assert [post[T] for post in results] == [GOLD_BAD] * 23
     assert len(env.gemini.sent(UPPER_MODEL)) == 40
     assert len(env.gemini.sent(BASE_MODEL)) == 23
-    assert env.logs("재요청 한도") == [_limit_log("횟수 40회")]
+    assert env.logs("상위 모델 한도") == [_limit_log("횟수 40회")]
     assert gate.stats == Counter(checked=23, flagged=23, unresolved=23, retry_blocked=3)
     # 한도로 다시 요청하지 못한 값도 걸린 채 저장되므로 미해결 로그는 모두 남는다
     assert len(env.logs("미해결")) == 23
@@ -4047,7 +4061,7 @@ def test_gate_stops_retrying_after_180_seconds_per_run(gate_env):
 
     assert len(env.gemini.sent(UPPER_MODEL)) == 4      # 45초씩 네 번이면 180초
     assert gate.retry_seconds == 180
-    assert env.logs("재요청 한도") == [_limit_log("시간 180초")]
+    assert env.logs("상위 모델 한도") == [_limit_log("시간 180초")]
     assert gate.stats == Counter(checked=4, flagged=4, unresolved=4, retry_blocked=2)
 
 
@@ -4067,7 +4081,7 @@ def test_gate_retry_cooldown_stops_only_retries(gate_env):
     assert gate.stats == Counter(checked=2, flagged=2, unresolved=2, retry_blocked=1)
     # 요청하지 않은 필드에는 "다시 요청" 로그를 남기지 않는다. 쿨다운은 횟수·시간 한도가 아니므로 한도 WARNING 도 없다
     assert env.logs("다시 요청") == [_flagged_log(first["url"], T, GOLD_FINDING, 1, 1)]
-    assert env.logs("재요청 한도") == []
+    assert env.logs("상위 모델 한도") == []
 
     env.time.now += tweet_summarizer.GEMINI_COOLDOWN
     assert env.process(gate, third)[0][T] == GOLD_GOOD
@@ -4508,8 +4522,8 @@ def test_japanese_first_request_uses_base_model_when_upper_model_is_blocked(gate
     assert gate.first_request_calls == 0 and gate.first_request_usage == Counter()
     assert gate.stats == Counter(checked=3)
     assert env.logs("첫 요청") == []
-    assert env.logs("재요청 한도") == {"cooldown": [], "calls": [_limit_log("횟수 40회")],
-                                       "seconds": [_limit_log("시간 180초")]}[blocked]
+    assert env.logs("상위 모델 한도") == {"cooldown": [], "calls": [_limit_log("횟수 40회")],
+                                         "seconds": [_limit_log("시간 180초")]}[blocked]
 
 
 @pytest.mark.parametrize("answer", [_api_error(400, "INVALID_ARGUMENT", "bad request"), None, "", " \n"],
@@ -4600,7 +4614,7 @@ def test_japanese_first_requests_do_not_use_up_the_call_limit(gate_env):
     assert env.gemini.sent(UPPER_MODEL) == [(IIT, T)] * 42 + [(GOLD, T)]
     assert results[-1][T] == GOLD_GOOD
     assert (gate.first_request_calls, gate.retry_calls) == (42, 1)
-    assert env.logs("재요청 한도") == []
+    assert env.logs("상위 모델 한도") == []
 
 
 def test_japanese_first_request_time_counts_toward_the_time_budget(gate_env):
@@ -4618,7 +4632,7 @@ def test_japanese_first_request_time_counts_toward_the_time_budget(gate_env):
     assert env.gemini.sent(BASE_MODEL) == [(GOLD, T), (IIT, T), (GOLD, T)]
     assert gate.retry_seconds == 180
     assert (results[3][T], results[5][T]) == (GOLD_GOOD, GOLD_BAD)
-    assert env.logs("재요청 한도") == [_limit_log("시간 180초")]
+    assert env.logs("상위 모델 한도") == [_limit_log("시간 180초")]
 
 
 def test_upper_model_usage_log_counts_japanese_first_requests_separately(gate_env, monkeypatch):
@@ -4641,6 +4655,24 @@ def test_upper_model_usage_log_counts_japanese_first_requests_separately(gate_en
     # 첫 요청 수: 일본어 4 + 기본 모델로 돌아간 1 + 영어 4
     assert len(env.gemini.sent(BASE_MODEL)) == 5
     assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 9회")]
+
+
+@pytest.mark.parametrize("blank", ["", " \n"], ids=["empty", "blank"])
+def test_upper_model_usage_log_counts_blank_answers_as_failures(gate_env, monkeypatch, blank):
+    """G-20: 게이트가 쓰지 못한 빈 답은 첫 요청이든 재요청이든 성공이 아니라 실패로 센다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper = {(IIT, T): [blank, IIT_GOOD], (GOLD, T): [blank]}
+    first = _make_post("1", IIT)
+    env.write_user("u1", first, _make_post("2", IIT), _make_post("3", GOLD))
+
+    results = env.main("u1")
+
+    assert [post[T] for post in results] == [PASSING[T], IIT_GOOD, GOLD_BAD]
+    assert env.logs("쓸 수 있는 답을 받지 못해") == [_fallback_log(first["url"], T)]
+    assert env.logs("상위 모델 사용") == [
+        ("INFO", f"{MODEL_USAGE_LOG}3건 (재요청 1건, 일본어 원문 첫 요청 2건) · 성공 1건 · 실패 2건 · API 요청 3회")]
 
 
 def test_japanese_first_request_uses_injected_client(gate_env, mocker, monkeypatch):
@@ -4705,7 +4737,7 @@ def test_time_budget_used_up_by_japanese_first_requests_blocks_retries(gate_env,
     assert env.gcs.get(BASE_YMD, AGG_FILE) == results
     assert env.gemini.sent(UPPER_MODEL) == [(IIT, T)] * 4
     assert env.gemini.sent(BASE_MODEL) == [(GOLD, T), (MRAM, T), (IIT, T)]
-    assert env.logs("재요청 한도") == [_limit_log("시간 180초")]
+    assert env.logs("상위 모델 한도") == [_limit_log("시간 180초")]
     assert env.logs("상위 모델로 다시 요청") == []
     assert [message.split()[3:5] for _, message in env.logs("[품질 검사 미해결]")] == [[ja_posts[3]["url"], T], [gold["url"], T]]
     assert env.logs("품질 검사 집계") == _summary_logs(checked=7, fixed=1, flagged=2, unresolved=2, retry_blocked=2)
@@ -4750,7 +4782,7 @@ def test_upper_model_timeout_in_japanese_post_lets_later_posts_use_base_model(ga
     assert tweet_summarizer._gemini_blocked_until == 0.0
     [error] = [message for level, message in _logs(env.caplog) if level == "ERROR"]
     assert error.endswith("이후 600초 동안 'quality_retry' 용 Gemini API 호출만 건너뜁니다.")
-    assert env.logs("재요청 한도") == [] and env.logs("상위 모델로 다시 요청") == []
+    assert env.logs("상위 모델 한도") == [] and env.logs("상위 모델로 다시 요청") == []
     assert env.logs("품질 검사 집계") == _summary_logs(checked=8, fixed=1, flagged=2, unresolved=2, retry_blocked=2)
     assert env.logs("상위 모델 사용") == [_usage_log(retries=0, firsts=1, succeeded=0, requests=1)]
     assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 9회")]
@@ -4785,7 +4817,7 @@ def test_gate_keeps_best_answer_when_limit_is_reached_between_retries(gate_env):
     assert post[T] == IBM_BAD_1
     assert env.gemini.sent(UPPER_MODEL) == [(IBM, T)]
     assert gate.stats == Counter(checked=1, flagged=1, unresolved=1, retry_blocked=1)
-    assert env.logs("재요청 한도") == [_limit_log("횟수 40회")]
+    assert env.logs("상위 모델 한도") == [_limit_log("횟수 40회")]
 
 
 def test_retry_instruction_is_made_from_the_corrected_answer(gate_env):
@@ -4966,7 +4998,8 @@ def test_logs_and_saved_values_match_actual_calls_when_failures_are_mixed(gate_e
     assert {model for call in calls if not call["upper"] for model, _ in call["sent"]} <= {BASE_MODEL}
     assert env.logs("상위 모델 사용") == [_usage_log(
         retries=sum(call["retry"] for call in upper), firsts=sum(not call["retry"] for call in upper),
-        succeeded=sum(isinstance(call["sent"][-1][1], str) for call in upper), requests=sum(len(call["sent"]) for call in upper))]
+        succeeded=sum(isinstance(call["sent"][-1][1], str) and call["sent"][-1][1].strip() != "" for call in upper),
+        requests=sum(len(call["sent"]) for call in upper))]
     assert env.logs("Gemini 호출") == [("INFO", f"Tweet 요약 집계 - Gemini 호출: {sum(not call['retry'] for call in calls)}회")]
     assert all(call["upper"] for call in calls if call["retry"])
     assert len(env.logs("상위 모델로 다시 요청")) == sum(call["retry"] for call in upper)
@@ -5003,5 +5036,5 @@ def test_logs_and_saved_values_match_actual_calls_when_failures_are_mixed(gate_e
             counts["retry_blocked"] += len(retries) < 2 and (not retries or usable(retries[-1]))
     assert env.logs("품질 검사 집계") == _summary_logs(**counts)
     assert {tuple(message.split()[3:5]) for _, message in env.logs("[품질 검사 미해결]")} == unresolved_keys
-    assert len(env.logs("재요청 한도")) <= 1
+    assert len(env.logs("상위 모델 한도")) <= 1
     assert env.gcs.get(BASE_YMD, AGG_FILE) == results
