@@ -7,6 +7,7 @@ Gemini 결과는 낱말 일부가 다른 문자로 깨지거나, 일본어가 �
   fix_summary_value                              : 깨진 용어·통화·약어·끝 줄의 링크를 고친다
   find_value_problem                             : 품질 검사. 걸린 사유(REASON_*)와 걸린 곳을 돌려준다
   first_request_instructions, retry_instruction  : 첫 요청과 다시 요청할 때 프롬프트 끝에 덧붙이는 지시
+  RETRY_KEEP_IDENTIFIERS                         : 다시 요청할 때 위의 두 지시 사이에 넣는 지시 (일일 게이트만 쓴다)
   strip_translation_preface                      : 번역 앞에 붙은 머리말을 지운다 (일일 게이트만 쓴다)
 
 tweet_summarizer 가 이 파일을 가져다 쓰므로, 여기서 tweet_summarizer·tweet_summary_backfill 을 import 하지 않는다. (순환 import)
@@ -512,6 +513,15 @@ def first_request_instructions(source: str) -> dict:
                                                           (_AS_EARLY_AS_PATTERN, AS_EARLY_AS_INSTRUCTION)) if pattern.search(text)]
     return {name: "\n".join([instruction, *extra]) for name, instruction in FIRST_REQUEST_INSTRUCTIONS.items()}
 
+
+# (일일 게이트) 다시 요청할 때만 first_request_instructions 의 지시와 retry_instruction 의 지시 사이에 넣는다. 위의 예외는 웹 주소·@계정·약어뿐이라
+# 상위 모델이 모델 이름과 티커를 한글 소리로 적었다. (2026-12-25 재시험의 60개 필드 중 7개. gpt-oss-120b -> "지피티-오에스에스-120비", $NKE -> "엔케이이")
+# 아래 RETRY_BROKEN_WORDS 의 "Apart from the exceptions above" 가 이 예외도 가리키도록 그 앞에 둔다. 제목·요약에도 쓰므로 웹 주소를 말하지 않는다.
+# 일본어 원문 글의 첫 요청과 과거 글 보완(summarize, resummarize)의 프롬프트에는 넣지 않는다.
+RETRY_KEEP_IDENTIFIERS = (
+    "There is one more exception to writing only in Korean. Keep stock tickers ($NVDA) and names that mix Latin letters with digits or symbols, "
+    "such as model names, version numbers, product codes, and file or library names (gpt-oss-120b, K3.1, Three.js), exactly as they appear "
+    "in the text, and never spell out their letters in Hangul.")
 
 # 품질 검사에 걸린 필드를 다시 요청할 때 위의 지시 다음에 덧붙이는 지시. 같은 프롬프트를 그대로 보내면
 # 같은 답이 다시 나오기도 한다. (2026-10월분에서 3건은 세 번 모두 일본어였다)

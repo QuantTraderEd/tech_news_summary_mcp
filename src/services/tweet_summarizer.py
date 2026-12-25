@@ -606,6 +606,7 @@ class QualityGate:
         """
         걸린 필드를 상위 모델에 다시 요청합니다. 답마다 교정·검사하고, 통과한 답이 나오면 멈춥니다.
         끝까지 걸리거나 한도·쿨다운·실패(실패 문구, 빈 답)로 멈추면 그때까지 나온 값 중 가장 적게 걸린 것(같으면 먼저 나온 것)을 씁니다.
+        프롬프트 끝에는 first_request_instructions, RETRY_KEEP_IDENTIFIERS, retry_instruction 의 지시를 차례로 덧붙입니다.
         :param value: 교정한 첫 값
         :param problem: 그 값의 find_value_problem 결과
         :return: (쓸 값, 그 값의 문제 또는 None, 재요청한 답을 교정했는지)
@@ -620,7 +621,8 @@ class QualityGate:
             logger.info(f"[품질 검사] 걸림 ({tweet_quality_check.describe_problems({name: problem})}) → 상위 모델로 다시 요청 "
                         f"({attempt}/{QUALITY_RETRY_MAX_PER_FIELD}, 이번 실행 {self.retry_calls}건째): {post.get('url')}")
             retry_instruction = tweet_quality_check.retry_instruction(value, source, problem, name)
-            answer = self._call_retry_model(f"{prompt_text}\n{first_instruction}\n{retry_instruction}", self.retry_usage, client)
+            retry_prompt = "\n".join([prompt_text, first_instruction, tweet_quality_check.RETRY_KEEP_IDENTIFIERS, retry_instruction])
+            answer = self._call_retry_model(retry_prompt, self.retry_usage, client)
             if not _is_usable_answer(answer):
                 break
             value, problem, fixed = self._fix_and_check(post, name, answer)

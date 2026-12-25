@@ -262,3 +262,41 @@ def test_backfill_does_not_strip_preface():
     preface = f"다음은 한국어 번역입니다:\n\n---\n{PREFACE_BODY}"
     assert sb.fix_summary_value(preface, "Updated mkt neutral long/short book.", tweet_term_fix.load_terms(),
                                 "translated_text") == (preface, [])
+
+
+# ------------------------------------------------------------------ 재요청에만 넣는 식별자 지시 (RETRY_KEEP_IDENTIFIERS)
+
+def test_identifier_instruction_text():
+    """티커와 모델·버전·라이브러리 이름의 예를 들고, 제목·요약에도 쓰므로 링크를 넣으라는 뜻으로 읽힐 말은 하지 않는다"""
+    instruction = qc.RETRY_KEEP_IDENTIFIERS
+    for word in ("($NVDA)", "gpt-oss-120b", "K3.1", "Three.js", "exception", "never spell out their letters in Hangul"):
+        assert word in instruction
+    for word in ("web", "address", "link", "url", "http"):
+        assert word not in instruction.lower()
+
+
+def test_identifier_instruction_is_only_for_daily_retry():
+    """과거 글 보완 도구와 함께 쓰는 지시(첫 요청, 사유별)에는 넣지 않고, 보완 도구는 이 이름을 가져다 쓰지 않는다"""
+    assert "RETRY_KEEP_IDENTIFIERS" not in vars(sb)
+    source = "東芝は2027年度にも国内で国産CPUを1209億ドルで量産する。 nikkei.com/article/ を参照"       # 덧붙는 지시가 모두 있는 원문
+    values = ["東芝は量産する", "Toshiba", "도시バ, 120억 달러", "도시바, 120억 달러", "도시바가 양산한다"]
+    shared = [*qc.FIRST_REQUEST_INSTRUCTIONS.values(), *qc.first_request_instructions(source).values()]
+    for name in qc.SUMMARY_FIELDS:
+        problems = [(value, qc.find_value_problem(value, source, name)) for value in values]
+        shared += [qc.retry_instruction(value, source, problem, name) for value, problem in problems if problem]
+    assert len(shared) == 6 + 13
+    assert not [instruction for instruction in shared if "one more exception" in instruction]
+
+
+@pytest.mark.parametrize("source, value", [
+    ("gpt-oss-120b was ahead of Gemma 4 31B and Kimi K3.1 Pro", "gpt-oss-120b였습니다. 젬마 4 31B와 키미 K3.1 프로보다 앞섰습니다."),
+    ("A1.2 from Characterai uses Three.js", "Characterai의 A1.2는 Three.js를 씁니다."),
+    ("$NKE\n dropped Kevin Durant over the same issue Monday.", "$NKE는 월요일 케빈 듀란트와 계약을 해지했습니다."),
+    ("新モデルgpt-oss-120bとK3.1を発表し、$NVDAが上昇した", "새 모델 gpt-oss-120b와 K3.1을 발표했고 $NVDA가 올랐습니다."),
+])
+def test_values_with_identifiers_kept_as_in_source_pass(source, value):
+    """식별자 지시를 따른 답이 교정으로 바뀌거나 섞인 문자로 다시 걸리지 않는다"""
+    terms = tweet_term_fix.load_terms()
+    for name in qc.SUMMARY_FIELDS:
+        assert qc.fix_summary_value(value, source, terms, name) == (value, [])
+        assert qc.find_value_problem(value, source, name) is None

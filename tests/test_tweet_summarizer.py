@@ -3874,7 +3874,7 @@ def test_gate_keeps_passing_answers_byte_for_byte(gate_env):
     (GTE, SUMMARY, GTE_SUMMARY.replace("트레이딩", "트레이ding"), GTE_SUMMARY),
 ], ids=["en_translation", "en_title", "en_summary"])
 def test_gate_retries_only_the_flagged_field_with_upper_model(gate_env, source, name, bad, good):
-    """G-3: 걸린 필드만 상위 모델로 다시 요청하고 통과한 답을 저장한다. 프롬프트는 첫 요청 + 공통 지시 + 걸린 사유의 지시다."""
+    """G-3: 걸린 필드만 상위 모델로 다시 요청하고 통과한 답을 저장한다. 프롬프트는 첫 요청 + 공통 지시 + 식별자 지시 + 걸린 사유의 지시다."""
     env, gate = gate_env, _gate()
     env.gemini.base[(source, name)] = bad
     env.gemini.upper[(source, name)] = [good]
@@ -3889,6 +3889,7 @@ def test_gate_retries_only_the_flagged_field_with_upper_model(gate_env, source, 
     first = next(request for request in env.gemini.requests if request["field"] == name)
     retry = env.gemini.requests[-1]
     assert retry["prompt"] == "\n".join([first["prompt"], tweet_quality_check.first_request_instructions(source)[name],
+                                         tweet_quality_check.RETRY_KEEP_IDENTIFIERS,
                                          tweet_quality_check.retry_instruction(bad, source, problem, name)])
     assert retry["config"].thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
     assert retry["config"].http_options.timeout == 60_000
@@ -4596,7 +4597,7 @@ def test_flagged_japanese_first_answer_is_retried_with_instruction_once(gate_env
     instruction = tweet_quality_check.first_request_instructions(source)[name]
     retry = env.gemini.requests[-1]
     assert (retry["model"], retry["field"]) == (UPPER_MODEL, name)
-    assert retry["prompt"] == "\n".join([prompts[(source, name)], instruction,
+    assert retry["prompt"] == "\n".join([prompts[(source, name)], instruction, tweet_quality_check.RETRY_KEEP_IDENTIFIERS,
                                          tweet_quality_check.retry_instruction(bad, source, _problem(bad, source, name), name)])
     assert retry["prompt"].count(instruction) == 1
     assert gate.stats == Counter(checked=len(prompts), flagged=1, retry_passed=1)
@@ -5038,3 +5039,62 @@ def test_logs_and_saved_values_match_actual_calls_when_failures_are_mixed(gate_e
     assert {tuple(message.split()[3:5]) for _, message in env.logs("[품질 검사 미해결]")} == unresolved_keys
     assert len(env.logs("상위 모델 한도")) <= 1
     assert env.gcs.get(BASE_YMD, AGG_FILE) == results
+
+
+# --- 재요청에만 넣는 식별자 지시 (RETRY_KEEP_IDENTIFIERS) ---
+
+# 자동 교정으로 되살리지 못하는 링크와 国内(DOMESTIC_WORDS_INSTRUCTION 이 붙는다)가 있는 일본어 원문의 긴 글
+SIA_LINK = f"{SIA}\n\n国内の動向は semiconductors.org/news/ を参照。"
+RETRY_PROMPT_CASES = [
+    # 언어, 원문, 필드, 걸리는 값, 사유 (금액은 일본어 원문만, 링크는 번역만 본다)
+    ("en", GTE, (T, TITLE, SUMMARY), "트레이ダー의 포지션을 추적합니다.", "mixed_script"),
+    ("en", GTE, (T, TITLE, SUMMARY), "GTE has launched Edge.", "non_korean"),
+    ("en", APPLE, (T,), APPLE_NO_LINK, "link_changed"),
+    ("ja", SIA, (T, TITLE, SUMMARY), "블룸버グ에 따르면 반도체 판매가 늘었습니다.", "mixed_script"),
+    ("ja", SIA, (T, TITLE, SUMMARY), "10月の世界半導体販売", "non_korean"),
+    ("ja", SIA, (T, TITLE, SUMMARY), "10월 세계 반도체 판매액은 500억 달러였습니다.", "amount_mismatch"),
+    ("ja", SIA_LINK, (T,), "10월 세계 반도체 판매액이 2.5배로 늘었습니다.", "link_changed"),
+    ("ko", ALPHABET_KO, (TITLE, SUMMARY), "JP모건, 알파벳을 2027년 탑픽으로 선ding", "mixed_script"),
+    ("zh", DUV_ZH, (T,), "중국이 확보한 노광기는 약 396台입니da.", "mixed_script"),
+]
+
+
+@pytest.mark.parametrize("source, name, bad, reason", [
+    pytest.param(source, name, bad, reason, id=f"{lang}-{name}-{reason}")
+    for lang, source, names, bad, reason in RETRY_PROMPT_CASES for name in names])
+def test_every_retry_prompt_has_identifier_instruction_between_the_others(gate_env, source, name, bad, reason):
+    """
+    G-3: 원문 언어·필드·사유와 관계없이 모든 재요청(두 번째 포함)에 식별자 지시가 한 번 들어간다. 자리는 첫 요청 지시 뒤, 사유별 지시 앞이다.
+    같은 글의 첫 요청에는 없다.
+    """
+    env, gate = gate_env, _gate()
+    prompts, problem = _base_prompts(env, source), _problem(bad, source, name)
+    assert problem["reason"] == reason
+    japanese = tweet_quality_check.has_kana(source)
+    env.gemini.base[(source, name)] = bad
+    env.gemini.upper[(source, name)] = [bad] * (2 if japanese else 1) + ["통과하는 답입니다. semiconductors.org/news/ trendforce.com/news/"]
+
+    env.process(gate, _make_post("1", source))
+
+    first_instructions, keep = tweet_quality_check.first_request_instructions(source), tweet_quality_check.RETRY_KEEP_IDENTIFIERS
+    firsts, retries = env.gemini.requests[:-2], env.gemini.requests[-2:]
+    assert gate.retry_calls == 2 and [(retry["model"], retry["field"]) for retry in retries] == [(UPPER_MODEL, name)] * 2
+    for retry in retries:
+        assert retry["prompt"] == "\n".join([prompts[(source, name)], first_instructions[name], keep,
+                                             tweet_quality_check.retry_instruction(bad, source, problem, name)])
+        assert retry["prompt"].count(keep) == 1
+    first_prompts = [request["prompt"] for request in firsts if request["field"] == name]
+    assert first_prompts == [f"{prompts[(source, name)]}\n{first_instructions[name]}" if japanese else prompts[(source, name)]]
+
+
+def test_first_requests_have_no_identifier_instruction(gate_env):
+    """첫 요청(기본 모델, 일본어 원문의 상위 모델, 거기서 기본 모델로 돌아간 것)에는 원문에 티커·모델 이름이 있어도 식별자 지시가 없다."""
+    env, gate = gate_env, _gate()
+    env.gemini.upper[(IIT, T)] = [""]      # 기본 모델로 돌아간다
+    sources = [GTE, IBM, ALPHABET_KO, DUV_ZH, SIA, IIT, "Kimi K3.1 Pro と gpt-oss-120b を比べた。$NVDA", "gpt-oss-120b vs Three.js, $NKE"]
+
+    env.process(gate, *[_make_post(str(i), source) for i, source in enumerate(sources)])
+
+    assert (len(env.gemini.sent(BASE_MODEL)), len(env.gemini.sent(UPPER_MODEL)), gate.retry_calls) == (9, 5, 0)
+    for request in env.gemini.requests:
+        assert tweet_quality_check.RETRY_KEEP_IDENTIFIERS not in request["prompt"] and "one more exception" not in request["prompt"]
