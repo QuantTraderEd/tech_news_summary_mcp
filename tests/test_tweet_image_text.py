@@ -1,0 +1,1206 @@
+"""
+tweet_image_text (트윗 첨부 사진의 내용을 글로 바꾸는 모듈) 테스트
+
+테스트 이름의 d1·a1·v1·r1 은 개발 계획서(F2-3) 5.1 의 항목 번호 D-1·A-1·V-1·R-1 이다.
+실제 외부 요청과 Gemini 호출은 없다. 내려받기의 읽기 동작 몇 가지만 루프백 HTTP 서버로 확인한다.
+스레드 테스트는 시간을 재거나 잠들지 않고, 가짜 read_image 를 Barrier·Event(모두 시간 한도 있음)로 붙잡아 순서를 정한다.
+"""
+import ast
+import copy
+import http.server
+import json
+import logging
+import os
+import site
+import threading
+import time
+from collections import Counter
+
+import pytest
+import requests
+import urllib3
+
+src_path = os.path.dirname(__file__)
+pjt_home_path = os.path.abspath(os.path.join(src_path, os.pardir))
+site.addsitedir(pjt_home_path)
+
+from src.services import tweet_image_text as it
+from src.services import tweet_scrapper_post
+from src.services import tweet_term_fix
+from src.services.gemini_config import GeminiConfigError
+
+WAIT_LIMIT = 10     # 스레드가 서로 기다리는 시간 한도(초). 구현이 틀렸을 때 pytest 가 멈추지 않게 한다
+
+
+def photo(name: str) -> str:
+    return f"https://pbs.twimg.com/media/{name}?format=jpg&name=large"
+
+
+def make_post(number, names, **extra) -> dict:
+    return {"url": f"https://x.com/user/status/{number}", "id": str(number), "text": f"원문 {number}",
+            "image_urls": [photo(name) for name in names], **extra}
+
+
+def item(name, description="설명", text="글") -> dict:
+    return {"url": photo(name), "description": description, "text": text}
+
+
+def answer_of(description="설명", text="글") -> str:
+    return f"{it.SUMMARY_MARKER}\n{description}\n\n{it.TEXT_MARKER}\n{text}"
+
+
+def logs(caplog, level=None) -> list:
+    return [record.getMessage() for record in caplog.records if level in (None, record.levelname)]
+
+
+class FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+# ============================================================
+# 모듈 계약
+# ============================================================
+
+def test_module_imports_only_two_project_modules():
+    """tweet_summarizer·GCS 모듈을 import 하면 순환 import 가 되거나 GCS 에 접속할 수 있다"""
+    with open(it.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    assert {name for name in names if name.startswith("src")} == {
+        "src.services.tweet_term_fix", "src.services.gemini_config.GeminiConfigError"}
+
+
+def test_url_prefix_matches_scrapper():
+    assert it.IMAGE_URL_PREFIX == tweet_scrapper_post.TWEET_IMAGE_URL_PREFIX
+
+
+def test_contract_constants():
+    """요약기·README·계획서가 이 값을 전제로 한다"""
+    assert it.IMAGE_TEXTS_FIELD == "image_texts"
+    assert it.IMAGE_TEXT_ENV == "TWEET_IMAGE_TEXT"
+    assert (it.IMAGE_TEXT_MAX_IMAGES_PER_POST, it.IMAGE_TEXT_MAX_WORKERS, it.IMAGE_TEXT_TIME_BUDGET,
+            it.IMAGE_TEXT_MAX_IMAGES_PER_RUN, it.IMAGE_TEXT_MAX_CONSECUTIVE_FAILURES) == (4, 6, 90.0, 150, 6)
+    assert it.IMAGE_MAX_BYTES == 5 * 1024 * 1024
+    assert it.IMAGE_DOWNLOAD_TIMEOUT == (5.0, 10.0)
+    assert it.IMAGE_MIME_TYPES == ("image/jpeg", "image/png", "image/webp")
+    assert (it.IMAGE_TEXT_MAX_CHARS, it.IMAGE_DESCRIPTION_MAX_CHARS) == (4000, 800)
+
+
+def test_prompt_asks_for_the_format_the_parser_reads():
+    lines = it.IMAGE_TEXT_PROMPT.split("\n")
+    assert lines.count(it.SUMMARY_MARKER) == 1 and lines.count(it.TEXT_MARKER) == 1
+    assert lines.index(it.SUMMARY_MARKER) < lines.index(it.TEXT_MARKER)
+    assert lines[-1].endswith(f"answer with exactly: {it.NO_TEXT_ANSWER}")
+    assert it.IMAGE_TEXT_PROMPT == it.IMAGE_TEXT_PROMPT.strip()
+
+
+# ============================================================
+# 내려받기 (D)
+# ============================================================
+
+class FakeRaw:
+    """urllib3 응답의 read1 만 흉내 낸다. chunks 의 값이 예외면 올리고, 다 쓰면 b\"\" (본문 끝)"""
+
+    def __init__(self, chunks, on_read=None):
+        self.chunks = list(chunks)
+        self.on_read = on_read
+        self.read_bytes = 0
+        self.reads = 0
+
+    def read1(self, amt, decode_content=None):
+        assert amt > 0 and decode_content is True
+        self.reads += 1
+        if self.on_read:
+            self.on_read()
+        if not self.chunks:
+            return b""
+        chunk = self.chunks.pop(0)
+        if isinstance(chunk, Exception):
+            raise chunk
+        if len(chunk) > amt:
+            self.chunks.insert(0, chunk[amt:])
+            chunk = chunk[:amt]
+        self.read_bytes += len(chunk)
+        return chunk
+
+
+class FakeResponse:
+    def __init__(self, status=200, content_type="image/jpeg", chunks=(b"abc",), on_read=None):
+        self.status_code = status
+        self.headers = {} if content_type is None else {"Content-Type": content_type}
+        self.raw = FakeRaw(chunks, on_read)
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+class FakeGet:
+    """requests.get 대신 넣는 가짜. 부른 인자를 남긴다"""
+
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    def __call__(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def download_error(url=photo("A"), **kwargs) -> it.ImageDownloadError:
+    with pytest.raises(it.ImageDownloadError) as caught:
+        it.download_image(url, **kwargs)
+    return caught.value
+
+
+def test_d1_downloads_image_without_credentials():
+    response = FakeResponse(chunks=[b"abc", b"def"])
+    get = FakeGet(response)
+    assert it.download_image(photo("A"), get=get) == it.DownloadedImage(b"abcdef", "image/jpeg")
+    # URL 은 저장된 그대로, 헤더·쿠키·인증은 넘기지 않는다
+    assert get.calls == [(photo("A"), {"timeout": (5.0, 10.0), "allow_redirects": False, "stream": True})]
+    assert response.closed == 1
+
+
+@pytest.mark.parametrize("header, mime_type", [
+    ("image/png", "image/png"), ("IMAGE/WebP", "image/webp"), ("image/jpeg; charset=binary", "image/jpeg"),
+    (" image/jpeg ;", "image/jpeg")])
+def test_d1_mime_type_is_normalized(header, mime_type):
+    assert it.download_image(photo("A"), get=FakeGet(FakeResponse(content_type=header))).mime_type == mime_type
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/media/A.jpg", "http://pbs.twimg.com/media/A?format=jpg", "https://pbs.twimg.com.evil.example/media/A",
+    "https://pbs.twimg.com@evil.example/media/A", "https://pbs.twimg.com/profile_images/A.jpg", " " + photo("A"), ""])
+def test_d2_other_urls_are_not_requested(url):
+    get = FakeGet(FakeResponse())
+    assert download_error(url, get=get).reason == "not_allowed_url"
+    assert get.calls == []
+
+
+@pytest.mark.parametrize("status", [404, 403, 500, 204, 206])
+def test_d3_not_200_is_http_error(status):
+    response = FakeResponse(status=status)
+    assert download_error(get=FakeGet(response)).reason == f"http_{status}"
+    assert (response.raw.reads, response.closed) == (0, 1)
+
+
+def test_d4_body_at_the_limit_is_accepted(monkeypatch):
+    monkeypatch.setattr(it, "IMAGE_MAX_BYTES", 1000)
+    response = FakeResponse(chunks=[b"x" * 600, b"x" * 400])
+    assert len(it.download_image(photo("A"), get=FakeGet(response)).data) == 1000
+
+
+@pytest.mark.parametrize("chunks", [[b"x" * 600, b"x" * 401], [b"x" * 100_000], [b"x" * 600] * 1000])
+def test_d4_body_over_the_limit_is_not_read_further(monkeypatch, chunks):
+    monkeypatch.setattr(it, "IMAGE_MAX_BYTES", 1000)
+    response = FakeResponse(chunks=chunks)
+    assert download_error(get=FakeGet(response)).reason == "too_large"
+    assert (response.raw.read_bytes, response.closed) == (1001, 1)     # 넘었는지 알 수 있는 만큼만
+
+
+@pytest.mark.parametrize("content_type", ["text/html", "text/html; charset=utf-8", "image/gif", "image/svg+xml", "", None])
+def test_d5_other_content_types_are_not_read(content_type):
+    response = FakeResponse(content_type=content_type, chunks=[b"<html>blocked</html>"])
+    assert download_error(get=FakeGet(response)).reason == "unsupported_type"
+    assert (response.raw.reads, response.closed) == (0, 1)
+
+
+@pytest.mark.parametrize("error, reason", [
+    (requests.ConnectTimeout("x"), "timeout"), (requests.ReadTimeout("x"), "timeout"),
+    (requests.ConnectionError("x"), "connection"), (requests.exceptions.SSLError("x"), "connection"),
+    (requests.exceptions.InvalidURL("x"), "connection")])
+def test_d6_request_errors(error, reason):
+    caught = download_error(get=FakeGet(error))
+    assert caught.reason == reason and caught.__cause__ is error
+
+
+@pytest.mark.parametrize("error, reason", [
+    (urllib3.exceptions.ReadTimeoutError(None, None, "x"), "timeout"),
+    (urllib3.exceptions.ProtocolError("Connection broken"), "connection"),
+    (urllib3.exceptions.SSLError("x"), "connection"), (urllib3.exceptions.DecodeError("x"), "connection")])
+def test_d6_errors_while_reading_the_body(error, reason):
+    response = FakeResponse(chunks=[b"abc", error])
+    assert download_error(get=FakeGet(response)).reason == reason
+    assert response.closed == 1
+
+
+def test_d6_slow_body_ends_at_the_total_time():
+    """한 바이트씩 계속 오는 응답도 연결 5초 + 응답 10초를 넘기지 않는다"""
+    clock = FakeClock()
+
+    def one_second():
+        clock.now += 1
+
+    response = FakeResponse(chunks=[b"x"] * 1000, on_read=one_second)
+    assert download_error(get=FakeGet(response), clock=clock).reason == "timeout"
+    assert (response.raw.reads, response.closed) == (15, 1)
+
+
+def test_d6_time_before_the_body_counts_too():
+    clock = FakeClock()
+    response = FakeResponse()
+
+    def slow_get(url, **kwargs):
+        clock.now += 15
+        return response
+
+    assert download_error(get=slow_get, clock=clock).reason == "timeout"
+    assert (response.raw.reads, response.closed) == (0, 1)
+
+
+def test_d6_empty_body_is_an_error():
+    assert download_error(get=FakeGet(FakeResponse(chunks=[]))).reason == "empty_body"
+
+
+def test_d7_redirect_is_not_followed():
+    get = FakeGet(FakeResponse(status=302))
+    assert download_error(get=get).reason == "http_302"
+    assert len(get.calls) == 1 and get.calls[0][1]["allow_redirects"] is False
+
+
+def test_d8_url_without_format_query():
+    url = "https://pbs.twimg.com/media/AbC.jpg?name=large"
+    get = FakeGet(FakeResponse())
+    assert it.download_image(url, get=get).data == b"abc"
+    assert get.calls[0][0] == url
+
+
+class LoopbackServer:
+    """루프백 HTTP 서버. respond(handler) 가 응답을 쓰고, get 은 사진 URL 대신 이 서버에 진짜 requests 로 요청한다"""
+
+    def __init__(self, respond):
+        self.requests = []
+        self.release = threading.Event()     # 응답을 붙잡아 둔 핸들러를 놓아준다
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                outer.requests.append((self.path, dict(self.headers)))
+                respond(outer, self)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.session = requests.Session()
+        self.session.trust_env = False
+
+    def get(self, url, **kwargs):
+        return self.session.get(f"http://127.0.0.1:{self.server.server_address[1]}/photo", **kwargs)
+
+    def close(self):
+        self.release.set()
+        self.session.close()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def loopback():
+    servers = []
+
+    def start(respond):
+        servers.append(LoopbackServer(respond))
+        return servers[-1]
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+def send_headers(handler, length, status=200, **headers):
+    handler.send_response(status)
+    handler.send_header("Content-Type", "image/png")
+    handler.send_header("Content-Length", str(length))
+    for name, value in headers.items():
+        handler.send_header(name, value)
+    handler.end_headers()
+
+
+def test_d1_reads_a_real_response(loopback):
+    body = os.urandom(300_000)
+
+    def respond(server, handler):
+        send_headers(handler, len(body))
+        handler.wfile.write(body)
+
+    server = loopback(respond)
+    assert it.download_image(photo("A"), get=server.get) == it.DownloadedImage(body, "image/png")
+    assert not {"Cookie", "Authorization"} & set(server.requests[0][1])
+
+
+def test_d6_real_response_cut_short_is_an_error(loopback):
+    """Content-Length 보다 적게 오고 끊긴 사진을 온전한 사진으로 보지 않는다"""
+    def respond(server, handler):
+        send_headers(handler, 1000)
+        handler.wfile.write(b"x" * 500)
+        handler.close_connection = True
+
+    assert download_error(get=loopback(respond).get).reason == "connection"
+
+
+def test_d6_real_trickling_response_returns_before_the_buffer_fills(loopback):
+    """한 바이트만 오고 멈춰도 그 바이트를 받은 뒤 시간을 본다 (읽을 크기가 찰 때까지 붙잡히지 않는다)"""
+    def respond(server, handler):
+        send_headers(handler, 1000)
+        handler.wfile.write(b"x")
+        handler.wfile.flush()
+        server.release.wait(WAIT_LIMIT)
+
+    times = iter([0.0, 0.0])     # 시작, 첫 바이트를 읽기 전. 그 뒤는 상한을 넘긴 시각
+    caught = download_error(get=loopback(respond).get, clock=lambda: next(times, 15.0))
+    assert caught.reason == "timeout"
+    assert caught.__cause__ is None      # 소켓의 응답 대기 시간을 다 쓴 것이 아니라 전체 시간을 보고 끝냈다
+
+
+def test_d6_real_stalled_response_waits_only_the_remaining_time(loopback):
+    def respond(server, handler):
+        send_headers(handler, 1000)
+        server.release.wait(WAIT_LIMIT)
+
+    times = iter([0.0])          # 시작. 그 뒤로는 상한까지 0.05초 남은 시각
+    started_at = time.monotonic()
+    caught = download_error(get=loopback(respond).get, clock=lambda: next(times, 14.95))
+    assert caught.reason == "timeout"
+    assert isinstance(caught.__cause__, urllib3.exceptions.ReadTimeoutError)
+    assert time.monotonic() - started_at < 5     # 응답 대기 10초를 다 기다리지 않았다
+
+
+def test_d7_real_redirect_is_not_followed(loopback):
+    server = loopback(lambda server, handler: send_headers(handler, 0, status=302, Location="/other"))
+    assert download_error(get=server.get).reason == "http_302"
+    assert [path for path, _ in server.requests] == ["/photo"]
+
+
+# ============================================================
+# 답 정리 (A)
+# ============================================================
+
+def test_a1_two_parts():
+    answer = f"{it.SUMMARY_MARKER}\n\n 분기 실적 표다.\n둘째 문장이다. \n\n{it.TEXT_MARKER}\n\nRevenue | $57.0B\n\nEPS | $1.30\n"
+    assert it.clean_image_answer(answer) == {"description": "분기 실적 표다.\n둘째 문장이다.", "text": "Revenue | $57.0B\n\nEPS | $1.30"}
+
+
+def test_a1_marker_lines_may_have_spaces():
+    answer = f"  {it.SUMMARY_MARKER}  \n설명\n {it.TEXT_MARKER}\t\n글"
+    assert it.clean_image_answer(answer) == {"description": "설명", "text": "글"}
+
+
+@pytest.mark.parametrize("answer", ["NONE", "none.", " None ", "NONE\n", "```\nNONE\n```", "```NONE```"])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_a2_none_has_nothing_to_store(answer, truncated):
+    assert it.clean_image_answer(answer, truncated) == {"description": "", "text": ""}
+
+
+@pytest.mark.parametrize("answer", [
+    "I cannot help with this image.", "Sorry, I can't identify people.", "죄송합니다. 이 사진은 설명할 수 없습니다.", "Error during API call.",
+    "분기 실적 표다.", f"{it.TEXT_MARKER}\nRevenue", f"Here is the answer:\n{answer_of()}", f"NONE\n{answer_of()}",
+    "===SUMMARY=== 설명\n===TEXT===\n글", "NONE of the text is readable.", "===SUMM"])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_a3_answers_without_the_format_are_not_stored(answer, truncated):
+    assert it.clean_image_answer(answer, truncated) is None
+
+
+def test_a4_five_repeated_lines_are_rejected():
+    assert it.clean_image_answer(answer_of(text="제목\n" + "0.0\n" * 5 + "끝")) is None
+    assert it.clean_image_answer(answer_of(text="제목\n" + " 0.0 \n0.0\n" * 3)) is None      # 앞뒤 공백만 다른 줄
+    four = "제목\n" + "0.0\n" * 4 + "끝\n" + "0.0\n" * 4 + "끝"
+    assert it.clean_image_answer(answer_of(text=four)) == {"description": "설명", "text": four}
+
+
+def test_a4_blank_lines_are_not_repeated_lines():
+    text = "제목" + "\n" * 8 + "본문"
+    assert it.clean_image_answer(answer_of(text=text))["text"] == text
+
+
+def test_a4_repetition_is_checked_before_cutting():
+    """되풀이된 줄이 상한 밖에 있어도 버린다"""
+    text = "\n".join(f"{number:04d}" for number in range(1000)) + "\nx" * 5
+    assert it.clean_image_answer(answer_of(text=text)) is None
+
+
+def test_a5_truncated_text_keeps_whole_lines():
+    answer = answer_of("첫 문장이다. 끝이 없는 설명", "A | 1\nB | 2\n\nC | 3.")
+    assert it.clean_image_answer(answer, truncated=True) == {"description": "첫 문장이다. 끝이 없는 설명", "text": "A | 1\nB | 2"}
+    assert it.clean_image_answer(answer)["text"] == "A | 1\nB | 2\n\nC | 3."
+
+
+@pytest.mark.parametrize("tail", ["\nA | 1", "\n", ""])
+def test_a5_truncated_text_with_one_line_is_empty(tail):
+    answer = f"{it.SUMMARY_MARKER}\n설명이다\n{it.TEXT_MARKER}{tail}"
+    assert it.clean_image_answer(answer, truncated=True) == {"description": "설명이다", "text": ""}
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("첫 문장이다. 둘째 문장이다. 셋째 문", "첫 문장이다. 둘째 문장이다."),
+    ("첫 문장이다.", "첫 문장이다."),
+    ("これは表です。数値は", "これは表です。"),
+    ("첫 줄\n둘째 줄", "첫 줄"),
+    ("표다. 매출은 $57.0B 이고", "표다."),            # 소수점은 문장 끝이 아니다
+    ("표다. 매출은 $57.", "표다."),                   # 소수점에서 잘린 것일 수 있다
+    ("표다. x.com 의", "표다."),
+    ("매출은 57. 그리고", "매출은 57."),
+    ("표다.\n\n===TE", "표다."),                      # 표시 줄의 가운데에서 잘림
+    ("끝나지 않은 문장", ""),
+    ("", "")])
+def test_a5_answer_cut_in_the_description(body, expected):
+    answer = f"{it.SUMMARY_MARKER}\n{body}"
+    assert it.clean_image_answer(answer, truncated=True) == {"description": expected, "text": ""}
+
+
+def test_a6_long_text_is_cut_at_a_line_end():
+    line = "x" * 99
+    text = "\n".join(f"{number:03d}{line[3:]}" for number in range(41))      # 줄마다 줄바꿈까지 100자, 모두 4,099자
+    stored = it.clean_image_answer(answer_of(text=text))["text"]
+    assert stored == text[:3999]                                              # 40줄 (4,000번째 글자가 줄바꿈)
+    exact = "\n".join([line] + [f"{number:03d}{line[3:]}" for number in range(38)] + ["y" * 100])
+    assert len(exact) == 4000
+    assert it.clean_image_answer(answer_of(text=exact))["text"] == exact
+    assert it.clean_image_answer(answer_of(text="z" * 4001))["text"] == ""    # 줄바꿈이 없으면 남길 수 있는 줄이 없다
+
+
+def test_a6_long_description_is_cut_at_a_sentence_end():
+    sentence = "가" * 98 + ". "
+    description = (sentence * 9).strip()
+    stored = it.clean_image_answer(answer_of(description))
+    assert stored == {"description": (sentence * 8).strip(), "text": "글"}
+    exact = "나" * 800                                                         # 상한과 같으면 문장 끝이 없어도 그대로
+    assert it.clean_image_answer(answer_of(exact))["description"] == exact
+    fits = "나" * 799 + "."                                                   # 문장 끝이 상한의 마지막 글자
+    assert it.clean_image_answer(answer_of(fits + " 다음 문장이다."))["description"] == fits
+    assert it.clean_image_answer(answer_of("다" * 801))["description"] == ""
+
+
+def test_a6_decimal_point_at_the_limit_is_not_a_sentence_end():
+    description = "표다. " + "가" * (it.IMAGE_DESCRIPTION_MAX_CHARS - 6) + "7.5배 늘었다."
+    assert description[it.IMAGE_DESCRIPTION_MAX_CHARS - 1:][:2] == ".5"
+    assert it.clean_image_answer(answer_of(description))["description"] == "표다."
+
+
+@pytest.mark.parametrize("answer", [f"```\n{answer_of()}\n```", f"```text\n{answer_of()}\n```\n", f"\n``` markdown \n{answer_of()}```"])
+def test_a7_code_fence_is_removed(answer):
+    assert it.clean_image_answer(answer) == {"description": "설명", "text": "글"}
+
+
+def test_a7_fence_inside_the_text_is_kept():
+    text = "예제\n```\nprint(1)\n```"
+    assert it.clean_image_answer(answer_of(text=text))["text"] == text
+
+
+def test_a8_newlines_are_unified_and_inner_spaces_are_kept():
+    answer = answer_of("설명", "A  |  1\nB | 2\n\tC").replace("\n", "\r\n")
+    assert it.clean_image_answer(answer)["text"] == "A  |  1\nB | 2\n\tC"
+    assert it.clean_image_answer(answer_of(text="A\nB").replace("\n", "\r"))["text"] == "A\nB"
+
+
+@pytest.mark.parametrize("answer", ["", "  \n ", "```\n```", "```"])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_a9_blank_answer_is_not_stored(answer, truncated):
+    assert it.clean_image_answer(answer, truncated) is None
+
+
+def test_a9_markers_only():
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{it.TEXT_MARKER}") == {"description": "", "text": ""}
+
+
+def test_a10_text_marker_must_appear_once():
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n설명이다.") is None
+    assert it.clean_image_answer(f"{answer_of()}\n{it.TEXT_MARKER}\n글") is None
+    assert it.clean_image_answer(f"{answer_of()}\n{it.TEXT_MARKER}\n글", truncated=True) is None
+
+
+def test_a10_markers_inside_the_text():
+    text = f"{it.SUMMARY_MARKER}\n본문 {it.TEXT_MARKER} 뒤"      # 옮긴 글 안의 설명 표시 줄, 줄의 일부인 글 표시
+    assert it.clean_image_answer(answer_of(text=text)) == {"description": "설명", "text": text}
+
+
+def test_a11_one_part_may_be_empty():
+    assert it.clean_image_answer(answer_of("서버 랙 사진이다.", "")) == {"description": "서버 랙 사진이다.", "text": ""}
+    assert it.clean_image_answer(answer_of("", "Revenue")) == {"description": "", "text": "Revenue"}
+
+
+RAPIDUS_TERMS = tweet_term_fix.parse_terms({"terms": [{"ja": ["ラピダス"], "ko": "라피더스", "unify": ["라피다스"]}]})
+
+
+@pytest.mark.parametrize("terms", [RAPIDUS_TERMS, tweet_term_fix.load_terms()], ids=["small", "file"])
+def test_a12_terms_fix_only_the_description(terms):
+    answer = answer_of("라피다스(ラピダス)가 공장을 짓는다.", "ラピダス\n라피다스")
+    assert it.clean_image_answer(answer, terms=terms) == {"description": "라피더스(ラピダス)가 공장을 짓는다.", "text": "ラピダス\n라피다스"}
+    assert it.clean_image_answer(answer)["description"] == "라피다스(ラピダス)가 공장을 짓는다."      # terms=None
+
+
+def test_a12_terms_need_the_word_in_the_text():
+    answer = answer_of("라피다스(ラピダス)가 공장을 짓는다.", "工場")       # 설명에만 있는 용어는 사진에 있는지 알 수 없다
+    assert it.clean_image_answer(answer, terms=RAPIDUS_TERMS) == {"description": "라피다스(ラピダス)가 공장을 짓는다.", "text": "工場"}
+
+
+# ============================================================
+# 저장 형식 (V)
+# ============================================================
+
+URLS = [photo("A"), photo("B"), photo("C")]
+
+
+def test_v1_items_follow_the_order_of_image_urls():
+    stored = [item("C"), item("A", "", "")]
+    result = it.valid_image_texts(stored, URLS)
+    assert result == [item("A", "", ""), item("C")]
+    assert [list(entry) for entry in result] == [["url", "description", "text"]] * 2
+    assert all(entry is not original for entry in result for original in stored)      # 복사본이다
+
+
+@pytest.mark.parametrize("value", [None, "글", 3, {}, {"url": photo("A")}, [], [None, "글", ["url"]]])
+def test_v2_values_that_are_not_item_lists(value):
+    assert it.valid_image_texts(value, URLS) == []
+
+
+@pytest.mark.parametrize("broken", [
+    {"url": photo("A"), "text": "예전 형식"}, {"url": photo("A"), "description": "설명"}, {"description": "설명", "text": "글"},
+    item("A", None), item("A", "설명", None), item("A", "설명", ["글"]), {**item("A"), "url": None}, {**item("A"), "url": ["x"]},
+    item("Z")])
+def test_v2_only_the_broken_item_is_dropped(broken):
+    assert it.valid_image_texts([broken, item("B")], URLS) == [item("B")]
+
+
+def test_v2_extra_keys_are_dropped():
+    assert it.valid_image_texts([{"text": "글", "extra": 1, "url": photo("A"), "description": "설명"}], URLS) == [item("A")]
+
+
+@pytest.mark.parametrize("image_urls", [None, "x", {}, [], [None, 3, ["x"], {}]])
+def test_v2_unusable_image_urls(image_urls):
+    assert it.valid_image_texts([item("A")], image_urls) == []
+
+
+def test_v3_first_of_duplicate_items_wins():
+    assert it.valid_image_texts([item("A", "앞"), item("A", "뒤")], URLS + [photo("A")]) == [item("A", "앞")]
+    # 앞의 것이 형식에 맞지 않으면 쓸 수 있는 것 중 앞의 것
+    assert it.valid_image_texts([item("A", None), item("A", "뒤")], URLS) == [item("A", "뒤")]
+
+
+def test_v4_carry_over_copies_valid_items():
+    post, candidate = make_post(1, "AB"), make_post(1, "AB", image_texts=[item("B"), "깨진 항목", item("A", "", "")])
+    it.carry_over_image_texts(post, candidate)
+    assert post["image_texts"] == [item("A", "", ""), item("B")] and list(post)[-1] == "image_texts"
+    post["image_texts"][0]["text"] = "바꿈"
+    assert candidate["image_texts"][2] == item("A", "", "")
+
+
+@pytest.mark.parametrize("candidate", [None, {}, make_post(1, "A"), make_post(1, "A", image_texts=None),
+                                       make_post(1, "A", image_texts=[]), make_post(1, "Z", image_texts=[item("Z")])])
+def test_v4_no_key_without_items(candidate):
+    post = make_post(1, "A")
+    it.carry_over_image_texts(post, candidate)
+    assert post == make_post(1, "A")
+
+
+@pytest.mark.parametrize("value", [[item("A", "지금 값")], None, "글", []])
+def test_v5_existing_key_is_left_alone(value):
+    post = {"image_texts": value, **make_post(1, "A")}
+    it.carry_over_image_texts(post, make_post(1, "A", image_texts=[item("A", "누적 값")]))
+    assert post["image_texts"] is value and list(post)[0] == "image_texts"
+    it.carry_over_image_texts(post, post)       # 저장된 글 자신을 후보로 넘기는 경로 (과거 글 보완)
+    assert post["image_texts"] is value and list(post)[0] == "image_texts"
+
+
+def test_v6_carry_over_ignores_the_text_and_keeps_shared_photos():
+    post = make_post(1, "BC")
+    it.carry_over_image_texts(post, {**make_post(1, "AB", image_texts=[item("A"), item("B")]), "text": "고치기 전 원문"})
+    assert post == make_post(1, "BC", image_texts=[item("B")])
+
+
+# ============================================================
+# 판독기 (R)
+# ============================================================
+
+class FakeModel:
+    """
+    가짜 내려받기와 read_image. 사진 데이터에 URL 을 넣어 두어 read_image 가 어느 사진인지 안다.
+    answers: 사진 이름 -> 답 (None 은 실패, 예외면 올린다, 함수면 불러서 쓴다). 없으면 "{이름} 설명" / "{이름} 글"
+    downloads: 사진 이름 -> 예외
+    """
+
+    def __init__(self, answers=None, downloads=None):
+        self.answers = answers or {}
+        self.downloads = downloads or {}
+        self.lock = threading.Lock()
+        self.downloaded, self.read, self.usages, self.clients, self.mime_types = [], [], [], [], []
+
+    @staticmethod
+    def name_of(url):
+        return url.removeprefix(it.IMAGE_URL_PREFIX).partition("?")[0]
+
+    def download(self, url):
+        name = self.name_of(url)
+        with self.lock:
+            self.downloaded.append(name)
+        error = self.downloads.get(name)
+        if error is not None:
+            raise error
+        return it.DownloadedImage(url.encode(), "image/png")
+
+    def read_image(self, image_bytes, mime_type, usage, client):
+        name = self.name_of(image_bytes.decode())
+        with self.lock:
+            self.read.append(name)
+            self.usages.append(usage)
+            self.clients.append(client)
+            self.mime_types.append(mime_type)
+        assert type(usage) is Counter and not usage     # 사진마다 새 Counter
+        usage.update(calls=1, requests=1)
+        answer = self.answers.get(name, answer_of(f"{name} 설명", f"{name} 글"))
+        if callable(answer):
+            answer = answer(name, usage)
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is not None:
+            usage["succeeded"] += 1
+        return answer
+
+    def reader(self, **options) -> it.ImageTextReader:
+        return it.ImageTextReader(self.read_image, download=self.download, **options)
+
+
+def read_item(name) -> dict:
+    return item(name, f"{name} 설명", f"{name} 글")
+
+
+class LogWatch(logging.Handler):
+    """모듈의 로그를 받아, 어떤 글자가 든 줄이 나올 때까지 다른 스레드가 기다릴 수 있게 한다"""
+
+    def __init__(self):
+        super().__init__()
+        self.changed = threading.Condition()
+        self.lines = []
+
+    def emit(self, record):
+        with self.changed:
+            self.lines.append(record.getMessage())
+            self.changed.notify_all()
+
+    def wait_for(self, text):
+        with self.changed:
+            assert self.changed.wait_for(lambda: any(text in line for line in self.lines), WAIT_LIMIT), f"로그가 나오지 않음: {text}"
+
+
+@pytest.fixture
+def log_watch():
+    watch = LogWatch()
+    it.logger.addHandler(watch)
+    yield watch
+    it.logger.removeHandler(watch)
+
+
+@pytest.fixture(autouse=True)
+def _no_worker_left_behind():
+    """fill_posts 가 돌아온 뒤 작업 스레드가 남지 않는다 (모든 판독기 테스트에서 본다)"""
+    yield
+    assert [thread.name for thread in threading.enumerate() if thread.name.startswith("tweet_image_text")] == []
+
+
+def test_r1_one_photo():
+    model, post = FakeModel(), make_post(1, "A", translated_text="번역")
+    client = object()
+    assert model.reader().fill_posts([post], client) == 1
+    assert post == make_post(1, "A", translated_text="번역", image_texts=[read_item("A")])
+    assert list(post) == ["url", "id", "text", "image_urls", "translated_text", "image_texts"]
+    assert (model.downloaded, model.read, model.mime_types) == (["A"], ["A"], ["image/png"])
+    assert model.clients == [client]
+
+
+def test_r2_items_follow_image_urls_even_if_finished_in_reverse(log_watch):
+    def after(name):
+        def answer(own_name, usage):
+            log_watch.wait_for(photo(name))      # 부른 스레드가 그 사진의 결과를 받은 뒤에 답한다
+            return answer_of(f"{own_name} 설명", f"{own_name} 글")
+        return answer
+
+    model, post = FakeModel({"A": after("B"), "B": after("C")}), make_post(1, "ABC")
+    assert model.reader(max_workers=3).fill_posts([post]) == 1
+    assert [line.partition(photo(name))[1] != "" for line, name in zip(log_watch.lines, "CBA")] == [True] * 3
+    assert post["image_texts"] == [read_item(name) for name in "ABC"]
+
+
+def test_r3_none_is_stored_as_an_empty_item():
+    post = make_post(1, "A")
+    assert FakeModel({"A": "NONE"}).reader().fill_posts([post]) == 1
+    assert post["image_texts"] == [item("A", "", "")]
+    assert list(post["image_texts"][0]) == ["url", "description", "text"]
+
+
+def test_r4_only_the_first_four_photos():
+    model, post = FakeModel(), make_post(1, "ABCDEF")
+    reader = model.reader()
+    assert reader.fill_posts([post]) == 1
+    assert sorted(model.read) == list("ABCD")
+    assert post["image_texts"] == [read_item(name) for name in "ABCD"]
+    assert reader.counts[it.DEFER_POST] == 2
+    # 앞의 4장을 읽은 글은 다음 실행에서 더 읽지 않는다
+    assert model.reader().fill_posts([post]) == 0 and len(model.read) == 4
+
+
+def test_r4_photo_over_the_limit_that_another_post_reads():
+    """글당 상한을 넘은 사진도 다른 글에서 읽었으면 함께 넣고, 미룬 것으로 세지 않는다"""
+    posts = [make_post(1, "ABCDEF"), make_post(2, "E")]
+    model = FakeModel()
+    reader = model.reader()
+    assert reader.fill_posts(posts) == 2
+    assert sorted(model.read) == list("ABCDE")
+    assert posts[0]["image_texts"] == [read_item(name) for name in "ABCDE"]
+    assert reader.counts[it.DEFER_POST] == 1
+
+
+@pytest.mark.parametrize("image_urls", [[], None, photo("A"), {"url": photo("A")}, [None, 3, [photo("A")], {}]])
+def test_r5_posts_without_usable_photos(image_urls):
+    model, post = FakeModel(), {**make_post(1, ""), "image_urls": image_urls}
+    reader = model.reader()
+    assert reader.fill_posts([post, {"url": "사진 키가 없는 글"}]) == 0
+    assert model.downloaded == [] and "image_texts" not in post
+    assert reader.post_count == 0
+
+
+def test_r5_only_the_broken_values_are_skipped():
+    model, post = FakeModel(), {**make_post(1, ""), "image_urls": [None, photo("A"), 3, photo("B"), {}, photo("C"), photo("D")]}
+    assert model.reader().fill_posts([post]) == 1
+    assert post["image_texts"] == [read_item(name) for name in "ABCD"]     # 건너뛴 값은 4장에 세지 않는다
+
+
+def test_r6_same_photo_is_read_once():
+    posts = [make_post(1, "AAB"), make_post(2, "BC"), make_post(1, "AAB")]     # 마지막은 같은 실행에 다시 나온 글
+    model = FakeModel()
+    assert model.reader().fill_posts(posts) == 3
+    assert sorted(model.downloaded) == sorted(model.read) == list("ABC")
+    assert posts[0]["image_texts"] == posts[2]["image_texts"] == [read_item("A"), read_item("B")]
+    assert posts[1]["image_texts"] == [read_item("B"), read_item("C")]
+    posts[0]["image_texts"][1]["text"] = "바꿈"
+    assert posts[1]["image_texts"][0] == posts[2]["image_texts"][1] == read_item("B")      # 글끼리 같은 dict 를 나눠 쓰지 않는다
+
+
+def test_r6_post_that_already_has_the_photo_is_untouched():
+    """다른 글 때문에 다시 읽은 사진이라도 이미 항목이 있는 글은 바꾸지 않고, 늘어난 글로 세지 않는다"""
+    stored = {"image_texts": [item("A", "이미", "있음")], **make_post(1, "A")}
+    posts = [copy.deepcopy(stored), make_post(2, "A")]
+    assert FakeModel().reader().fill_posts(posts) == 1
+    assert posts == [stored, make_post(2, "A", image_texts=[read_item("A")])] and list(posts[0]) == list(stored)
+
+
+def test_r7_nothing_to_read_starts_no_thread(monkeypatch):
+    def no_pool(*args, **kwargs):
+        raise AssertionError("스레드 풀을 만들었다")
+
+    monkeypatch.setattr(it, "ThreadPoolExecutor", no_pool)
+    posts = [make_post(1, "AB", image_texts=[item("B"), item("A")]), make_post(2, "")]
+    before = copy.deepcopy(posts)
+    model = FakeModel()
+    assert model.reader().fill_posts(posts) == 0
+    assert model.downloaded == [] and posts == before
+
+
+def test_r8_only_missing_photos_are_read():
+    post = {"image_texts": [item("B", "이미", "있음")], **make_post(1, "ABC")}
+    model = FakeModel()
+    assert model.reader().fill_posts([post]) == 1
+    assert sorted(model.read) == ["A", "C"]
+    assert post["image_texts"] == [read_item("A"), item("B", "이미", "있음"), read_item("C")]
+    assert list(post)[-1] == "image_texts"
+
+
+def test_r9_stored_empty_items_are_not_read_again():
+    model = FakeModel()
+    assert model.reader().fill_posts([make_post(1, "AB", image_texts=[item("A", "", ""), item("B", "설명", "")])]) == 0
+    assert model.downloaded == []
+
+
+@pytest.mark.parametrize("answer, kind", [
+    (None, it.FAIL_GEMINI), ("I cannot help with this.", it.FAIL_FORMAT), ("  ", it.FAIL_FORMAT),
+    (f"{it.SUMMARY_MARKER}\n설명이다.", it.FAIL_FORMAT), (answer_of(text="같은 줄\n" * 5), it.FAIL_REJECTED)])
+def test_r10_unreadable_answers_leave_no_item(caplog, answer, kind):
+    model, post = FakeModel({"A": answer}), make_post(1, "AB")
+    reader = model.reader()
+    assert reader.fill_posts([post]) == 1
+    assert post["image_texts"] == [read_item("B")]
+    assert {name: count for name, count in reader.counts.items() if count} == {kind: 1, it.READ_BOTH: 1}
+    [warning] = logs(caplog, "WARNING")
+    assert warning.startswith(f"[사진 읽기 실패] {kind}") and warning.endswith(f": {photo('A')} (https://x.com/user/status/1)")
+
+
+def test_r10_truncated_answer_is_cut_per_photo():
+    """답이 잘렸는지는 그 사진의 usage 로 안다. 다른 사진에 번지지 않는다"""
+    def truncated(name, usage):
+        usage["max_tokens"] += 1
+        return answer_of("설명", "첫 줄\n끊긴 줄")
+
+    model, posts = FakeModel({"A": truncated, "B": answer_of("설명", "첫 줄\n둘째 줄")}), [make_post(1, "AB")]
+    reader = model.reader()
+    assert reader.fill_posts(posts) == 1
+    assert posts[0]["image_texts"] == [item("A", "설명", "첫 줄"), item("B", "설명", "첫 줄\n둘째 줄")]
+    assert reader.usage == Counter(calls=2, requests=2, succeeded=2, max_tokens=1)
+
+
+def test_r11_failed_download_is_not_sent_to_the_model(caplog):
+    model, post = FakeModel(downloads={"A": it.ImageDownloadError("http_404")}), make_post(1, "AB")
+    reader = model.reader()
+    assert reader.fill_posts([post]) == 1
+    assert model.read == ["B"] and post["image_texts"] == [read_item("B")]
+    assert reader.counts[it.FAIL_DOWNLOAD] == 1
+    assert logs(caplog, "WARNING") == [f"[사진 읽기 실패] 내려받기(http_404): {photo('A')} (https://x.com/user/status/1)"]
+
+
+@pytest.mark.parametrize("old_value", ["없음", None, "예전 글", [{"url": photo("A"), "text": "예전 형식"}]])
+def test_r12_post_without_any_read_photo_is_untouched(old_value):
+    post = make_post(1, "AB")
+    if old_value != "없음":
+        post = {"image_texts": old_value, **post}
+    before = copy.deepcopy(post)
+    assert FakeModel({"A": None, "B": None}).reader().fill_posts([post]) == 0
+    assert post == before and list(post) == list(before)
+
+
+@pytest.mark.parametrize("old_value", [None, "예전 글", [{"url": photo("A"), "text": "예전 형식"}]])
+def test_r12_broken_stored_value_is_replaced_when_a_photo_is_read(old_value):
+    post = {"image_texts": old_value, **make_post(1, "AB")}
+    assert FakeModel({"B": None}).reader().fill_posts([post]) == 1
+    assert post["image_texts"] == [read_item("A")] and list(post)[-1] == "image_texts"
+
+
+def test_r13_time_limit_stops_new_photos_but_keeps_started_ones(caplog):
+    clock = FakeClock()
+
+    def pass_the_limit():
+        clock.now += 90
+
+    # 두 장이 모두 시작한 뒤에 상한이 지난다
+    both_started = threading.Barrier(2, action=pass_the_limit, timeout=WAIT_LIMIT)
+
+    def held(name, usage):
+        both_started.wait()
+        return answer_of(f"{name} 설명", f"{name} 글")
+
+    model, posts = FakeModel({name: held for name in "ABCDE"}), [make_post(1, "ABC"), make_post(2, "DE")]
+    reader = model.reader(max_workers=2, clock=clock)
+    assert reader.fill_posts(posts) == 1
+    assert sorted(model.downloaded) == ["A", "B"]
+    assert posts == [make_post(1, "ABC", image_texts=[read_item("A"), read_item("B")]), make_post(2, "DE")]
+    assert reader.counts[it.DEFER_TIME] == 3 and reader.elapsed_seconds == 90
+    assert logs(caplog, "WARNING") == ["[사진 읽기] 시간 상한(90초)이 지나 남은 사진 3장은 이번에 읽지 않습니다."]
+
+
+def test_r13_photos_start_until_just_before_the_limit():
+    clock = FakeClock()
+
+    def spend(seconds):
+        def answer(name, usage):
+            clock.now += seconds
+            return answer_of()
+        return answer
+
+    model = FakeModel({"A": spend(89.9), "B": spend(0.1)})
+    reader = model.reader(max_workers=1, clock=clock)
+    reader.fill_posts([make_post(1, "ABC")])
+    assert model.read == ["A", "B"] and reader.counts[it.DEFER_TIME] == 1
+
+
+def test_r14_photos_over_the_run_limit_are_deferred(caplog):
+    posts = [make_post(number, [f"{number}-{index}" for index in range(4)]) for number in range(38)]      # 152장
+    model = FakeModel()
+    reader = model.reader()
+    assert reader.fill_posts(posts) == 38
+    assert len(model.downloaded) == len(set(model.downloaded)) == 150
+    assert len(posts[-1]["image_texts"]) == 2                                   # 뒤의 글부터 밀린다
+    assert reader.counts[it.DEFER_RUN] == 2 and reader.counts[it.READ_BOTH] == 150
+    assert logs(caplog, "WARNING") == ["[사진 읽기] 실행 한 번의 장수 상한(150장)을 넘은 사진 2장은 이번에 읽지 않습니다."]
+    # 다음 실행이 밀린 사진만 읽는다
+    assert model.reader().fill_posts(posts) == 1
+    assert model.downloaded[150:] == ["37-2", "37-3"] or model.downloaded[150:] == ["37-3", "37-2"]
+
+
+def test_r14_run_limit_boundary(caplog):
+    posts = [make_post(number, [f"{number}-{index}" for index in range(3)]) for number in range(50)]      # 150장
+    reader = FakeModel().reader()
+    assert reader.fill_posts(posts) == 50
+    assert reader.counts[it.DEFER_RUN] == 0 and logs(caplog, "WARNING") == []
+
+
+FAILURES = {"download": {"downloads": it.ImageDownloadError("timeout")}, "gemini": {"answers": None},
+            "format": {"answers": "Sorry"}, "rejected": {"answers": answer_of(text="x\n" * 5)}}
+
+
+def make_model(kinds) -> FakeModel:
+    """사진 순번(0부터)마다의 결과. "ok" 와 "none" 은 성공"""
+    model = FakeModel()
+    for index, kind in enumerate(kinds):
+        for target, value in FAILURES.get(kind, {"answers": "NONE"} if kind == "none" else {}).items():
+            getattr(model, target)[f"P{index}"] = value
+    return model
+
+
+def posts_for(count) -> list:
+    return [make_post(index, [f"P{index}"]) for index in range(count)]
+
+
+@pytest.mark.parametrize("kinds", [["download"] * 10, ["gemini"] * 10, ["format"] * 10, ["rejected"] * 10,
+                                   ["ok"] + ["download", "gemini", "format"] * 3])
+def test_r15_six_failures_in_a_row_stop_the_rest(caplog, kinds):
+    model = make_model(kinds)
+    reader = model.reader(max_workers=1)
+    reader.fill_posts(posts_for(10))
+    started = 6 + kinds.count("ok")
+    assert model.downloaded == [f"P{index}" for index in range(started)]
+    assert reader.counts[it.DEFER_FAILURES] == 10 - started
+    stops = [line for line in logs(caplog, "WARNING") if not line.startswith("[사진 읽기 실패]")]
+    assert stops == [f"[사진 읽기] 6번 잇달아 실패해 남은 사진 {10 - started}장은 이번에 읽지 않습니다."]
+
+
+@pytest.mark.parametrize("success", ["ok", "none"])
+def test_r15_a_success_in_between_starts_the_count_again(success):
+    kinds = ["download"] * 5 + [success] + ["gemini"] * 5 + [success] + ["ok"]
+    model = make_model(kinds)
+    reader = model.reader(max_workers=1)
+    reader.fill_posts(posts_for(len(kinds)))
+    assert len(model.downloaded) == len(kinds) and reader.counts[it.DEFER_FAILURES] == 0
+
+
+def test_r15_started_photos_are_finished_after_the_stop(log_watch):
+    """여섯 번 실패해 멈춘 때에 이미 시작한 사진은 끝까지 읽어 넣는다. 미룬 사진은 읽지 않는다"""
+    def held(name, usage):
+        log_watch.wait_for("잇달아 실패해")
+        return answer_of("늦은 설명", "늦은 글")
+
+    model = make_model(["ok"] + ["gemini"] * 10)
+    model.answers["P0"] = held
+    posts = posts_for(11)
+    reader = model.reader(max_workers=2)
+    assert reader.fill_posts(posts) == 1
+    assert sorted(model.read) == [f"P{index}" for index in range(7)]
+    assert posts[0]["image_texts"] == [item("P0", "늦은 설명", "늦은 글")]
+    assert reader.counts[it.DEFER_FAILURES] == 4
+
+
+def test_r15_no_stop_warning_when_nothing_is_left(caplog):
+    model = make_model(["gemini"] * 6)
+    reader = model.reader(max_workers=1)
+    assert reader.fill_posts(posts_for(6)) == 0
+    assert all(line.startswith("[사진 읽기 실패]") for line in logs(caplog, "WARNING"))
+    assert reader.counts[it.FAIL_GEMINI] == 6 and reader.counts[it.DEFER_FAILURES] == 0
+
+
+def test_r16_unexpected_errors_drop_only_that_photo(caplog, monkeypatch):
+    real_fix = tweet_term_fix.fix_text
+
+    def broken_fix(value, source, terms):
+        if value == "C 설명":
+            raise ZeroDivisionError("정리 오류")
+        return real_fix(value, source, terms)
+
+    monkeypatch.setattr(tweet_term_fix, "fix_text", broken_fix)
+    model = FakeModel({"B": KeyError("모델 오류")}, {"A": ValueError("받기 오류")})
+    post = make_post(1, "ABCD")
+    reader = model.reader(terms=RAPIDUS_TERMS)
+    assert reader.fill_posts([post]) == 1
+    assert post["image_texts"] == [read_item("D")]
+    # 난 단계의 실패로 센다. 모델에 요청한 사용량은 그대로 더한다
+    assert [reader.counts[kind] for kind in (it.FAIL_DOWNLOAD, it.FAIL_GEMINI, it.FAIL_FORMAT, it.READ_BOTH)] == [1, 1, 1, 1]
+    assert reader.usage["calls"] == 3
+    errors = sorted(logs(caplog, "ERROR"))
+    assert len(errors) == 3 and all(line.startswith("[사진 읽기 실패] ") for line in errors)
+    assert any("내려받기" in line and photo("A") in line and "ValueError: 받기 오류" in line for line in errors)
+    assert all(record.exc_info for record in caplog.records if record.levelname == "ERROR")
+
+
+def test_r16_config_error_is_raised_after_the_others_are_stored(log_watch):
+    config_error = GeminiConfigError("설정 오류")
+
+    def held(name, usage):
+        log_watch.wait_for("설정 오류")
+        return answer_of(f"{name} 설명", f"{name} 글")
+
+    model, posts = FakeModel({"A": config_error, "B": held}), [make_post(1, "ABCD"), make_post(2, "E")]
+    reader = model.reader(max_workers=2)
+    with pytest.raises(GeminiConfigError) as caught:
+        reader.fill_posts(posts)
+    assert caught.value is config_error
+    assert sorted(model.downloaded) == ["A", "B"]                    # 그 뒤에 시작한 사진은 없다
+    assert posts == [make_post(1, "ABCD", image_texts=[read_item("B")]), make_post(2, "E")]
+
+
+def test_r17_exactly_max_workers_run_at_once():
+    lock, running, most = threading.Lock(), [0], [0]
+    all_running = threading.Barrier(6, timeout=WAIT_LIMIT)            # 여섯 장이 함께 돌지 않으면 깨진다
+
+    def held(name, usage):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        all_running.wait()
+        with lock:
+            running[0] -= 1
+        return answer_of()
+
+    names = [f"P{index}" for index in range(18)]
+    model = FakeModel({name: held for name in names})
+    reader = model.reader()
+    assert reader.fill_posts(posts_for(18)) == 18
+    assert most == [6] and reader.counts[it.READ_BOTH] == 18
+
+
+def test_r18_posts_change_only_after_all_work_in_the_calling_thread():
+    writers = set()
+
+    class WatchedPost(dict):
+        def __setitem__(self, key, value):
+            writers.add(threading.get_ident())
+            super().__setitem__(key, value)
+
+        def pop(self, *args):
+            writers.add(threading.get_ident())
+            return super().pop(*args)
+
+    posts = [WatchedPost(make_post(1, "AB", image_texts=[item("B")])), WatchedPost(make_post(2, "CD"))]
+    before = json.dumps(posts)
+    seen = []
+
+    def look(name, usage):
+        seen.append(json.dumps(posts))
+        return answer_of()
+
+    model = FakeModel({name: look for name in "ABCD"})
+    assert model.reader(max_workers=1).fill_posts(posts) == 2         # 한 장씩: 뒤의 작업은 앞의 결과가 나온 뒤에 돈다
+    assert seen == [before] * 3
+    assert writers == {threading.get_ident()}
+
+
+def test_r19_summary_counts_every_photo_once(caplog, monkeypatch):
+    monkeypatch.setattr(it, "IMAGE_TEXT_MAX_IMAGES_PER_RUN", 10)
+    caplog.set_level("INFO")
+    clock = FakeClock()
+
+    def truncated(name, usage):
+        usage.update(requests=2, max_tokens=1)      # 다시 시도한 요청 포함 3회, 잘림
+        clock.now += 12.34
+        return answer_of("설명", "첫 줄\n끊긴 줄")
+
+    def last_in_time(name, usage):
+        clock.now += 80
+        return answer_of()
+
+    model = FakeModel(
+        {"A": truncated, "B": "NONE", "C": answer_of("설명", ""), "D": answer_of("", "글"), "F": None, "G": "Sorry",
+         "H": answer_of(text="x\n" * 5), "I": last_in_time}, {"E": it.ImageDownloadError("http_403")})
+    posts = [make_post(1, "ABCDXY"),                                  # X, Y: 글당 상한
+             make_post(2, "EFGH"), make_post(3, "IJ"),                # J: 시간 상한
+             make_post(4, "KLM"),                                     # 장수 상한
+             make_post(5, "Z", image_texts=[item("Z")]), make_post(6, "")]
+    reader = model.reader(model_name="fake-model", max_workers=1, clock=clock)
+    assert reader.fill_posts(posts) == 2
+    caplog.clear()
+    reader.log_summary()
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [("INFO", line) for line in (
+        "Tweet 사진 읽기 집계 - 사진 있는 글: 5건 (읽을 사진이 없던 글 1건)",
+        "Tweet 사진 읽기 집계 - 읽은 사진: 5장 (설명·글 2 · 설명만 1 · 글만 1 · 저장할 것 없음 1)",
+        "Tweet 사진 읽기 집계 - 읽지 못한 사진: 4장 (내려받기 1 · Gemini 1 · 형식 어긋남 1 · 답 버림 1)",
+        "Tweet 사진 읽기 집계 - 미룬 사진: 6장 (시간 상한 1 · 장수 상한 3 · 잇단 실패 0 · 글당 상한 2)",
+        "[사진 읽기 사용] fake-model - 8건 · 성공 7건 · 잘림 1건 · API 요청 10회 · 내려받기 0.0MB · 걸린 시간 92.3초 (동시 1장)")]
+
+
+def test_r19_summary_download_size_and_failure_stop(caplog):
+    caplog.set_level("INFO")
+    reader = it.ImageTextReader(lambda *args: None, download=lambda url: it.DownloadedImage(b"x" * 262_144, "image/png"), max_workers=1)
+    assert reader.fill_posts(posts_for(8)) == 0
+    caplog.clear()
+    reader.log_summary()
+    lines = logs(caplog)
+    assert lines[2].endswith("6장 (내려받기 0 · Gemini 6 · 형식 어긋남 0 · 답 버림 0)")
+    assert lines[3].endswith("2장 (시간 상한 0 · 장수 상한 0 · 잇단 실패 2 · 글당 상한 0)")
+    assert "내려받기 1.5MB" in lines[4]
+
+
+def test_r19_summary_is_logged_even_if_nothing_was_read(caplog):
+    caplog.set_level("INFO")
+    reader = FakeModel().reader(model_name="m")
+    assert reader.fill_posts([]) == 0
+    reader.log_summary()
+    assert len(logs(caplog)) == 5
+    assert logs(caplog)[4] == "[사진 읽기 사용] m - 0건 · 성공 0건 · 잘림 0건 · API 요청 0회 · 내려받기 0.0MB · 걸린 시간 0.0초 (동시 6장)"
+
+
+def test_r19_photo_logs(caplog):
+    caplog.set_level("INFO")
+    model = FakeModel({"A": answer_of("라피다스(ラピダス)다.", "ラピダス"), "B": "NONE", "C": answer_of("설명", "")})
+    model.reader(terms=RAPIDUS_TERMS, max_workers=1).fill_posts([make_post(1, "ABC")])
+    where = "(https://x.com/user/status/1)"
+    assert logs(caplog) == [
+        f"[사진 읽기] 저장 (설명 12자 · 글 4자 · 용어 교정: 라피다스(ラピダス)다. → 라피더스(ラピダス)다.): {photo('A')} {where}",
+        f"[사진 읽기] 저장 (저장할 것 없음): {photo('B')} {where}",
+        f"[사진 읽기] 저장 (설명 2자 · 글 0자): {photo('C')} {where}"]
+
+
+@pytest.fixture
+def reader_env(monkeypatch):
+    def set_value(value):
+        if value is None:
+            monkeypatch.delenv("TWEET_IMAGE_TEXT", raising=False)
+        else:
+            monkeypatch.setenv("TWEET_IMAGE_TEXT", value)
+    return set_value
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "on", " ON "])
+def test_r20_reader_is_built_by_default(reader_env, caplog, value):
+    reader_env(value)
+    model = FakeModel({"A": answer_of("라피다스(ラピダス)다.", "ラピダス")})
+    reader = it.build_image_reader(model.read_image, "fake-model")
+    assert isinstance(reader, it.ImageTextReader) and logs(caplog, "WARNING") == []
+    assert (reader.model_name, reader.max_workers, reader.time_budget) == ("fake-model", 6, 90.0)
+    assert reader._download is it.download_image and reader._read_image == model.read_image
+    # 용어 목록을 읽어 넘겼다
+    reader._download = model.download
+    post = make_post(1, "A")
+    reader.fill_posts([post])
+    assert post["image_texts"] == [item("A", "라피더스(ラピダス)다.", "ラピダス")]
+
+
+@pytest.mark.parametrize("value", ["off", " OFF "])
+def test_r20_off(reader_env, caplog, value):
+    reader_env(value)
+    assert it.build_image_reader(lambda *args: None) is None
+    assert logs(caplog, "WARNING") == []
+
+
+@pytest.mark.parametrize("value", ["of", "check", "0", "false"])
+def test_r20_unknown_value_turns_it_off_with_a_warning(reader_env, caplog, value):
+    reader_env(value)
+    assert it.build_image_reader(lambda *args: None) is None
+    [warning] = logs(caplog, "WARNING")
+    assert "TWEET_IMAGE_TEXT" in warning and repr(value) in warning
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("없음"), ValueError("형식 오류"), json.JSONDecodeError("깨짐", "", 0)])
+def test_r20_reader_works_without_the_term_list(reader_env, caplog, monkeypatch, error):
+    def fail():
+        raise error
+
+    reader_env("on")
+    monkeypatch.setattr(tweet_term_fix, "load_terms", fail)
+    model = FakeModel({"A": answer_of("라피다스(ラピダス)다.", "ラピダス")})
+    reader = it.build_image_reader(model.read_image)
+    [warning] = logs(caplog, "WARNING")
+    assert "용어 목록을 읽지 못해" in warning and type(error).__name__ in warning
+    reader._download = model.download
+    post = make_post(1, "A")
+    reader.fill_posts([post])
+    assert post["image_texts"] == [item("A", "라피다스(ラピダス)다.", "ラピダス")]
