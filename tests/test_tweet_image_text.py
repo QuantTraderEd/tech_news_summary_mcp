@@ -11,6 +11,7 @@ import http.server
 import json
 import logging
 import os
+import random
 import site
 import threading
 import time
@@ -1595,3 +1596,56 @@ def test_stored_shapes_seen_in_production_twenty_photos_and_jpg_urls():
     reader = model.reader()
     assert reader.fill_posts([next_day]) == 0 and len(model.read) == 4
     assert (reader.post_count, reader.settled_post_count) == (1, 1)
+
+
+# --- 지적 5건을 고친 뒤(3e3d21f)의 재검증에서 더한 테스트 ---
+
+@pytest.mark.parametrize("max_workers", [1, 6])
+def test_only_photos_of_their_own_fault_never_stop_the_run(max_workers):
+    """세지 않는 실패만 150장이면 끝까지 시도하고 모두 내려받기 실패로 센다. 모델은 부르지 않는다"""
+    model = model_with_downloads([["http_404", "http_410", "too_large", "not_allowed_url"][index % 4] for index in range(150)])
+    posts = posts_for(150)
+    reader = model.reader(max_workers=max_workers)
+    assert reader.fill_posts(posts) == 0 and posts == posts_for(150)
+    assert (len(model.downloaded), model.read) == (150, [])
+    assert {kind: count for kind, count in reader.counts.items() if count} == {it.FAIL_DOWNLOAD: 150}
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_stop_follows_the_order_of_finishing(log_watch, seed):
+    """동시 6장에서 끝나는 순서가 섞여도, 끝난 순서대로 센 잇단 실패(그 사진만의 실패는 건너뜀)가 6이 된 때에만 멈춘다"""
+    choose = random.Random(seed)
+    kinds = choose.choices(["ok", "http_404", "timeout", "gemini"], [seed % 3, 2, 3, 2], k=60)
+    model = FakeModel({f"P{index}": None for index, kind in enumerate(kinds) if kind == "gemini"},
+                      {f"P{index}": it.ImageDownloadError(kind) for index, kind in enumerate(kinds) if kind in ("http_404", "timeout")})
+    reader = model.reader()
+    outcome = finished(*run_with_limit(lambda: reader.fill_posts(posts_for(60))))
+    assert "error" not in outcome
+
+    order = [int(line.partition("/media/P")[2].partition("?")[0]) for line in log_watch.lines if "/media/P" in line]
+    in_row, stopped_after = 0, None
+    for position, index in enumerate(order, 1):
+        in_row = 0 if kinds[index] == "ok" else in_row + (kinds[index] != "http_404")
+        if in_row == 6:
+            stopped_after = position
+            break
+    if stopped_after is None:
+        assert len(order) == 60 and reader.counts[it.DEFER_FAILURES] == 0
+    else:
+        # 멈춘 때에 이미 시작한 사진(많아야 5장)만 더 끝난다
+        assert len(order) == min(stopped_after + 5, 60) and reader.counts[it.DEFER_FAILURES] == 60 - len(order)
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_only_two_shapes_become_an_empty_item(truncated):
+    """빈 항목이 되는 것은 답 전체가 NONE 이거나, 끊기지 않은 답에 두 표시 줄이 모두 있고 두 부분이 다 빈 경우뿐이다"""
+    empty = {"description": "", "text": ""}
+    nothing = ["", "\n", "\n \t\n", " NONE", "\nNONE", "\n**NONE.**", " ##", "\n\n`none`\n"]
+    for summary in (it.SUMMARY_MARKER, f"**{it.SUMMARY_MARKER}**", "=== summary ==="):
+        for first in nothing:
+            assert it.clean_image_answer(f"{summary}{first}", truncated) is None
+            for text in (it.TEXT_MARKER, f"## {it.TEXT_MARKER}"):
+                for second in nothing:
+                    assert it.clean_image_answer(f"{summary}{first}\n{text}{second}", truncated) == (None if truncated else empty)
+    assert it.clean_image_answer("**NONE**", truncated) == empty
+    assert it.clean_image_answer("NONE NONE", truncated) is None
