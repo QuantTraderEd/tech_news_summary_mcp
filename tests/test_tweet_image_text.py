@@ -456,9 +456,7 @@ def test_a5_truncated_text_with_one_line_is_empty(tail):
     ("표다. 매출은 $57.", "표다."),                   # 소수점에서 잘린 것일 수 있다
     ("표다. x.com 의", "표다."),
     ("매출은 57. 그리고", "매출은 57."),
-    ("표다.\n\n===TE", "표다."),                      # 표시 줄의 가운데에서 잘림
-    ("끝나지 않은 문장", ""),
-    ("", "")])
+    ("표다.\n\n===TE", "표다.")])                     # 표시 줄의 가운데에서 잘림
 def test_a5_answer_cut_in_the_description(body, expected):
     answer = f"{it.SUMMARY_MARKER}\n{body}"
     assert it.clean_image_answer(answer, truncated=True) == {"description": expected, "text": ""}
@@ -548,6 +546,37 @@ def test_a12_terms_fix_only_the_description(terms):
 def test_a12_terms_need_the_word_in_the_text():
     answer = answer_of("라피다스(ラピダス)가 공장을 짓는다.", "工場")       # 설명에만 있는 용어는 사진에 있는지 알 수 없다
     assert it.clean_image_answer(answer, terms=RAPIDUS_TERMS) == {"description": "라피다스(ラピダス)가 공장을 짓는다.", "text": "工場"}
+
+
+@pytest.mark.parametrize("answer", [
+    f"{it.SUMMARY_MARKER}\n끝나지 않은 문장", f"{it.SUMMARY_MARKER}", f"{it.SUMMARY_MARKER}\n매출은 $57.",
+    f"{it.SUMMARY_MARKER}\n{it.TEXT_MARKER}", f"{it.SUMMARY_MARKER}\n\n{it.TEXT_MARKER}\nA | 1",
+    f"{it.SUMMARY_MARKER}\nNONE\n{it.TEXT_MARKER}\nNONE", f"{it.SUMMARY_MARKER}\nNONE\n{it.TEXT_MARKER}\nA | 1"])
+def test_a13_truncated_answer_with_nothing_left_is_not_stored(answer):
+    """빈 항목으로 저장하면 로고로 굳어 다시 읽지 않는다"""
+    assert it.clean_image_answer(answer, truncated=True) is None
+
+
+def test_a13_what_is_left_is_stored():
+    markers = f"{it.SUMMARY_MARKER}\n{it.TEXT_MARKER}"
+    assert it.clean_image_answer(markers) == {"description": "", "text": ""}       # 잘리지 않았으면 저장할 것이 없는 사진
+    assert it.clean_image_answer(f"{markers}\nA | 1") == {"description": "", "text": "A | 1"}
+    # 잘렸어도 설명 한 문장이나 옮긴 글 한 줄이 남으면 저장한다
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. 매출", truncated=True) == {"description": "표다.", "text": ""}
+    assert it.clean_image_answer(f"{markers}\nA | 1\nB", truncated=True) == {"description": "", "text": "A | 1"}
+
+
+@pytest.mark.parametrize("none", ["NONE", "none.", " None ", "\nNONE\n"])
+def test_a14_none_under_a_marker_is_an_empty_part(none):
+    assert it.clean_image_answer(answer_of("서버 랙 사진이다.", none)) == {"description": "서버 랙 사진이다.", "text": ""}
+    assert it.clean_image_answer(answer_of(none, "Revenue")) == {"description": "", "text": "Revenue"}
+    assert it.clean_image_answer(answer_of(none, none)) == {"description": "", "text": ""}
+    assert it.clean_image_answer(answer_of("서버 랙 사진이다.", none), truncated=True) == {"description": "서버 랙 사진이다.", "text": ""}
+
+
+@pytest.mark.parametrize("text", ["NONE | 3", "Discount\nNONE", "NONE\nDiscount", "NONE of the above", "NONE\nNONE"])
+def test_a14_none_with_other_text_is_kept(text):
+    assert it.clean_image_answer(answer_of(text, text)) == {"description": text, "text": text}
 
 
 # ============================================================
@@ -850,6 +879,25 @@ def test_r10_truncated_answer_is_cut_per_photo():
     assert reader.fill_posts(posts) == 1
     assert posts[0]["image_texts"] == [item("A", "설명", "첫 줄"), item("B", "설명", "첫 줄\n둘째 줄")]
     assert reader.usage == Counter(calls=2, requests=2, succeeded=2, max_tokens=1)
+
+
+def test_r10_truncated_answer_with_nothing_left_is_read_again(caplog):
+    def cut_early(name, usage):
+        usage["max_tokens"] += 1
+        return f"{it.SUMMARY_MARKER}\n끝나지 않은 문장"
+
+    model, post = FakeModel({"A": cut_early}), make_post(1, "A")
+    reader = model.reader()
+    assert reader.fill_posts([post]) == 0
+    assert post == make_post(1, "A")
+    assert {name: count for name, count in reader.counts.items() if count} == {it.FAIL_FORMAT: 1}
+    assert reader.usage["max_tokens"] == 1
+    assert logs(caplog, "WARNING") == [
+        f"[사진 읽기 실패] 형식 어긋남(잘려서 남는 것이 없음): {photo('A')} (https://x.com/user/status/1)"]
+    # 다음 배치가 다시 읽는다
+    model.answers.clear()
+    assert model.reader().fill_posts([post]) == 1
+    assert model.read == ["A", "A"] and post["image_texts"] == [read_item("A")]
 
 
 def test_r11_failed_download_is_not_sent_to_the_model(caplog):

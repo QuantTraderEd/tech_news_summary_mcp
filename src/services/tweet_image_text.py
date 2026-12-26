@@ -197,7 +197,7 @@ class _AnswerError(Exception):
 def clean_image_answer(answer: str, truncated: bool = False, terms: tweet_term_fix.TermList = None) -> dict | None:
     """
     모델의 답을 저장할 값으로 나눕니다. 거절·안내 문구처럼 정해진 형식(IMAGE_TEXT_PROMPT)이 아닌 답은 저장하지 않습니다.
-    :param bool truncated: 답이 출력 상한에서 잘렸는지. 잘렸으면 끝의 온전하지 않은 문장·줄을 버린다
+    :param bool truncated: 답이 출력 상한에서 잘렸는지. 잘렸으면 끝의 온전하지 않은 문장·줄을 버리고, 남는 것이 없으면 저장하지 않는다
     :param terms: 주면 설명에 용어 목록 교정을 건다. 옮긴 글은 고치지 않는다
     :return: {"description": 설명, "text": 옮긴 글}. 둘 다 "" 이면 저장할 것이 없는 사진(로고). None 이면 저장하지 않는다
     """
@@ -219,7 +219,7 @@ def _parse_answer(answer: str, truncated: bool, terms) -> tuple:
         answer = answer[fence.end():].rstrip().removesuffix("```").strip()
     if not answer:
         raise _AnswerError(FAIL_FORMAT, "빈 답")
-    if answer.rstrip(".").rstrip().upper() == NO_TEXT_ANSWER:
+    if _is_none_answer(answer):
         return {"description": "", "text": ""}, []
 
     lines = answer.split("\n")
@@ -232,20 +232,32 @@ def _parse_answer(answer: str, truncated: bool, terms) -> tuple:
         raise _AnswerError(FAIL_FORMAT, "옮긴 글 표시 줄이 없음")
     text_at = text_markers[0] if text_markers else len(lines)
 
-    description = "\n".join(lines[1:text_at]).strip()
+    description, text = _part_text(lines[1:text_at]), _part_text(lines[text_at + 1:])
     if len(description) > IMAGE_DESCRIPTION_MAX_CHARS or not text_markers:
         description = _cut_after_sentence(description)
-
-    text = "\n".join(lines[text_at + 1:]).strip()
     if _has_repeated_lines(text):
         raise _AnswerError(FAIL_REJECTED, f"같은 줄이 {IMAGE_TEXT_REPEATED_LINES}번 이상 반복")
     if len(text) > IMAGE_TEXT_MAX_CHARS or truncated:
         text = text[:IMAGE_TEXT_MAX_CHARS].rpartition("\n")[0].rstrip()
+    if truncated and not description and not text:
+        # 빈 항목으로 저장하면 로고와 구별되지 않아 다시 읽지 않는다. 저장하지 않고 다음 배치가 다시 읽게 한다
+        raise _AnswerError(FAIL_FORMAT, "잘려서 남는 것이 없음")
 
     fixes = []
     if terms is not None:
         description, fixes = tweet_term_fix.fix_text(description, text, terms)
     return {"description": description, "text": text}, fixes
+
+
+def _is_none_answer(text: str) -> bool:
+    """앞뒤 공백을 뗀 글이 NONE 한 낱말뿐인지 (대소문자와 끝의 마침표는 무시)"""
+    return text.rstrip(".").rstrip().upper() == NO_TEXT_ANSWER
+
+
+def _part_text(lines: list) -> str:
+    """표시 줄 아래 한 부분의 글. NONE 한 낱말뿐이면 비어 있는 것으로 본다"""
+    part = "\n".join(lines).strip()
+    return "" if _is_none_answer(part) else part
 
 
 def _cut_after_sentence(description: str) -> str:
