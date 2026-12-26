@@ -237,14 +237,22 @@ def _describe_empty_response(response) -> str:
     finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
     return f"block_reason={block_reason}, finish_reason={finish_reason}"
 
-def _is_cut_by_max_tokens(response) -> bool:
-    """첫 번째 후보가 출력 토큰 상한에서 끝나 답이 잘렸는지. 종료 사유를 읽을 수 없는 응답이면 False"""
+# 답이 도중에 끊긴 것으로 보지 않는 종료 사유: 정상 종료, 미지정
+_NOT_CUT_FINISH_REASONS = (types.FinishReason.STOP, types.FinishReason.FINISH_REASON_UNSPECIFIED)
+
+def _is_cut_answer(response) -> bool:
+    """
+    첫 번째 후보의 답이 도중에 끊겼는지. SDK 가 아는 종료 사유 가운데 정상 종료·미지정이 아닌 것(출력 토큰 상한 MAX_TOKENS,
+    안전 필터 SAFETY, 저작물 인용 RECITATION 등)이면 True. 종료 사유를 읽을 수 없는 응답이면 False
+    """
     try:
         finish_reason = response.candidates[0].finish_reason
     except (AttributeError, IndexError, KeyError, TypeError):
         return False
-    # SDK 의 FinishReason 은 문자열 enum 이라 이름 문자열("MAX_TOKENS")과도 같다
-    return finish_reason == types.FinishReason.MAX_TOKENS
+    # SDK 의 FinishReason 은 문자열 enum 이라 이름 문자열("MAX_TOKENS")도 같은 값으로 찾는다. 모르는 이름도 enum 값으로 만들어 오므로
+    # 자료형이 아니라 이름 목록으로 확인한다
+    return (isinstance(finish_reason, str) and finish_reason in types.FinishReason.__members__
+            and finish_reason not in _NOT_CUT_FINISH_REASONS)
 
 def _gemini_error_name(exc) -> str:
     """로그에서 오류 종류를 알아볼 이름: API 오류는 HTTP 상태 코드(예: 429), 전송 계층 오류는 예외 클래스 이름(예: ConnectError)"""
@@ -335,7 +343,7 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
     :param Counter usage: 주면 이 호출이 실제로 쓴 양을 더한다. API 요청을 보내지 않은 호출은 세지 않는다.
                           calls(요청을 한 번이라도 보냈으면 1), requests(보낸 요청 수, 재시도 포함),
                           succeeded(공백이 아닌 글자가 있는 글이 돌아왔으면 1),
-                          max_tokens(답이 출력 토큰 상한에서 잘렸으면 1. 글이 없는 응답이어도 센다)
+                          cut(답이 도중에 끊겼으면 1, _is_cut_answer. 글이 없는 응답이어도 센다)
     :param int max_output_tokens: 답의 토큰 수 상한 (생각 토큰 포함). None 이면(번역·요약) 요청에 넣지 않는다
     :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
                                              API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
@@ -372,8 +380,8 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
                 contents=prompt_text,
                 config=_gemini_request_config(timeout_ms, thinking_level, max_output_tokens),
             )
-            if usage is not None and _is_cut_by_max_tokens(response):
-                usage["max_tokens"] += 1
+            if usage is not None and _is_cut_answer(response):
+                usage["cut"] += 1
             text = response.text
             if text is None:
                 # 안전 필터 차단 등으로 응답에 텍스트가 없음 (구 SDK 는 이때 response.text 에서 ValueError 를 냈다)

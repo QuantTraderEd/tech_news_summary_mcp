@@ -772,7 +772,7 @@ def test_call_gemini_api_keyed_cooldown_skips_only_the_same_key(gemini, caplog):
      Counter(calls=1, requests=3, succeeded=1)),
     ([_quota_error()] * 4, {}, Counter(calls=1, requests=4)),
     ([httpx2.ReadTimeout("timed out")], {}, Counter(calls=1, requests=1)),
-    ([_empty_response()], {}, Counter(calls=1, requests=1)),
+    ([_empty_response()], {}, Counter(calls=1, requests=1, cut=1)),      # 종료 사유가 SAFETY 라 끊긴 답으로도 센다
     ([_api_error(400, "INVALID_ARGUMENT", "bad request")], {}, Counter(calls=1, requests=1)),
     ([], {"time_limit": 0.0005}, Counter()),
 ], ids=["success", "429_then_success", "503_connect_error_then_success", "max_attempts", "timeout", "no_text",
@@ -5138,10 +5138,10 @@ def _without_image_texts(posts):
     return [{key: value for key, value in post.items() if key != "image_texts"} for post in posts]
 
 
-def _cut_response(text):
-    """출력 토큰 상한에서 잘린 응답. text 가 None 이면 글이 없는 응답"""
+def _cut_response(text, reason=types.FinishReason.MAX_TOKENS):
+    """종료 사유가 reason 인 응답 (기본은 출력 토큰 상한에서 잘린 것). text 가 None 이면 글이 없는 응답"""
     content = None if text is None else types.Content(role="model", parts=[types.Part(text=text)])
-    return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=types.FinishReason.MAX_TOKENS)])
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=reason)])
 
 
 # --- C: call_gemini_api 의 max_output_tokens, read_image_text ---
@@ -5170,19 +5170,27 @@ def test_c2_max_output_tokens_is_sent_and_cut_answer_is_counted(sdk_gemini):
     usage = Counter()
 
     assert tweet_summarizer.call_gemini_api("p", usage=usage, max_output_tokens=8192) == "잘린 답"
-    assert usage == Counter(calls=1, requests=2, succeeded=1, max_tokens=1)
+    assert usage == Counter(calls=1, requests=2, succeeded=1, cut=1)
     assert [json.loads(request.content)["generationConfig"] for request in server.requests] == [{"maxOutputTokens": 8192}] * 2
 
     assert tweet_summarizer.call_gemini_api("p", usage=usage, max_output_tokens=8192) == "답"
-    assert usage == Counter(calls=2, requests=3, succeeded=2, max_tokens=1)
+    assert usage == Counter(calls=2, requests=3, succeeded=2, cut=1)
 
 
-@pytest.mark.parametrize("response, answer, succeeded, max_tokens", [
+@pytest.mark.parametrize("response, answer, succeeded, cut", [
     (_cut_response("잘린 답"), "잘린 답", 1, 1),
     (_cut_response(None), API_ERR, 0, 1),
     (SimpleNamespace(text="잘린 답", candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")]), "잘린 답", 1, 1),
     (_ok_response("답"), "답", 1, 0),
-    (_empty_response(), API_ERR, 0, 0),
+    (_empty_response(), API_ERR, 0, 1),
+    (_cut_response("끊긴 답", "RECITATION"), "끊긴 답", 1, 1),
+    (_cut_response("끊긴 답", "SAFETY"), "끊긴 답", 1, 1),
+    (_cut_response("끊긴 답", "OTHER"), "끊긴 답", 1, 1),
+    (SimpleNamespace(text="끊긴 답", candidates=[SimpleNamespace(finish_reason="RECITATION")]), "끊긴 답", 1, 1),
+    (_cut_response("답", "FINISH_REASON_UNSPECIFIED"), "답", 1, 0),
+    (_cut_response("답", None), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason=MagicMock())]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason={})]), "답", 1, 0),
     (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason="STOP")]), "답", 1, 0),
     (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason=None)]), "답", 1, 0),
     (SimpleNamespace(text="답", candidates=[object()]), "답", 1, 0),
@@ -5192,17 +5200,48 @@ def test_c2_max_output_tokens_is_sent_and_cut_answer_is_counted(sdk_gemini):
     (SimpleNamespace(text="답"), "답", 1, 0),
     (Mock(text="답"), "답", 1, 0),
     (MagicMock(text="답"), "답", 1, 0),
-], ids=["cut", "cut_without_text", "cut_by_name", "stop", "safety", "stop_by_name", "no_reason", "candidate_without_reason",
+], ids=["cut", "cut_without_text", "cut_by_name", "stop", "safety", "recitation", "safety_with_text", "other", "recitation_by_name",
+        "unspecified", "sdk_no_reason", "mock_reason", "dict_reason", "stop_by_name", "no_reason", "candidate_without_reason",
         "no_candidate", "candidates_none", "candidates_dict", "no_candidates_attribute", "mock", "magic_mock"])
-def test_c2_finish_reason_is_read_without_errors(gemini, response, answer, succeeded, max_tokens):
-    """C-2: 종료 사유는 SDK enum 이든 이름 문자열이든 받고, 글이 없는 응답이어도 센다. 읽을 수 없는 응답이면 세지 않고 답은 그대로다."""
+def test_c2_finish_reason_is_read_without_errors(gemini, response, answer, succeeded, cut):
+    """
+    C-2: 정상 종료·미지정이 아닌 종료 사유는 모두 끊긴 답(cut)으로 센다. SDK enum 이든 이름 문자열이든 받고, 글이 없는 응답이어도 센다.
+    읽을 수 없는 응답이면 세지 않고 답은 그대로다.
+    """
     mock_models, _ = gemini
     mock_models.generate_content.side_effect = [response, response]
     usage = Counter()
 
     assert tweet_summarizer.call_gemini_api("p", usage=usage, max_output_tokens=10) == answer
-    assert usage == Counter(calls=1, requests=1, succeeded=succeeded, max_tokens=max_tokens)
+    assert usage == Counter(calls=1, requests=1, succeeded=succeeded, cut=cut)
     assert tweet_summarizer.call_gemini_api("p") == answer      # usage 를 주지 않아도 된다
+
+
+@pytest.mark.filterwarnings("ignore:SOMETHING_NEW is not a valid FinishReason")
+@pytest.mark.parametrize("reason, cut", [("RECITATION", 1), ("SOMETHING_NEW", 0)])
+def test_c2_only_finish_reasons_known_to_the_sdk_are_cut(sdk_gemini, reason, cut):
+    """C-2: SDK 는 모르는 종료 사유도 enum 값으로 만들어 준다. 끊긴 것인지 알 수 없으므로 세지 않는다."""
+    server, _, _ = sdk_gemini
+    server.respond(_http(200, _ok_body("답", finish_reason=reason)))
+    usage = Counter()
+    assert tweet_summarizer.call_gemini_api("p", usage=usage) == "답"
+    assert usage == Counter(calls=1, requests=1, succeeded=1, cut=cut)
+
+
+@pytest.mark.parametrize("reason", ["STOP", "MAX_TOKENS", "RECITATION"])
+def test_c2_finish_reason_does_not_change_text_fields(gate_env, monkeypatch, reason):
+    """C-2: 번역·제목·요약과 품질 게이트는 종료 사유를 보지 않는다. 저장하는 값·집계·로그가 정상 종료일 때와 같다."""
+    env, gate = gate_env, _gate()
+    monkeypatch.setitem(globals(), "_ok_response", lambda text: _cut_response(text, reason))      # GateGemini 의 모든 응답
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+
+    [post] = env.process(gate, _make_post("1", GOLD))
+    gate.log_summary()
+
+    assert post[T] == GOLD_GOOD and gate.stats == Counter(checked=1, flagged=1, retry_passed=1)
+    assert env.logs("상위 모델 사용") == [_usage_log(retries=1, firsts=0, succeeded=1, requests=1)]
+    assert gate.retry_usage["cut"] == (reason != "STOP")
 
 
 def test_c3_constants():
@@ -5252,8 +5291,8 @@ def test_c3_read_image_text_uses_injected_client(gemini):
 @pytest.mark.parametrize("result, usage, cooldown", [
     (_ok_response(""), Counter(calls=1, requests=1), False),
     (_ok_response(" \n\t"), Counter(calls=1, requests=1), False),
-    (_empty_response(), Counter(calls=1, requests=1), False),
-    (_cut_response(None), Counter(calls=1, requests=1, max_tokens=1), False),
+    (_empty_response(), Counter(calls=1, requests=1, cut=1), False),
+    (_cut_response(None), Counter(calls=1, requests=1, cut=1), False),
     (_api_error(400, "INVALID_ARGUMENT", "bad request"), Counter(calls=1, requests=1), False),
     (httpx2.ReadTimeout("timed out"), Counter(calls=1, requests=1), True),
     (_overloaded_error(), Counter(calls=1, requests=3), True),
@@ -5280,6 +5319,19 @@ def test_c3_read_image_text_failure_is_none_and_does_not_block_other_calls(gemin
 
 def _raise(error):
     raise error
+
+
+@pytest.mark.parametrize("reason, text", [("STOP", "첫 줄\n끊긴 줄"), ("MAX_TOKENS", "첫 줄"), ("RECITATION", "첫 줄"), ("SAFETY", "첫 줄"),
+                                          ("OTHER", "첫 줄")])
+def test_c3_photo_answer_ended_early_loses_the_broken_line(gemini, reason, text):
+    """C-3: 출력 상한이 아닌 이유로 끊긴 답도 끊긴 줄을 온전한 줄로 저장하지 않는다."""
+    answer = f"{tweet_image_text.SUMMARY_MARKER}\n표다.\n{tweet_image_text.TEXT_MARKER}\n첫 줄\n끊긴 줄"
+    client, post = CallbackClient(lambda name: _cut_response(answer, reason)), _photo_post("1", "글", "A")
+    reader = tweet_image_text.ImageTextReader(tweet_summarizer.read_image_text, max_workers=1,
+                                              download=lambda url: tweet_image_text.DownloadedImage(b"A", "image/jpeg"))
+    assert reader.fill_posts([post], client) == 1
+    assert post["image_texts"] == [{"url": _photo("A"), "description": "표다.", "text": text}]
+    assert reader.usage["cut"] == (reason != "STOP")
 
 
 def test_c3_read_image_text_propagates_config_error(gemini, mocker):
@@ -5322,8 +5374,8 @@ def test_c4_usage_is_not_mixed_between_threads(gemini):
         results = {name: future.result(PHOTO_WAIT) for name, future in futures.items()}
 
     assert results == {"ok": "ok 답", "cut": "cut 답", "retry": "retry 답", "empty": None, "bad": None, "blank": None}
-    assert usages == {"ok": Counter(calls=1, requests=1, succeeded=1), "cut": Counter(calls=1, requests=1, succeeded=1, max_tokens=1),
-                      "retry": Counter(calls=1, requests=2, succeeded=1), "empty": Counter(calls=1, requests=1),
+    assert usages == {"ok": Counter(calls=1, requests=1, succeeded=1), "cut": Counter(calls=1, requests=1, succeeded=1, cut=1),
+                      "retry": Counter(calls=1, requests=2, succeeded=1), "empty": Counter(calls=1, requests=1, cut=1),
                       "bad": Counter(calls=1, requests=1), "blank": Counter(calls=1, requests=1)}
     assert tweet_summarizer._gemini_blocked_until == 0.0 and tweet_summarizer._gemini_blocked_until_by_key == {}
 

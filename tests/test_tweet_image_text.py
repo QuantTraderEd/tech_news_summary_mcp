@@ -411,17 +411,18 @@ def test_a2_none_has_nothing_to_store(answer, truncated):
 @pytest.mark.parametrize("answer", [
     "I cannot help with this image.", "Sorry, I can't identify people.", "죄송합니다. 이 사진은 설명할 수 없습니다.", "Error during API call.",
     "분기 실적 표다.", f"{it.TEXT_MARKER}\nRevenue", f"Here is the answer:\n{answer_of()}", f"NONE\n{answer_of()}",
-    "===SUMMARY=== 설명\n===TEXT===\n글", "NONE of the text is readable.", "===SUMM"])
+    "NONE\n(회사 로고뿐인 사진)", "NONE of the text is readable.", "===SUMM"])
 @pytest.mark.parametrize("truncated", [False, True])
 def test_a3_answers_without_the_format_are_not_stored(answer, truncated):
     assert it.clean_image_answer(answer, truncated) is None
 
 
-def test_a4_five_repeated_lines_are_rejected():
-    assert it.clean_image_answer(answer_of(text="제목\n" + "0.0\n" * 5 + "끝")) is None
-    assert it.clean_image_answer(answer_of(text="제목\n" + " 0.0 \n0.0\n" * 3)) is None      # 앞뒤 공백만 다른 줄
-    four = "제목\n" + "0.0\n" * 4 + "끝\n" + "0.0\n" * 4 + "끝"
-    assert it.clean_image_answer(answer_of(text=four)) == {"description": "설명", "text": four}
+def test_a4_twenty_repeated_lines_are_rejected():
+    """차트 눈금이나 표의 빈 행처럼 정상인 답에서도 같은 줄이 몇 번은 이어진다"""
+    assert it.clean_image_answer(answer_of(text="제목\n" + "0%\n" * 20 + "끝")) is None
+    assert it.clean_image_answer(answer_of(text="제목\n" + " 0% \n0%\n" * 10)) is None       # 앞뒤 공백만 다른 줄
+    nineteen = "제목\n" + "0%\n" * 19 + "끝\n" + "- | - | -\n" * 19 + "끝"
+    assert it.clean_image_answer(answer_of(text=nineteen)) == {"description": "설명", "text": nineteen}
 
 
 def test_a4_blank_lines_are_not_repeated_lines():
@@ -431,7 +432,7 @@ def test_a4_blank_lines_are_not_repeated_lines():
 
 def test_a4_repetition_is_checked_before_cutting():
     """되풀이된 줄이 상한 밖에 있어도 버린다"""
-    text = "\n".join(f"{number:04d}" for number in range(1000)) + "\nx" * 5
+    text = "\n".join(f"{number:04d}" for number in range(1000)) + "\nx" * 20
     assert it.clean_image_answer(answer_of(text=text)) is None
 
 
@@ -517,10 +518,12 @@ def test_a9_markers_only():
     assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{it.TEXT_MARKER}") == {"description": "", "text": ""}
 
 
-def test_a10_text_marker_must_appear_once():
-    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n설명이다.") is None
-    assert it.clean_image_answer(f"{answer_of()}\n{it.TEXT_MARKER}\n글") is None
-    assert it.clean_image_answer(f"{answer_of()}\n{it.TEXT_MARKER}\n글", truncated=True) is None
+@pytest.mark.parametrize("second", [it.TEXT_MARKER, f"**{it.TEXT_MARKER}** 붙은 글"])
+def test_a10_first_text_marker_splits_and_later_ones_are_kept(second):
+    """뒤에 또 나온 글 표시 줄은 사진에 찍힌 글일 수 있어 옮긴 글의 한 줄로 그대로 둔다"""
+    answer = f"{answer_of()}\n{second}\n끝"
+    assert it.clean_image_answer(answer) == {"description": "설명", "text": f"글\n{second}\n끝"}
+    assert it.clean_image_answer(answer, truncated=True) == {"description": "설명", "text": f"글\n{second}"}
 
 
 def test_a10_markers_inside_the_text():
@@ -577,6 +580,117 @@ def test_a14_none_under_a_marker_is_an_empty_part(none):
 @pytest.mark.parametrize("text", ["NONE | 3", "Discount\nNONE", "NONE\nDiscount", "NONE of the above", "NONE\nNONE"])
 def test_a14_none_with_other_text_is_kept(text):
     assert it.clean_image_answer(answer_of(text, text)) == {"description": text, "text": text}
+
+
+@pytest.mark.parametrize("summary_line, text_line", [
+    (f"**{it.SUMMARY_MARKER}**", f"**{it.TEXT_MARKER}**"), (f"***{it.SUMMARY_MARKER}***", f"__{it.TEXT_MARKER}__"),
+    (f"## {it.SUMMARY_MARKER}", f"### {it.TEXT_MARKER}"), (f"# {it.SUMMARY_MARKER} #", f"## **{it.TEXT_MARKER}** ##"),
+    (f"`{it.SUMMARY_MARKER}`", f"`{it.TEXT_MARKER}`"),
+    (f"\u200b{it.SUMMARY_MARKER}", f"\u200b{it.TEXT_MARKER}\u200b"), (f"\ufeff{it.SUMMARY_MARKER}", f" \ufeff**{it.TEXT_MARKER}**"),
+    ("===summary===", "===text==="), ("===Summary===", "===Text==="), ("=== SUMMARY ===", "=== TEXT ==="),
+    ("** === Summary === **", "===TEXT ===")])
+def test_a15_decorated_marker_lines(summary_line, text_line):
+    """꾸밈에 싸였거나 폭 없는 공백이 붙었거나 대소문자·띄어쓰기가 다른 표시 줄도 표시 줄이다. 꾸밈은 저장하지 않는다"""
+    answer = f"{summary_line}\n막대 차트다.\n\n{text_line}\nRevenue | $57.0B\nEPS | $1.30"
+    assert it.clean_image_answer(answer) == {"description": "막대 차트다.", "text": "Revenue | $57.0B\nEPS | $1.30"}
+    assert it.clean_image_answer(answer, truncated=True) == {"description": "막대 차트다.", "text": "Revenue | $57.0B"}
+
+
+@pytest.mark.parametrize("answer, description, text", [
+    (f"{it.SUMMARY_MARKER} 막대 차트다.\n둘째 문장이다.\n\n{it.TEXT_MARKER} Revenue\nEPS", "막대 차트다.\n둘째 문장이다.", "Revenue\nEPS"),
+    (f"{it.SUMMARY_MARKER}막대 차트다.\n{it.TEXT_MARKER}Revenue", "막대 차트다.", "Revenue"),
+    (f"{it.SUMMARY_MARKER} 막대 차트다.", "막대 차트다.", ""),
+    # 표시를 싼 꾸밈만 떼고, 붙은 글의 꾸밈과 # 은 글자 그대로 둔다
+    (f"**{it.SUMMARY_MARKER}** **막대** 차트다.\n## {it.TEXT_MARKER} #1 Revenue", "**막대** 차트다.", "#1 Revenue"),
+    (f"{it.SUMMARY_MARKER}**막대** 차트다.\n## {it.TEXT_MARKER}#1 Revenue", "**막대** 차트다.", "#1 Revenue"),
+    (f"{it.SUMMARY_MARKER} NONE\n{it.TEXT_MARKER} Revenue", "", "Revenue"),
+    (f"{it.SUMMARY_MARKER} NONE\n{it.TEXT_MARKER} NONE", "", "")])
+def test_a15_text_on_the_marker_line_is_the_first_line_of_the_part(answer, description, text):
+    assert it.clean_image_answer(answer) == {"description": description, "text": text}
+
+
+@pytest.mark.parametrize("form", [
+    "본문 ==={}=== 뒤", "본문 ==={}===", "- ==={}===", "1. ==={}===", "'==={}==='", "===={}====", "==={}====", "=={}==", "==={}S===", "==={} PART===",
+    "=== ==={}===", "{}", "==={}"])
+def test_a15_lines_that_are_not_markers(form):
+    """표시가 줄의 앞쪽에 없거나 글자가 다르면 표시 줄이 아니다. 그런 줄은 그 부분의 글로 남는다"""
+    line = form.format("TEXT")
+    assert it.clean_image_answer(answer_of(f"설명\n{line}", f"글\n{line}")) == {"description": f"설명\n{line}", "text": f"글\n{line}"}
+    assert it.clean_image_answer(f"{form.format('SUMMARY')}\n설명\n\n{it.TEXT_MARKER}\n글") is None
+
+
+def test_a15_second_summary_marker_is_kept_as_it_is():
+    answer = f"{it.SUMMARY_MARKER}\n설명\n**{it.SUMMARY_MARKER}**\n둘째\n{it.TEXT_MARKER}\n글"
+    assert it.clean_image_answer(answer) == {"description": f"설명\n**{it.SUMMARY_MARKER}**\n둘째", "text": "글"}
+
+
+def test_a16_answer_without_the_text_marker_is_a_description():
+    """잘리지 않았으면 설명을 문장 끝에서 자르지 않는다. 글자 수 상한만 건다"""
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n서버 랙 사진이다. 끝이 없는 문장") == {"description": "서버 랙 사진이다. 끝이 없는 문장", "text": ""}
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. " + "가" * 800) == {"description": "표다.", "text": ""}
+    # 글 표시와 비슷하지 않은 모양(TEXT:)은 가려내지 못하고 설명에 남는다 (알려진 한계)
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다.\nTEXT:\nRevenue") == {"description": "표다.\nTEXT:\nRevenue", "text": ""}
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("line", [
+    "====TEXT====", "- ===TEXT===", "1. ===TEXT===", "==text==", "== Text ==", "===TEXT====", "본문 ===TEXT=== 뒤", "==\u200bTEXT\ufeff=="])
+def test_a16_unrecognized_text_marker_is_not_stored_as_the_description(line, truncated):
+    """나눌 곳을 알아보지 못한 답을 저장하면 옮긴 글까지 설명으로 굳는다"""
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다.\n\n{line}\nRevenue | 57\nEPS", truncated) is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER} 표다. {line} Revenue", truncated) is None                 # 한 줄에 다 쓴 답
+    # 글 표시 줄을 찾은 답에는 걸지 않는다
+    assert it.clean_image_answer(answer_of(f"표다. {line} 뒤", "글\n끝"), truncated)["description"] == f"표다. {line} 뒤"
+
+
+def test_a16_marker_like_letters_are_looked_for_before_cutting():
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. " + "가" * 800 + "\n====TEXT====\nRevenue") is None
+
+
+@pytest.mark.parametrize("line", ["=TEXT=", "==TEXTS==", "== TEXT", "TEXT ==", "==\nTEXT\n=="])
+def test_a16_other_letters_stay_in_the_description(line):
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다.\n{line} 끝") == {"description": f"표다.\n{line} 끝", "text": ""}
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("body", ["", "\n", "\n \n\t", "\nNONE", "\n**NONE**", " NONE"])
+def test_a16_summary_marker_alone_is_not_stored(body, truncated):
+    """형식을 다 쓰지 않은 답은 로고로 볼 근거가 없다. 두 표시 줄이 모두 있으면 빈 항목이다 (test_a13_what_is_left_is_stored)"""
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}{body}", truncated) is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}{body}\n{it.TEXT_MARKER}") == {"description": "", "text": ""}
+
+
+@pytest.mark.parametrize("unit", ["#", "*", "_", "`", " ", "=", "# ", "*_", "= ", "=*", "=="])
+def test_a19_long_decoration_lines_are_plain_text(unit):
+    """긴 꾸밈 줄은 표시 줄도 NONE 도 아니고, 그 부분의 글로 정상 처리된다"""
+    line = (unit * 20_000)[:20_000] + "x"
+    assert it.clean_image_answer(line) is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다.\n{line}\n{it.TEXT_MARKER}\n글") == {"description": "표다.", "text": "글"}
+    assert it.clean_image_answer(answer_of("설명", f"글\n{line}\n끝")) == {"description": "설명", "text": "글"}
+    short = line[-1000:]
+    assert it.clean_image_answer(answer_of("설명", f"글\n{short}\n끝"))["text"] == f"글\n{short}\n끝"
+
+
+@pytest.mark.parametrize("none", ["**NONE**", "`NONE`", "NONE.", "**None.**", "**NONE**.", "__none__", "# NONE", "\u200bNONE", "\ufeff**NONE**"])
+def test_a17_decorated_none(none):
+    """답 전체든 한 부분 전체든 꾸밈에 싸인 NONE 은 NONE 이다"""
+    assert it.clean_image_answer(none) == it.clean_image_answer(none, truncated=True) == {"description": "", "text": ""}
+    assert it.clean_image_answer(answer_of("서버 랙 사진이다.", none)) == {"description": "서버 랙 사진이다.", "text": ""}
+    assert it.clean_image_answer(answer_of(none, "Revenue")) == {"description": "", "text": "Revenue"}
+    assert it.clean_image_answer(answer_of("설명", f"{none}\nRevenue"))["text"] == f"{none}\nRevenue"      # 다른 글이 있으면 그대로
+
+
+@pytest.mark.parametrize("answer", [
+    answer_of("", "가" * 4001), answer_of("NONE", "가" * 4001), answer_of("가" * 801, ""), answer_of("가" * 801, "가" * 4001),
+    f"{it.SUMMARY_MARKER}\n{'가' * 801}"])
+def test_a18_nothing_left_after_the_length_limits_is_not_stored(answer):
+    """잘리지 않은 답도 글자 수 상한 때문에 남는 것이 없으면, 빈 항목(로고)으로 굳지 않게 저장하지 않는다"""
+    assert it.clean_image_answer(answer) is None
+
+
+def test_a18_one_part_left_after_the_length_limits_is_stored():
+    assert it.clean_image_answer(answer_of("가" * 801, "Revenue")) == {"description": "", "text": "Revenue"}
+    assert it.clean_image_answer(answer_of("표다.", "가" * 4001)) == {"description": "표다.", "text": ""}
 
 
 # ============================================================
@@ -857,7 +971,7 @@ def test_r9_stored_empty_items_are_not_read_again():
 
 @pytest.mark.parametrize("answer, kind", [
     (None, it.FAIL_GEMINI), ("I cannot help with this.", it.FAIL_FORMAT), ("  ", it.FAIL_FORMAT),
-    (f"{it.SUMMARY_MARKER}\n설명이다.", it.FAIL_FORMAT), (answer_of(text="같은 줄\n" * 5), it.FAIL_REJECTED)])
+    (answer_of("", "가" * 4001), it.FAIL_FORMAT), (answer_of(text="같은 줄\n" * 20), it.FAIL_REJECTED)])
 def test_r10_unreadable_answers_leave_no_item(caplog, answer, kind):
     model, post = FakeModel({"A": answer}), make_post(1, "AB")
     reader = model.reader()
@@ -871,19 +985,19 @@ def test_r10_unreadable_answers_leave_no_item(caplog, answer, kind):
 def test_r10_truncated_answer_is_cut_per_photo():
     """답이 잘렸는지는 그 사진의 usage 로 안다. 다른 사진에 번지지 않는다"""
     def truncated(name, usage):
-        usage["max_tokens"] += 1
+        usage["cut"] += 1
         return answer_of("설명", "첫 줄\n끊긴 줄")
 
     model, posts = FakeModel({"A": truncated, "B": answer_of("설명", "첫 줄\n둘째 줄")}), [make_post(1, "AB")]
     reader = model.reader()
     assert reader.fill_posts(posts) == 1
     assert posts[0]["image_texts"] == [item("A", "설명", "첫 줄"), item("B", "설명", "첫 줄\n둘째 줄")]
-    assert reader.usage == Counter(calls=2, requests=2, succeeded=2, max_tokens=1)
+    assert reader.usage == Counter(calls=2, requests=2, succeeded=2, cut=1)
 
 
 def test_r10_truncated_answer_with_nothing_left_is_read_again(caplog):
     def cut_early(name, usage):
-        usage["max_tokens"] += 1
+        usage["cut"] += 1
         return f"{it.SUMMARY_MARKER}\n끝나지 않은 문장"
 
     model, post = FakeModel({"A": cut_early}), make_post(1, "A")
@@ -891,7 +1005,7 @@ def test_r10_truncated_answer_with_nothing_left_is_read_again(caplog):
     assert reader.fill_posts([post]) == 0
     assert post == make_post(1, "A")
     assert {name: count for name, count in reader.counts.items() if count} == {it.FAIL_FORMAT: 1}
-    assert reader.usage["max_tokens"] == 1
+    assert reader.usage["cut"] == 1
     assert logs(caplog, "WARNING") == [
         f"[사진 읽기 실패] 형식 어긋남(잘려서 남는 것이 없음): {photo('A')} (https://x.com/user/status/1)"]
     # 다음 배치가 다시 읽는다
@@ -985,7 +1099,7 @@ def test_r14_run_limit_boundary(caplog):
 
 
 FAILURES = {"download": {"downloads": it.ImageDownloadError("timeout")}, "gemini": {"answers": None},
-            "format": {"answers": "Sorry"}, "rejected": {"answers": answer_of(text="x\n" * 5)}}
+            "format": {"answers": "Sorry"}, "rejected": {"answers": answer_of(text="x\n" * 20)}}
 
 
 def make_model(kinds) -> FakeModel:
@@ -1021,6 +1135,43 @@ def test_r15_a_success_in_between_starts_the_count_again(success):
     reader = model.reader(max_workers=1)
     reader.fill_posts(posts_for(len(kinds)))
     assert len(model.downloaded) == len(kinds) and reader.counts[it.DEFER_FAILURES] == 0
+
+
+def model_with_downloads(reasons) -> FakeModel:
+    """사진 순번마다의 내려받기 실패 사유. None 은 읽히는 사진"""
+    return FakeModel(downloads={f"P{index}": it.ImageDownloadError(reason) for index, reason in enumerate(reasons) if reason})
+
+
+@pytest.mark.parametrize("max_workers", [1, 6])
+@pytest.mark.parametrize("reason", ["http_404", "http_410", "too_large", "not_allowed_url"])
+def test_r15_failures_of_the_photo_itself_do_not_stop_the_rest(caplog, reason, max_workers):
+    """앞쪽의 여섯 장이 지워진 사진이어도 뒤의 사진을 모두 읽는다. 집계와 로그에는 그대로 남는다"""
+    model, posts = model_with_downloads([reason] * 6 + [None] * 10), posts_for(16)
+    reader = model.reader(max_workers=max_workers)
+    assert reader.fill_posts(posts) == 10
+    assert [post.get("image_texts") for post in posts] == [None] * 6 + [[read_item(f"P{index}")] for index in range(6, 16)]
+    assert (reader.counts[it.FAIL_DOWNLOAD], reader.counts[it.DEFER_FAILURES]) == (6, 0)
+    assert sorted(logs(caplog, "WARNING")) == [
+        f"[사진 읽기 실패] 내려받기({reason}): {photo(f'P{index}')} (https://x.com/user/status/{index})" for index in range(6)]
+
+
+@pytest.mark.parametrize("reason", ["timeout", "connection", "http_403", "http_429", "http_500", "http_302", "unsupported_type", "empty_body"])
+def test_r15_other_download_failures_still_stop_the_rest(reason):
+    model = model_with_downloads([reason] * 6 + [None] * 4)
+    reader = model.reader(max_workers=1)
+    assert reader.fill_posts(posts_for(10)) == 0
+    assert len(model.downloaded) == 6 and reader.counts[it.DEFER_FAILURES] == 4
+
+
+def test_r15_failures_of_the_photo_itself_do_not_restart_the_count():
+    """세던 수를 늘리지도, 0 으로 되돌리지도 않는다"""
+    model = model_with_downloads(["timeout"] * 5 + ["http_404", "timeout"] + [None] * 3)
+    reader = model.reader(max_workers=1)
+    assert reader.fill_posts(posts_for(10)) == 0
+    assert len(model.downloaded) == 7 and reader.counts[it.DEFER_FAILURES] == 3
+    model = model_with_downloads(["timeout"] * 5 + ["http_404"] * 3 + [None] * 2)
+    reader = model.reader(max_workers=1)
+    assert reader.fill_posts(posts_for(10)) == 2 and reader.counts[it.DEFER_FAILURES] == 0
 
 
 def test_r15_started_photos_are_finished_after_the_stop(log_watch):
@@ -1138,7 +1289,7 @@ def test_r19_summary_counts_every_photo_once(caplog, monkeypatch):
     clock = FakeClock()
 
     def truncated(name, usage):
-        usage.update(requests=2, max_tokens=1)      # 다시 시도한 요청 포함 3회, 잘림
+        usage.update(requests=2, cut=1)      # 다시 시도한 요청 포함 3회, 잘림
         clock.now += 12.34
         return answer_of("설명", "첫 줄\n끊긴 줄")
 
@@ -1148,7 +1299,7 @@ def test_r19_summary_counts_every_photo_once(caplog, monkeypatch):
 
     model = FakeModel(
         {"A": truncated, "B": "NONE", "C": answer_of("설명", ""), "D": answer_of("", "글"), "F": None, "G": "Sorry",
-         "H": answer_of(text="x\n" * 5), "I": last_in_time}, {"E": it.ImageDownloadError("http_403")})
+         "H": answer_of(text="x\n" * 20), "I": last_in_time}, {"E": it.ImageDownloadError("http_403")})
     posts = [make_post(1, "ABCDXY"),                                  # X, Y: 글당 상한
              make_post(2, "EFGH"), make_post(3, "IJ"),                # J: 시간 상한
              make_post(4, "KLM"),                                     # 장수 상한

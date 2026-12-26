@@ -52,6 +52,9 @@ IMAGE_TEXT_MAX_WORKERS = 6                   # 동시에 읽는 사진 수
 IMAGE_TEXT_TIME_BUDGET = 90.0                # 사진 읽기 단계의 시간 상한(초). 지나면 아직 시작하지 않은 사진은 읽지 않는다
 IMAGE_TEXT_MAX_IMAGES_PER_RUN = 150          # 실행 한 번에 읽는 사진 수 (호출이 빨라도 비용이 이 이상 늘지 않게)
 IMAGE_TEXT_MAX_CONSECUTIVE_FAILURES = 6      # 이만큼 잇달아 읽지 못하면 남은 사진을 읽지 않는다 (CDN 차단·모델 장애)
+# 그 사진 한 장만의 문제인 내려받기 실패(ImageDownloadError.reason). 잇단 실패로 세지 않는다. 세면 지워진 사진이 앞쪽에 여섯 장 있을 때
+# 뒤의 사진이 배치마다 밀린다 (읽는 순서가 매번 같다)
+IMAGE_ONLY_DOWNLOAD_FAILURES = ("http_404", "http_410", "too_large", "not_allowed_url")
 
 # 사진 URL 접두어. tweet_scrapper_post.TWEET_IMAGE_URL_PREFIX 와 같은 값이어야 한다
 IMAGE_URL_PREFIX = "https://pbs.twimg.com/media/"
@@ -62,7 +65,9 @@ IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/webp")
 
 IMAGE_TEXT_MAX_CHARS = 4000                  # 옮긴 글(text)의 글자 수 상한
 IMAGE_DESCRIPTION_MAX_CHARS = 800            # 설명(description)의 글자 수 상한
-IMAGE_TEXT_REPEATED_LINES = 5                # 옮긴 글에서 같은 줄이 이만큼 잇달아 나오면 모델이 되풀이한 것으로 보고 답을 버린다
+# 옮긴 글에서 같은 줄이 이만큼 잇달아 나오면 모델이 되풀이한 것으로 보고 답을 버린다. 차트 눈금(0%)이나 표의 빈 행(- | - | -)은
+# 정상인 답에서도 몇 줄씩 이어지므로 넉넉히 둔다
+IMAGE_TEXT_REPEATED_LINES = 20
 
 SUMMARY_MARKER = "===SUMMARY==="             # 답의 설명 부분을 여는 줄
 TEXT_MARKER = "===TEXT==="                   # 답의 옮긴 글 부분을 여는 줄
@@ -181,6 +186,29 @@ def _read_body(raw, deadline: float, clock) -> bytes:
 
 # 답 전체를 싼 코드 블록의 여는 줄 (```, ```text). 여는 줄이 있을 때만 끝의 닫는 표시도 뗀다
 _OPENING_FENCE_PATTERN = re.compile(r"```[^\S\n]*(?:[\w+-]*[^\S\n]*\n)?")
+# 표시 줄과 NONE 의 앞뒤에 모델이 덧붙이는 것: 공백(폭 없는 공백 U+200B 와 BOM U+FEFF 포함)과 마크다운 꾸밈(굵게·기울임 * _, 코드 `, 제목 #)
+_BLANK_CHARS = r"\s\u200b\ufeff"
+_DECORATION_CHARS = r"*_`#"
+
+
+def _marker_line_pattern(marker: str) -> re.Pattern:
+    """
+    줄의 앞쪽이 표시(===이름===)인 줄에 맞는 정규식. 표시와 그것을 싼 꾸밈까지만 맞으므로, 맞은 곳의 뒤가 표시에 붙은 글이다.
+    표시의 앞에는 공백과 꾸밈만 올 수 있고, 대소문자와 === 안쪽의 띄어쓰기는 무시한다. = 이 네 개 이상이면 표시가 아니다.
+    """
+    name = marker.strip("=")
+    return re.compile(rf"[{_BLANK_CHARS}#]*(?P<wrapped>[*_`][{_BLANK_CHARS}{_DECORATION_CHARS}]*)?"
+                      rf"===[{_BLANK_CHARS}]*{name}[{_BLANK_CHARS}]*===(?!=)(?(wrapped)[*_`]*)[{_BLANK_CHARS}]*", re.IGNORECASE)
+
+
+_SUMMARY_LINE_PATTERN = _marker_line_pattern(SUMMARY_MARKER)
+_TEXT_LINE_PATTERN = _marker_line_pattern(TEXT_MARKER)
+# 줄의 어느 자리든 글 표시와 비슷한 글자 (====TEXT====, - ===TEXT===, ==text==). = 이 더 많아도 안쪽의 두 개씩에 맞는다. ={2,} 로 쓰면
+# = 이 길게 이어진 줄에서 찾는 시간이 길이의 제곱으로 는다
+_TEXT_MARKER_LIKE_PATTERN = re.compile(rf"==[{_BLANK_CHARS}]*{TEXT_MARKER.strip('=')}[{_BLANK_CHARS}]*==", re.IGNORECASE)
+_ONLY_DECORATION_PATTERN = re.compile(rf"[{_BLANK_CHARS}{_DECORATION_CHARS}]*")
+# NONE 한 낱말뿐인 글 (대소문자, 앞뒤의 공백·꾸밈, 끝의 마침표는 무시)
+_NONE_PATTERN = re.compile(rf"[{_BLANK_CHARS}{_DECORATION_CHARS}]*{NO_TEXT_ANSWER}[{_BLANK_CHARS}{_DECORATION_CHARS}.]*", re.IGNORECASE)
 # 문장 끝. 소수점(57.0)·주소(x.com)처럼 숫자·영문자가 바로 이어지는 마침표와, 숫자 뒤에서 글이 끝난 마침표(소수점에서 잘린 것)는 아니다
 _SENTENCE_END_PATTERN = re.compile(r"(?<!\d)\.(?![0-9A-Za-z])|(?<=\d)\.(?=[^0-9A-Za-z])|[。\n]")
 
@@ -197,7 +225,10 @@ class _AnswerError(Exception):
 def clean_image_answer(answer: str, truncated: bool = False, terms: tweet_term_fix.TermList = None) -> dict | None:
     """
     모델의 답을 저장할 값으로 나눕니다. 거절·안내 문구처럼 정해진 형식(IMAGE_TEXT_PROMPT)이 아닌 답은 저장하지 않습니다.
-    :param bool truncated: 답이 출력 상한에서 잘렸는지. 잘렸으면 끝의 온전하지 않은 문장·줄을 버리고, 남는 것이 없으면 저장하지 않는다
+    형식이 조금 어긋나도 뜻이 분명하면 받습니다: 표시 줄이 꾸밈에 싸였거나 대소문자·띄어쓰기가 다름, 표시 줄에 글이 붙음, 글 표시 줄이 없음
+    (설명이 비었거나 설명에 글 표시와 비슷한 글자가 남아 있으면 저장하지 않는다).
+    :param bool truncated: 답이 도중에 끊겼는지 (출력 상한, 안전 필터 등). 끊겼으면 끝의 온전하지 않은 문장·줄을 버린다.
+                           이 때문이든 글자 수 상한 때문이든 잘라서 남는 것이 없으면 저장하지 않는다
     :param terms: 주면 설명에 용어 목록 교정을 건다. 옮긴 글은 고치지 않는다
     :return: {"description": 설명, "text": 옮긴 글}. 둘 다 "" 이면 저장할 것이 없는 사진(로고). None 이면 저장하지 않는다
     """
@@ -223,23 +254,28 @@ def _parse_answer(answer: str, truncated: bool, terms) -> tuple:
         return {"description": "", "text": ""}, []
 
     lines = answer.split("\n")
-    if lines[0].strip() != SUMMARY_MARKER:
+    if not _SUMMARY_LINE_PATTERN.match(lines[0]):
         raise _AnswerError(FAIL_FORMAT, "설명 표시 줄로 시작하지 않음")
-    text_markers = [index for index, line in enumerate(lines) if line.strip() == TEXT_MARKER]
-    if len(text_markers) > 1:
-        raise _AnswerError(FAIL_FORMAT, "옮긴 글 표시 줄이 여러 번")
-    if not text_markers and not truncated:
-        raise _AnswerError(FAIL_FORMAT, "옮긴 글 표시 줄이 없음")
-    text_at = text_markers[0] if text_markers else len(lines)
+    # 첫 번째 글 표시 줄에서 나눈다. 뒤에 또 나오면 사진에 찍힌 글일 수 있어 옮긴 글의 한 줄로 둔다. 없으면 설명만 있는 답이다
+    text_at = next((index for index, line in enumerate(lines) if _TEXT_LINE_PATTERN.match(line)), len(lines))
+    has_text_marker = text_at < len(lines)
 
-    description, text = _part_text(lines[1:text_at]), _part_text(lines[text_at + 1:])
-    if len(description) > IMAGE_DESCRIPTION_MAX_CHARS or not text_markers:
+    description = _part_text(_SUMMARY_LINE_PATTERN, lines[:text_at])
+    text = _part_text(_TEXT_LINE_PATTERN, lines[text_at:]) if has_text_marker else ""
+    if not has_text_marker:
+        if any(_TEXT_MARKER_LIKE_PATTERN.search(line) for line in description.split("\n")):
+            # 나눌 곳을 알아보지 못한 답이다. 저장하면 옮긴 글까지 설명으로 굳어 다시 읽지 않는다
+            raise _AnswerError(FAIL_FORMAT, "글 표시 줄을 알아볼 수 없음")
+        if not description:
+            raise _AnswerError(FAIL_FORMAT, "글 표시 줄이 없고 설명도 비어 있음")       # 형식을 다 쓰지 않아 로고로 볼 근거가 없다
+    had_content = bool(description or text)
+    if len(description) > IMAGE_DESCRIPTION_MAX_CHARS or (truncated and not has_text_marker):
         description = _cut_after_sentence(description)
     if _has_repeated_lines(text):
         raise _AnswerError(FAIL_REJECTED, f"같은 줄이 {IMAGE_TEXT_REPEATED_LINES}번 이상 반복")
     if len(text) > IMAGE_TEXT_MAX_CHARS or truncated:
         text = text[:IMAGE_TEXT_MAX_CHARS].rpartition("\n")[0].rstrip()
-    if truncated and not description and not text:
+    if (truncated or had_content) and not description and not text:
         # 빈 항목으로 저장하면 로고와 구별되지 않아 다시 읽지 않는다. 저장하지 않고 다음 배치가 다시 읽게 한다
         raise _AnswerError(FAIL_FORMAT, "잘려서 남는 것이 없음")
 
@@ -250,13 +286,19 @@ def _parse_answer(answer: str, truncated: bool, terms) -> tuple:
 
 
 def _is_none_answer(text: str) -> bool:
-    """앞뒤 공백을 뗀 글이 NONE 한 낱말뿐인지 (대소문자와 끝의 마침표는 무시)"""
-    return text.rstrip(".").rstrip().upper() == NO_TEXT_ANSWER
+    """글이 NONE 한 낱말뿐인지 (_NONE_PATTERN)"""
+    return _NONE_PATTERN.fullmatch(text) is not None
 
 
-def _part_text(lines: list) -> str:
-    """표시 줄 아래 한 부분의 글. NONE 한 낱말뿐이면 비어 있는 것으로 본다"""
-    part = "\n".join(lines).strip()
+def _part_text(marker_pattern: re.Pattern, lines: list) -> str:
+    """
+    표시 줄과 그 아래의 줄들에서 한 부분의 글. 표시 줄에 붙은 글은 첫 줄로 쓰고, NONE 한 낱말뿐이면 비어 있는 것으로 본다
+    :param lines: 첫 줄이 marker_pattern 에 맞는 표시 줄
+    """
+    attached = lines[0][marker_pattern.match(lines[0]).end():]
+    if _ONLY_DECORATION_PATTERN.fullmatch(attached):       # 제목 표시 줄을 닫는 ## 등
+        attached = ""
+    part = "\n".join([attached, *lines[1:]]).strip()
     return "" if _is_none_answer(part) else part
 
 
@@ -336,7 +378,7 @@ def _add_image_texts(posts: list, results: dict) -> int:
 class _Outcome:
     """작업 스레드가 사진 한 장을 읽은 결과"""
     url: str
-    usage: Counter = field(default_factory=Counter)   # read_image 가 더한 사용량 (calls, requests, succeeded, max_tokens)
+    usage: Counter = field(default_factory=Counter)   # read_image 가 더한 사용량 (calls, requests, succeeded, cut)
     downloaded_bytes: int = 0
     texts: dict | None = None        # {"description", "text"}. 읽지 못했으면 None
     fixes: list = field(default_factory=list)         # 설명의 용어를 고친 내역
@@ -355,8 +397,8 @@ class ImageTextReader:
                  max_workers: int = IMAGE_TEXT_MAX_WORKERS, time_budget: float = IMAGE_TEXT_TIME_BUDGET, clock=time.monotonic):
         """
         :param read_image: read_image(image_bytes, mime_type, usage: Counter, client) -> 모델의 답 그대로. 실패면 None.
-                           여러 스레드에서 동시에 불린다. usage 는 사진마다 새 Counter 이고 calls·requests·succeeded·max_tokens 를 더한다.
-                           max_tokens 가 1 이상이면 답이 잘린 것으로 본다
+                           여러 스레드에서 동시에 불린다. usage 는 사진마다 새 Counter 이고 calls·requests·succeeded·cut 을 더한다.
+                           cut 이 1 이상이면 답이 도중에 끊긴 것으로 본다
         :param download: 사진 URL -> DownloadedImage. 실패면 ImageDownloadError
         :param terms: 주면 설명에 용어 목록 교정을 건다
         :param str model_name: 집계 로그에 적는 모델 이름
@@ -451,6 +493,8 @@ class ImageTextReader:
                     results[outcome.url] = outcome.texts
                     failures_in_row = 0
                     continue
+                if outcome.failure == FAIL_DOWNLOAD and outcome.detail in IMAGE_ONLY_DOWNLOAD_FAILURES:
+                    continue       # 세던 수를 늘리지도 0 으로 되돌리지도 않는다
                 failures_in_row += 1
                 if isinstance(outcome.error, GeminiConfigError):
                     config_error = config_error or outcome.error
@@ -475,7 +519,7 @@ class ImageTextReader:
                 outcome.failure = FAIL_GEMINI
                 return outcome
             stage = FAIL_FORMAT
-            outcome.texts, outcome.fixes = _parse_answer(answer, outcome.usage["max_tokens"] > 0, self._terms)
+            outcome.texts, outcome.fixes = _parse_answer(answer, outcome.usage["cut"] > 0, self._terms)
         except ImageDownloadError as e:
             outcome.failure, outcome.detail = FAIL_DOWNLOAD, e.reason
         except _AnswerError as e:
@@ -520,7 +564,7 @@ class ImageTextReader:
             logger.info(f"Tweet 사진 읽기 집계 - {label}: {sum(self.counts[kind] for kind in kinds)}장 "
                         f"({' · '.join(f'{kind} {self.counts[kind]}' for kind in kinds)})")
         logger.info(f"[사진 읽기 사용] {self.model_name} - {self.usage['calls']}건 · 성공 {self.usage['succeeded']}건 "
-                    f"· 잘림 {self.usage['max_tokens']}건 · API 요청 {self.usage['requests']}회 "
+                    f"· 잘림 {self.usage['cut']}건 · API 요청 {self.usage['requests']}회 "
                     f"· 내려받기 {self.downloaded_bytes / (1024 * 1024):.1f}MB "
                     f"· 걸린 시간 {self.elapsed_seconds:.1f}초 (동시 {self.max_workers}장)")
 
