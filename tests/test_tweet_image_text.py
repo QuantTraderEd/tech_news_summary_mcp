@@ -104,6 +104,16 @@ def test_prompt_asks_for_the_format_the_parser_reads():
     assert it.IMAGE_TEXT_PROMPT == it.IMAGE_TEXT_PROMPT.strip()
 
 
+def test_prompt_asks_for_korean_summary_with_original_names_in_parentheses():
+    """일본어·중국어 사진의 설명에 원문 낱말이 남지 않게 한 규칙. 옛 이름 규칙(사진에 적힌 글자 그대로)은 없어야 한다"""
+    for phrase in ("Write the summary in Korean, whatever language the image is in.",
+                   "followed once by the printed form in parentheses",
+                   "do not convert a value into another unit"):
+        assert phrase in it.IMAGE_TEXT_PROMPT
+    for phrase in ("in the same letters as in the image", "do not spell a name in Hangul"):
+        assert phrase not in it.IMAGE_TEXT_PROMPT
+
+
 # ============================================================
 # 내려받기 (D)
 # ============================================================

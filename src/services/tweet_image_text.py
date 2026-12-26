@@ -74,6 +74,8 @@ TEXT_MARKER = "===TEXT==="                   # 답의 옮긴 글 부분을 여�
 NO_TEXT_ANSWER = "NONE"                      # 저장할 것이 없는 사진(로고·워터마크뿐)의 답
 
 # 유료 시험(2026-12-25)에서 다듬은 문안이다. 답의 형식(표시 줄 두 개, NONE)은 _parse_answer 와 맞아야 한다
+# 2026-12-26 실제 경로 확인에서 일본어·중국어 사진의 설명에 원문 낱말이 남아, 설명은 항상 한국어로 쓰고 일본어·중국어로 적힌 이름은
+# 한국어 이름 뒤 괄호 안에 원문을 한 번 적게 고쳤다
 IMAGE_TEXT_PROMPT = """Read this image and answer in two parts, each introduced by its marker line, in this order:
 
 ===SUMMARY===
@@ -81,7 +83,9 @@ IMAGE_TEXT_PROMPT = """Read this image and answer in two parts, each introduced 
 
 SUMMARY part: 2 to 3 sentences in Korean that say what kind of image this is (table, chart, screenshot, slide, document, photo) and what it shows: the subject, what is measured or compared, and the main point or trend. For a plain photograph, one sentence is enough.
 - Use only what is visible in the image. Do not add background knowledge or guesses.
-- Copy numbers, units, and names (companies, products, models, people, tickers) exactly as printed, in the same letters as in the image (keep ラピダス, NVIDIA, 汉威科技 as they are). Do not convert units, and do not spell a name in Hangul unless it is printed in Hangul.
+- Write the summary in Korean, whatever language the image is in. Put headings, labels, categories, units, and dates printed in Japanese or Chinese into Korean (製造プロセス → 제조 공정, 兆米ドル → 조 달러, 2027年後半 → 2027년 하반기). Terms and abbreviations printed in English may stay in English.
+- Copy numbers exactly as printed, and do not convert a value into another unit.
+- Names (companies, products, models, people, tickers): keep a name printed in Latin letters or in Hangul exactly as printed (NVIDIA, TSMC). For a name printed in Japanese or Chinese, write its usual Korean name followed once by the printed form in parentheses, as in 엔비디아(エヌビディア), 라피더스(ラピダス), 화웨이(华为). If you do not know a usual Korean name for it, write only the printed form.
 - Do not estimate values that are not printed as numbers; describe the direction or ranking in words instead.
 - Do not name a person unless the name is printed in the image.
 
