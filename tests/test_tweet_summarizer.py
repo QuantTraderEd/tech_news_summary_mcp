@@ -5892,3 +5892,93 @@ def test_s13_summary_is_logged_without_photos(photo_env):
 
     assert env.logs(PHOTO_SUMMARY)[0] == ("INFO", f"{PHOTO_SUMMARY}사진 있는 글: 0건 (읽을 사진이 없던 글 0건)")
     assert len(env.logs(PHOTO_SUMMARY)) == 4 and len(env.logs(PHOTO_USAGE)) == 1
+
+
+# --- 독립 검증(단계 4)에서 더한 테스트. 이름의 v52_N 은 개발 계획서(F2-3) 5.2 의 항목 번호 ---
+
+@pytest.mark.parametrize("broken", [
+    None, "예전 글", 7, {}, {"url": _photo("A"), "text": "글"}, [None], ["예전 글"], [["url"]], [{"url": _photo("A"), "text": "예전 형식"}],
+    [{"url": _photo("A"), "description": None, "text": None}], [{"url": None, "description": "", "text": ""}],
+], ids=["null", "string", "number", "dict", "item_not_in_list", "list_of_null", "list_of_string", "list_of_list", "old_format", "null_parts",
+        "null_url"])
+def test_v52_1_broken_stored_image_texts_do_not_stop_the_batch(photo_env, broken):
+    """5.2-1: 누적 파일의 image_texts 형식이 달라도 배치가 끝까지 돈다. 이번에 처리한 글은 새로 읽고, 처리하지 않은 글의 값은 건드리지 않는다."""
+    env = photo_env
+    untouched = _make_post("8", "이번에 처리하지 않은 글", image_urls=[_photo("Old")], image_texts=broken)
+    env.gcs.put(BASE_YMD, AGG_FILE, [_photo_post("1", GOLD, "AB", **{T: "저장된 번역"}, image_texts=broken), untouched])
+    env.write_user("u1", _photo_post("1", GOLD, "AB"))
+
+    env.main("u1")
+
+    assert env.agg() == [_photo_post("1", GOLD, "AB", **{T: "저장된 번역"}, image_texts=[_item("A"), _item("B")]), untouched]
+    assert env.names("사진") == ["A", "B"] and env.names("요약") == []
+
+
+def test_v52_2_repost_in_the_same_run_is_read_once(photo_env):
+    """5.2-2: 같은 url 의 글이 두 계정에 나오면(원문이 달라도) 사진은 한 번만 읽고 두 글 모두에 항목이 붙는다. 누적 파일에는 한 번 들어간다."""
+    env = photo_env
+    env.write_user("u1", _photo_post("1", GOLD, "AB"), _photo_post("2", "", "C"))
+    env.write_user("u2", _photo_post("1", GOLD + " (edited)", "AB"), _photo_post("2", "", "C"))
+
+    posts = env.main("u1", "u2")
+
+    assert env.names("내려받기") == env.names("사진") == ["A", "B", "C"]
+    assert [post["image_texts"] for post in posts] == [[_item("A"), _item("B")], [_item("C")]] * 2
+    assert [post["id"] for post in env.agg()] == ["1", "2"] and all("image_texts" in post for post in env.agg())
+
+
+def test_v52_5_conflict_with_a_run_that_saved_the_same_post(photo_env):
+    """
+    5.2-5: 충돌한 실행이 같은 글을 사진 글 없이 저장했어도 다시 합친 파일에는 이번 실행의 사진 글이 남는다.
+    두 번 잇달아 충돌해도 같고, 다른 실행의 새 글도 남으며 [중복] 표시는 어느 저장분에도 없다.
+    """
+    env = photo_env
+    expected = _two_photo_users(env)
+    env.gcs.put(PREV_YMD, AGG_FILE, [_make_post(tag, "예전 원문") for tag in "123"])
+    other = _photo_post("9", "another run", "Z", **{T: "다른 실행의 글"}, image_texts=[_item("Z")])
+    for n in (3, 4):
+        env.gcs.before_save[n] = lambda n=n: env.gcs.put(BASE_YMD, AGG_FILE, [{**expected[0], T: f"다른 실행의 번역 {n}"}, other])
+
+    posts = env.main("u1", "u2")
+
+    expected[0]["image_texts"], expected[2]["image_texts"] = [_item("A"), _item("B")], [_item("C")]
+    assert [saved for _, saved in env.gcs.saves[2:]] == [None, None, env.gcs.generation(BASE_YMD, AGG_FILE)]
+    assert env.agg() == [*expected, other]
+    assert all("[중복]" not in content.decode() for content in env.saved) and posts[0][T].startswith("[중복]")
+    assert env.names("사진") == ["A", "B", "C"]             # 다시 합칠 때 사진을 다시 읽지 않는다
+
+
+@pytest.mark.parametrize("photos", [False, True], ids=["no_photo", "photo"])
+def test_on_and_off_make_the_same_summaries(photo_env, monkeypatch, photos):
+    """켜고 끈 실행의 번역·요약 요청(프롬프트·모델·설정)과 사용자별 저장분이 바이트까지 같다. 사진 있는 글이 없으면 저장 횟수도 같다."""
+    env, seen = photo_env, []
+    env.write_user("u1", _make_post("1", GOLD, image_urls=[_photo("A")] if photos else []), _make_post("2", KO_LONG))
+    env.write_user("u2", _make_post("3", GTE))
+    for value in ("off", "on"):
+        monkeypatch.setenv("TWEET_IMAGE_TEXT", value)
+        env.gcs.store.clear()
+        env.saved.clear()
+        env.gemini.requests.clear()
+        posts = env.main("u1", "u2")
+        requests = [(request["model"], request["prompt"], repr(request["config"])) for request in env.gemini.requests]
+        seen.append((requests, list(env.saved), posts))
+
+    (off_requests, off_saved, off_posts), (on_requests, on_saved, on_posts) = seen
+    # 요청 설정의 시간 한도는 가짜 시계라 같다
+    assert on_requests == off_requests and len(off_requests) == 6
+    assert len(off_saved) == 2 and on_saved[:2] == off_saved and len(on_saved) == (3 if photos else 2)
+    assert _without_image_texts(on_posts) == off_posts
+
+
+def test_photo_stage_with_model_outage_leaves_saved_files_as_they_were(photo_env):
+    """모델 장애(시간 초과)로 사진 단계가 전부 실패해도 저장분·메일용 파일은 끈 실행과 같고, 요청은 동시 수를 넘지 않는다."""
+    env = photo_env
+    names = [f"P{n}" for n in range(24)]
+    env.gemini.photos = {name: httpx2.ReadTimeout("timed out") for name in names}
+    posts = [_photo_post(str(n), "", names[n * 4:n * 4 + 4]) for n in range(6)]
+    env.write_user("u1", *posts)
+
+    assert env.main("u1") == env.agg() == posts
+    assert env.gcs.saves == [(0, 1)]
+    assert 1 <= len(env.names("사진")) <= 6                     # 쿨다운이 걸린 뒤에는 요청을 보내지 않는다
+    assert tweet_summarizer._gemini_blocked_until == 0.0

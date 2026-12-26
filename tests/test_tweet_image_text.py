@@ -1252,3 +1252,195 @@ def test_r20_reader_works_without_the_term_list(reader_env, caplog, monkeypatch,
     post = make_post(1, "A")
     reader.fill_posts([post])
     assert post["image_texts"] == [item("A", "라피다스(ラピダス)다.", "ラピダス")]
+
+
+# ============================================================
+# 독립 검증(단계 4)에서 더한 테스트 — 이름의 v52_N 은 개발 계획서(F2-3) 5.2 의 항목 번호
+# ============================================================
+
+def run_with_limit(function):
+    """function 을 다른 스레드에서 돌린다. 교착이면 pytest 가 멈추는 대신 실패한다. :return: (스레드, 결과 dict)"""
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = function()
+        except BaseException as e:
+            outcome["error"] = e
+
+    thread = threading.Thread(target=run, name="caller", daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def finished(thread, outcome) -> dict:
+    thread.join(WAIT_LIMIT)
+    assert not thread.is_alive(), "fill_posts 가 돌아오지 않는다"
+    return outcome
+
+
+def test_v52_3_html_page_with_status_200_is_not_sent_to_the_model(caplog):
+    """차단 안내 화면(200, text/html)은 실제 download_image 에서 걸러지고 모델에 보내지 않는다. 그 글에는 키가 없다"""
+    pages = {photo("A"): FakeResponse(content_type="text/html; charset=utf-8", chunks=[b"<html>blocked</html>"]), photo("B"): FakeResponse()}
+    sent = []
+    reader = it.ImageTextReader(lambda data, *rest: sent.append(data) or answer_of(), max_workers=1,
+                                download=lambda url: it.download_image(url, get=lambda url, **options: pages[url]))
+    posts = [make_post(1, "A"), make_post(2, "B")]
+    assert reader.fill_posts(posts) == 1
+    assert sent == [b"abc"] and posts == [make_post(1, "A"), make_post(2, "B", image_texts=[item("B")])]
+    assert logs(caplog, "WARNING") == [f"[사진 읽기 실패] 내려받기(unsupported_type): {photo('A')} (https://x.com/user/status/1)"]
+
+
+def test_v52_4_fill_posts_waits_for_the_slow_photo(log_watch):
+    """작업 하나가 오래 걸리면 나머지가 모두 끝난 뒤에도 돌아오지 않고, 글도 그때까지 바뀌지 않는다"""
+    release = threading.Event()
+
+    def slow(name, usage):
+        assert release.wait(WAIT_LIMIT)
+        return answer_of(f"{name} 설명", f"{name} 글")
+
+    names = [f"P{index}" for index in range(10)]
+    posts, model = [make_post(index, [name]) for index, name in enumerate(names)], FakeModel({"P0": slow})
+    before = copy.deepcopy(posts)
+    thread, outcome = run_with_limit(lambda: model.reader(max_workers=3).fill_posts(posts))
+    for name in names[1:]:
+        log_watch.wait_for(photo(name))        # 나머지 아홉 장의 결과는 부른 스레드가 이미 받았다
+    assert thread.is_alive() and posts == before
+    release.set()
+    assert finished(thread, outcome) == {"value": 10}
+    assert [post["image_texts"] for post in posts] == [[read_item(name)] for name in names]
+
+
+def test_v52_4_worst_case_time_is_within_150_seconds():
+    """상한 직전에 시작한 사진이 내려받기 15초와 모델 호출 45초를 다 써도 150초 안에 돌아온다"""
+    clock = FakeClock()
+
+    def spend(seconds):
+        clock.now += seconds
+
+    def slow_get(url, **options):
+        spend(5)                                                     # 연결 5초, 그 뒤 1초에 한 바이트씩 오다가 9초째에 끝난다
+        return FakeResponse(chunks=[b"x"] * 8, on_read=lambda: spend(1))
+
+    def read_image(data, mime_type, usage, client):
+        spend(89.9 if data == b"first" else 45)
+        return answer_of()
+
+    def download(url):
+        return it.DownloadedImage(b"first", "image/jpeg") if url == photo("A") else it.download_image(url, get=slow_get, clock=clock)
+
+    post = make_post(1, "ABC")
+    reader = it.ImageTextReader(read_image, download=download, max_workers=1, clock=clock)
+    assert reader.fill_posts([post]) == 1
+    assert [entry["url"] for entry in post["image_texts"]] == [photo("A"), photo("B")]
+    assert reader.counts[it.DEFER_TIME] == 1
+    assert reader.elapsed_seconds == pytest.approx(89.9 + 5 + 9 + 45) and reader.elapsed_seconds <= 150
+
+
+def test_threads_never_touch_posts_or_counts():
+    """집계(counts·usage)와 글은 fill_posts 를 부른 스레드만 고친다"""
+    writers = set()
+
+    class WatchedCounter(Counter):
+        def __setitem__(self, key, value):
+            writers.add(threading.current_thread().name)
+            super().__setitem__(key, value)
+
+    model = FakeModel({"B": None, "D": "Sorry"}, {"C": it.ImageDownloadError("timeout")})
+    reader = model.reader(max_workers=3)
+    reader.counts, reader.usage = WatchedCounter(), WatchedCounter()
+    thread, outcome = run_with_limit(lambda: reader.fill_posts([make_post(1, "ABCD"), make_post(2, "EF")]))
+    assert finished(thread, outcome) == {"value": 2}
+    assert writers == {"caller"}
+    assert {kind: count for kind, count in reader.counts.items() if count} == {
+        it.READ_BOTH: 3, it.FAIL_GEMINI: 1, it.FAIL_FORMAT: 1, it.FAIL_DOWNLOAD: 1}
+
+
+def test_every_photo_is_counted_exactly_once_under_load(monkeypatch):
+    """성공·실패 다섯 가지가 섞인 150장을 여섯 스레드로 읽어도 빠지거나 두 번 센 사진, 뒤바뀐 답이 없다"""
+    monkeypatch.setattr(it, "IMAGE_TEXT_MAX_CONSECUTIVE_FAILURES", 1000)       # 끝나는 순서에 따라 멈추지 않게
+    kinds = ["ok", "download", "none", "gemini", "ok", "format", "rejected"]
+    kinds = [kinds[index % 7] for index in range(150)]
+    model = make_model(kinds)
+    posts = [make_post(number, [f"P{index}" for index in range(number * 3, number * 3 + 3)]) for number in range(50)]
+    reader = model.reader()
+    thread, outcome = run_with_limit(lambda: reader.fill_posts(posts))
+    changed = finished(thread, outcome)["value"]
+    expected = [[read_item(f"P{index}") if kinds[index] == "ok" else item(f"P{index}", "", "")
+                 for index in range(number * 3, number * 3 + 3) if kinds[index] in ("ok", "none")] for number in range(50)]
+    assert [post.get("image_texts", []) for post in posts] == expected and changed == sum(bool(items) for items in expected)
+    assert sorted(model.downloaded) == sorted(f"P{index}" for index in range(150))
+    assert {kind: count for kind, count in reader.counts.items() if count} == {
+        it.READ_BOTH: kinds.count("ok"), it.READ_NOTHING: kinds.count("none"), it.FAIL_DOWNLOAD: kinds.count("download"),
+        it.FAIL_GEMINI: kinds.count("gemini"), it.FAIL_FORMAT: kinds.count("format"), it.FAIL_REJECTED: kinds.count("rejected")}
+
+
+@pytest.mark.parametrize("order", ["config_first", "unexpected_first"])
+def test_config_error_with_other_errors_does_not_hang(log_watch, order):
+    """설정 오류가 여러 장에서 나고 다른 예외가 섞여도 멈추지 않고, 먼저 끝난 설정 오류가 올라온다"""
+    first, second = GeminiConfigError("첫째"), GeminiConfigError("둘째")
+    errors = {"config_first": [first, second, KeyError("x")], "unexpected_first": [KeyError("x"), first, second]}[order]
+    started = threading.Barrier(3, timeout=WAIT_LIMIT)
+
+    def fail_after(previous, error):
+        def answer(name, usage):
+            started.wait()                              # 세 장이 모두 시작한 뒤에 A, B, C 차례로 실패한다
+            if previous:
+                log_watch.wait_for(photo(previous))
+            return error
+        return answer
+
+    def after_all_failures(name, usage):                # D 가 먼저 끝나면 E 도 시작하므로 붙잡아 둔다
+        log_watch.wait_for(photo("C"))
+        return answer_of()
+
+    model = FakeModel({name: fail_after(previous, error) for name, previous, error in zip("ABC", [None, "A", "B"], errors)})
+    model.answers["D"] = after_all_failures
+    reader = model.reader(max_workers=3)
+    outcome = finished(*run_with_limit(lambda: reader.fill_posts([make_post(1, "ABC"), make_post(2, "DE")])))
+    assert outcome == {"error": first}
+    started_after_unexpected = ["D"] if order == "unexpected_first" else []       # 설정 오류가 나기 전에 난 자리에는 다음 사진이 들어간다
+    assert sorted(model.downloaded) == ["A", "B", "C", *started_after_unexpected]
+    assert reader.counts[it.FAIL_GEMINI] == 3 and reader.counts[it.DEFER_FAILURES] == 2 - len(started_after_unexpected)
+
+
+def test_failure_to_start_a_thread_does_not_hang(monkeypatch):
+    """스레드를 더 만들 수 없는 장비에서도 멈추지 않고 예외로 끝난다 (main 이 받아 ERROR 를 남기고 계속한다)"""
+    real_start, started, release = threading.Thread.start, [], threading.Event()
+
+    def start(thread):
+        if thread.name.startswith("tweet_image_text"):
+            if started:
+                release.set()
+                raise RuntimeError("can't start new thread")
+            started.append(thread.name)
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+
+    def held(name, usage):
+        assert release.wait(WAIT_LIMIT)       # 첫 스레드가 쉬고 있으면 둘째 스레드를 만들지 않으므로 붙잡아 둔다
+        return answer_of()
+
+    posts = [make_post(1, "AB")]
+    thread, outcome = run_with_limit(lambda: FakeModel({"A": held}).reader().fill_posts(posts))
+    assert isinstance(finished(thread, outcome).get("error"), RuntimeError)
+    assert posts == [make_post(1, "AB")]
+
+
+def test_stored_shapes_seen_in_production_twenty_photos_and_jpg_urls():
+    """운영 저장분에 있는 모양: 한 글에 사진 20장, 확장자 꼴 URL. 앞의 4장만 읽고 이튿날 다시 나온 글은 읽지 않는다"""
+    urls = [f"https://pbs.twimg.com/media/G{index}.jpg?name=large" if index % 2 else photo(f"G{index}") for index in range(20)]
+    first_day = {"url": "https://x.com/u/status/1", "text": "원문", "image_urls": list(urls), "translated_text": "번역"}
+    model = FakeModel()
+    reader = model.reader()
+    assert reader.fill_posts([first_day]) == 1
+    assert [entry["url"] for entry in first_day["image_texts"]] == urls[:4]
+    assert (len(model.read), reader.counts[it.DEFER_POST]) == (4, 16)
+
+    next_day = {"url": "https://x.com/u/status/1", "text": "고친 원문", "image_urls": list(urls)}
+    it.carry_over_image_texts(next_day, json.loads(json.dumps(first_day)))
+    assert next_day["image_texts"] == first_day["image_texts"]
+    reader = model.reader()
+    assert reader.fill_posts([next_day]) == 0 and len(model.read) == 4
+    assert (reader.post_count, reader.settled_post_count) == (1, 1)
