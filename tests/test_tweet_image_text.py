@@ -1733,3 +1733,28 @@ def test_only_two_shapes_become_an_empty_item(truncated):
                     assert it.clean_image_answer(f"{summary}{first}\n{text}{second}", truncated) == (None if truncated else empty)
     assert it.clean_image_answer("**NONE**", truncated) == empty
     assert it.clean_image_answer("NONE NONE", truncated) is None
+
+
+# --- 보완분(4278ece)의 재검증에서 더한 테스트 ---
+
+LOOKALIKE_LINES = [
+    ": 57", "：57", ":", "=== RESULTS ===", "===END===", "====TEXT====", "==TEXT==", "=== SUMMARY ===", "- ===TEXT===", "본문 ===TEXT===", "=== TEXT", "TEXT:",
+    "TEXT part:", "** bold **", "# 제목", "| a | b |", "a\u200bb", "", " ", "\u200b", "NONE | 3", "$57.0B", "===", "```", "> quote", "*"]
+
+
+@pytest.mark.parametrize("summary_line, text_line", [
+    (it.SUMMARY_MARKER, it.TEXT_MARKER), (f"**{it.SUMMARY_MARKER}:**", f"## {it.TEXT_MARKER}："), ("=== Summary ===:", "**=== text ===**")])
+def test_answers_with_both_markers_keep_every_character(summary_line, text_line):
+    """두 표시 줄이 있는 답은 여러 줄인 설명, 표시와 비슷한 줄, 쌍점으로 시작하는 줄이 있어도 버리거나 바꾸지 않는다"""
+    choose = random.Random(3)
+    outer = " \n\u200b"        # 이 줄들의 앞뒤에 올 수 있는 공백
+    for _ in range(500):
+        description = ["표다."] + [choose.choice(LOOKALIKE_LINES) for _ in range(choose.randint(0, 3))]
+        text = [choose.choice(LOOKALIKE_LINES) for _ in range(choose.randint(0, 8))] + ["끝"]
+        answer = "\n".join([summary_line, *description, "", text_line, *text])
+        assert it.clean_image_answer(answer) == {"description": "\n".join(description).strip(outer), "text": "\n".join(text).strip(outer)}, answer
+
+
+def test_only_one_colon_after_the_closing_decoration_belongs_to_the_marker():
+    """닫는 꾸밈 뒤의 쌍점은 하나만 표시 줄의 것이고, 둘째부터는 답의 글자다"""
+    assert it.clean_image_answer("**===SUMMARY===**:: 표다.\n**===TEXT===**:: Revenue") == {"description": ": 표다.", "text": ": Revenue"}
