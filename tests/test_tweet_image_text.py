@@ -453,15 +453,21 @@ def test_a5_truncated_text_with_one_line_is_empty(tail):
     ("첫 문장이다. 둘째 문장이다. 셋째 문", "첫 문장이다. 둘째 문장이다."),
     ("첫 문장이다.", "첫 문장이다."),
     ("これは表です。数値は", "これは表です。"),
-    ("첫 줄\n둘째 줄", "첫 줄"),
     ("표다. 매출은 $57.0B 이고", "표다."),            # 소수점은 문장 끝이 아니다
     ("표다. 매출은 $57.", "표다."),                   # 소수점에서 잘린 것일 수 있다
     ("표다. x.com 의", "표다."),
-    ("매출은 57. 그리고", "매출은 57."),
-    ("표다.\n\n===TE", "표다.")])                     # 표시 줄의 가운데에서 잘림
+    ("매출은 57. 그리고", "매출은 57.")])
 def test_a5_answer_cut_in_the_description(body, expected):
     answer = f"{it.SUMMARY_MARKER}\n{body}"
     assert it.clean_image_answer(answer, truncated=True) == {"description": expected, "text": ""}
+
+
+@pytest.mark.parametrize("body", ["첫 줄\n둘째 줄", "표다.\n둘째 문장이다. 셋째 문", "표다.\n\n===TE"])      # 마지막은 표시 줄의 가운데에서 잘림
+def test_a5_answer_cut_in_a_description_of_several_lines_is_not_stored(body):
+    """글 표시 줄을 다르게 적은 답과 구별되지 않는다. 글 표시 줄이 있으면 여러 줄인 설명도 상한 안의 마지막 문장·줄까지 남긴다"""
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{body}", truncated=True) is None
+    assert it.clean_image_answer(answer_of(body, "A | 1\nB"), truncated=True) == {"description": body, "text": "A | 1"}
+    assert it.clean_image_answer(answer_of("첫 줄\n" + "가" * 800)) == {"description": "첫 줄", "text": "글"}
 
 
 def test_a6_long_text_is_cut_at_a_line_end():
@@ -629,8 +635,34 @@ def test_a16_answer_without_the_text_marker_is_a_description():
     """잘리지 않았으면 설명을 문장 끝에서 자르지 않는다. 글자 수 상한만 건다"""
     assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n서버 랙 사진이다. 끝이 없는 문장") == {"description": "서버 랙 사진이다. 끝이 없는 문장", "text": ""}
     assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. " + "가" * 800) == {"description": "표다.", "text": ""}
-    # 글 표시와 비슷하지 않은 모양(TEXT:)은 가려내지 못하고 설명에 남는다 (알려진 한계)
-    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다.\nTEXT:\nRevenue") == {"description": "표다.\nTEXT:\nRevenue", "text": ""}
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("answer", [
+    f"{it.SUMMARY_MARKER}\n서버 랙 사진이다.", f"{it.SUMMARY_MARKER}\n\n 서버 랙 사진이다. \n\n", f"**{it.SUMMARY_MARKER}** 서버 랙 사진이다.\n",
+    f"{it.SUMMARY_MARKER}\n\u200b\n서버 랙 사진이다.\n\ufeff"])
+def test_a16_one_line_description_without_the_text_marker_is_stored(answer, truncated):
+    """일반 사진에서 모델이 글 표시 줄을 빠뜨린 답"""
+    assert it.clean_image_answer(answer, truncated) == {"description": "서버 랙 사진이다.", "text": ""}
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("marker", [
+    "===TEXT", "TEXT===", "TEXT:", "TEXT part:", "===TEXT PART===", "===TEXT:===", "## TEXT", "**TEXT**", "===TRANSCRIPTION===", "===텍스트===", ""])
+def test_a16_text_under_an_unknown_marker_is_not_swallowed_by_the_description(marker, truncated):
+    """글 표시 줄을 다르게 적거나 빠뜨린 답은 저장하지 않는다. 저장하면 옮긴 글까지 설명으로 굳는다"""
+    description, text = "막대 차트다. 매출이 늘었다.", "Revenue | $57.0B\nEPS | $1.30"
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{description}\n\n{marker}\n{text}", truncated) is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER} {description}\n{marker} Revenue", truncated) is None
+    # 여러 줄인 설명은 글 표시 줄이 있을 때만 받는다
+    assert it.clean_image_answer(answer_of(f"{description}\n{marker}끝", text + "\n끝"))["description"] == f"{description}\n{marker}끝"
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("line", ["**", "`", "# *", "\u200b", "\u200b**\ufeff", it.SUMMARY_MARKER, f"**{it.SUMMARY_MARKER}**", f"{it.SUMMARY_MARKER} 표다."])
+def test_a16_line_that_is_not_a_sentence_is_not_stored_as_the_description(line, truncated):
+    """글 표시 줄이 없고 설명이 꾸밈뿐이거나 설명 표시 줄을 또 적은 답"""
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{line}", truncated) is None
 
 
 @pytest.mark.parametrize("truncated", [False, True])
@@ -645,12 +677,13 @@ def test_a16_unrecognized_text_marker_is_not_stored_as_the_description(line, tru
 
 
 def test_a16_marker_like_letters_are_looked_for_before_cutting():
-    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. " + "가" * 800 + "\n====TEXT====\nRevenue") is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. " + "가" * 800 + " ====TEXT==== Revenue") is None
 
 
-@pytest.mark.parametrize("line", ["=TEXT=", "==TEXTS==", "== TEXT", "TEXT ==", "==\nTEXT\n=="])
-def test_a16_other_letters_stay_in_the_description(line):
-    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다.\n{line} 끝") == {"description": f"표다.\n{line} 끝", "text": ""}
+@pytest.mark.parametrize("letters", ["=TEXT=", "==TEXTS==", "== TEXT", "TEXT ==", "TEXT:"])
+def test_a16_other_letters_stay_in_the_description(letters):
+    """한 줄인 설명 안의 비슷한 글자는 가려내지 않는다"""
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n표다. {letters} 끝") == {"description": f"표다. {letters} 끝", "text": ""}
 
 
 @pytest.mark.parametrize("truncated", [False, True])
@@ -661,7 +694,7 @@ def test_a16_summary_marker_alone_is_not_stored(body, truncated):
     assert it.clean_image_answer(f"{it.SUMMARY_MARKER}{body}\n{it.TEXT_MARKER}") == {"description": "", "text": ""}
 
 
-@pytest.mark.parametrize("unit", ["#", "*", "_", "`", " ", "=", "# ", "*_", "= ", "=*", "=="])
+@pytest.mark.parametrize("unit", ["#", "*", "_", "`", " ", "=", "\u200b", ":", "# ", "*_", "= ", "=*", "=="])
 def test_a19_long_decoration_lines_are_plain_text(unit):
     """긴 꾸밈 줄은 표시 줄도 NONE 도 아니고, 그 부분의 글로 정상 처리된다"""
     line = (unit * 20_000)[:20_000] + "x"
@@ -678,7 +711,8 @@ def test_a17_decorated_none(none):
     assert it.clean_image_answer(none) == it.clean_image_answer(none, truncated=True) == {"description": "", "text": ""}
     assert it.clean_image_answer(answer_of("서버 랙 사진이다.", none)) == {"description": "서버 랙 사진이다.", "text": ""}
     assert it.clean_image_answer(answer_of(none, "Revenue")) == {"description": "", "text": "Revenue"}
-    assert it.clean_image_answer(answer_of("설명", f"{none}\nRevenue"))["text"] == f"{none}\nRevenue"      # 다른 글이 있으면 그대로
+    text = f"Discount\n{none}\nRevenue"
+    assert it.clean_image_answer(answer_of("설명", text))["text"] == text      # 다른 글이 있으면 그대로
 
 
 @pytest.mark.parametrize("answer", [
@@ -692,6 +726,56 @@ def test_a18_nothing_left_after_the_length_limits_is_not_stored(answer):
 def test_a18_one_part_left_after_the_length_limits_is_stored():
     assert it.clean_image_answer(answer_of("가" * 801, "Revenue")) == {"description": "", "text": "Revenue"}
     assert it.clean_image_answer(answer_of("표다.", "가" * 4001)) == {"description": "표다.", "text": ""}
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("again", [answer_of("설명", "글\n끝"), f"**===Summary===** 설명\n## {it.TEXT_MARKER}: 글\n끝"])
+def test_a20_repeated_answer_is_not_stored(again, truncated):
+    """옮긴 글 안에 설명 표시 줄과 그 뒤의 글 표시 줄이 또 있으면 답을 되풀이한 것이다"""
+    assert it.clean_image_answer(f"{answer_of()}\n{again}", truncated) is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{it.TEXT_MARKER}\n\n{again}", truncated) is None      # 빈 표시 줄 두 개 뒤에 진짜 답
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n설명\n{it.TEXT_MARKER} {again}", truncated) is None    # 표시 줄에 붙은 줄부터 본다
+
+
+@pytest.mark.parametrize("text", [
+    "## ===SUMMARY===\n본문", "=== TEXT ===\nline 1", "=== TEXT ===\n로그\n=== SUMMARY ===\n3 passed", "=== SUMMARY ===\n본문 === TEXT === 뒤"])
+def test_a20_markers_printed_in_the_photo_are_kept(text):
+    """둘 중 하나만 있거나 순서가 반대면 사진에 찍힌 글일 수 있다"""
+    assert it.clean_image_answer(answer_of("터미널 화면이다.", text)) == {"description": "터미널 화면이다.", "text": text}
+
+
+@pytest.mark.parametrize("summary_line, text_line", [
+    (f"{it.SUMMARY_MARKER}: 표다.", f"{it.TEXT_MARKER}: Revenue"), (f"{it.SUMMARY_MARKER}:표다.", f"{it.TEXT_MARKER}：Revenue"),
+    (f"{it.SUMMARY_MARKER}:\n표다.", f"{it.TEXT_MARKER}：\nRevenue"), (f"**{it.SUMMARY_MARKER}:** 표다.", f"**{it.TEXT_MARKER}**: Revenue"),
+    (f"**{it.SUMMARY_MARKER}：**\n표다.", f"## `{it.TEXT_MARKER}`：\nRevenue"), (f"## {it.SUMMARY_MARKER}: ##\n표다.", f"=== text ===:\u200b\nRevenue")])
+def test_a21_colon_right_after_the_marker_belongs_to_it(summary_line, text_line):
+    assert it.clean_image_answer(f"{summary_line}\n\n{text_line}") == {"description": "표다.", "text": "Revenue"}
+
+
+def test_a21_only_one_colon_is_removed():
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}:: 표다.\n{it.TEXT_MARKER} : Revenue") == {"description": ": 표다.", "text": ": Revenue"}
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}:\n:표다.\n{it.TEXT_MARKER}:\n: Revenue") == {"description": ":표다.", "text": ": Revenue"}
+    # 쌍점만 있는 줄에는 붙은 글이 없다
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}:\n{it.TEXT_MARKER}:") == {"description": "", "text": ""}
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}:") is None
+
+
+def test_a22_zero_width_blanks_around_a_part_are_removed():
+    """폭 없는 공백(U+200B)과 BOM(U+FEFF)도 앞뒤에서는 공백이다. 글 가운데의 것은 그대로 둔다"""
+    answer = answer_of("\u200b 표\u200b다.\ufeff\n \u200b", "\ufeff\u3000\u200bA\u200b | 1\n\ufeff\nB\n\u200b\n ")
+    assert it.clean_image_answer(answer) == {"description": "표\u200b다.", "text": "A\u200b | 1\n\ufeff\nB"}
+    # 잘라 낸 뒤의 끝에서도 뗀다
+    assert it.clean_image_answer(answer_of("표다.", "A | 1\n\u200b\nB"), truncated=True) == {"description": "표다.", "text": "A | 1"}
+    assert it.clean_image_answer(answer_of("첫 줄\u200b\n" + "가" * 800))["description"] == "첫 줄"
+
+
+@pytest.mark.parametrize("blank", ["\u200b", "\ufeff", " \u200b\n\ufeff "])
+def test_a22_parts_of_zero_width_blanks_are_empty(blank):
+    answer = f"{it.SUMMARY_MARKER}\n{blank}\n{it.TEXT_MARKER}\n{blank}"
+    assert it.clean_image_answer(answer) == {"description": "", "text": ""}
+    assert it.clean_image_answer(answer, truncated=True) is None
+    assert it.clean_image_answer(f"{it.SUMMARY_MARKER}\n{blank}") is None
+    assert it.clean_image_answer(answer_of(blank, "Revenue")) == {"description": "", "text": "Revenue"}
 
 
 # ============================================================

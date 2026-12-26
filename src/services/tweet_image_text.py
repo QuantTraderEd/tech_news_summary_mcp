@@ -195,10 +195,12 @@ def _marker_line_pattern(marker: str) -> re.Pattern:
     """
     줄의 앞쪽이 표시(===이름===)인 줄에 맞는 정규식. 표시와 그것을 싼 꾸밈까지만 맞으므로, 맞은 곳의 뒤가 표시에 붙은 글이다.
     표시의 앞에는 공백과 꾸밈만 올 수 있고, 대소문자와 === 안쪽의 띄어쓰기는 무시한다. = 이 네 개 이상이면 표시가 아니다.
+    표시 바로 뒤(닫는 꾸밈의 앞이나 뒤)의 쌍점 하나는 표시의 일부로 본다.
     """
     name = marker.strip("=")
+    closing = r"(?(wrapped)[*_`]*)"      # 닫는 꾸밈. 여는 꾸밈이 있을 때만
     return re.compile(rf"[{_BLANK_CHARS}#]*(?P<wrapped>[*_`][{_BLANK_CHARS}{_DECORATION_CHARS}]*)?"
-                      rf"===[{_BLANK_CHARS}]*{name}[{_BLANK_CHARS}]*===(?!=)(?(wrapped)[*_`]*)[{_BLANK_CHARS}]*", re.IGNORECASE)
+                      rf"===[{_BLANK_CHARS}]*{name}[{_BLANK_CHARS}]*===(?!=)(?:[:：]{closing}|{closing}[:：]?)[{_BLANK_CHARS}]*", re.IGNORECASE)
 
 
 _SUMMARY_LINE_PATTERN = _marker_line_pattern(SUMMARY_MARKER)
@@ -207,6 +209,7 @@ _TEXT_LINE_PATTERN = _marker_line_pattern(TEXT_MARKER)
 # = 이 길게 이어진 줄에서 찾는 시간이 길이의 제곱으로 는다
 _TEXT_MARKER_LIKE_PATTERN = re.compile(rf"==[{_BLANK_CHARS}]*{TEXT_MARKER.strip('=')}[{_BLANK_CHARS}]*==", re.IGNORECASE)
 _ONLY_DECORATION_PATTERN = re.compile(rf"[{_BLANK_CHARS}{_DECORATION_CHARS}]*")
+_WITHOUT_OUTER_BLANK_PATTERN = re.compile(rf"[^{_BLANK_CHARS}](?:.*[^{_BLANK_CHARS}])?", re.DOTALL)
 # NONE 한 낱말뿐인 글 (대소문자, 앞뒤의 공백·꾸밈, 끝의 마침표는 무시)
 _NONE_PATTERN = re.compile(rf"[{_BLANK_CHARS}{_DECORATION_CHARS}]*{NO_TEXT_ANSWER}[{_BLANK_CHARS}{_DECORATION_CHARS}.]*", re.IGNORECASE)
 # 문장 끝. 소수점(57.0)·주소(x.com)처럼 숫자·영문자가 바로 이어지는 마침표와, 숫자 뒤에서 글이 끝난 마침표(소수점에서 잘린 것)는 아니다
@@ -225,8 +228,8 @@ class _AnswerError(Exception):
 def clean_image_answer(answer: str, truncated: bool = False, terms: tweet_term_fix.TermList = None) -> dict | None:
     """
     모델의 답을 저장할 값으로 나눕니다. 거절·안내 문구처럼 정해진 형식(IMAGE_TEXT_PROMPT)이 아닌 답은 저장하지 않습니다.
-    형식이 조금 어긋나도 뜻이 분명하면 받습니다: 표시 줄이 꾸밈에 싸였거나 대소문자·띄어쓰기가 다름, 표시 줄에 글이 붙음, 글 표시 줄이 없음
-    (설명이 비었거나 설명에 글 표시와 비슷한 글자가 남아 있으면 저장하지 않는다).
+    형식이 조금 어긋나도 뜻이 분명하면 받습니다: 표시 줄이 꾸밈에 싸였거나 대소문자·띄어쓰기가 다름, 표시 줄에 쌍점이나 글이 붙음,
+    한 줄 설명 뒤에 글 표시 줄이 없음 (일반 사진). 답을 되풀이한 것은 저장하지 않습니다.
     :param bool truncated: 답이 도중에 끊겼는지 (출력 상한, 안전 필터 등). 끊겼으면 끝의 온전하지 않은 문장·줄을 버린다.
                            이 때문이든 글자 수 상한 때문이든 잘라서 남는 것이 없으면 저장하지 않는다
     :param terms: 주면 설명에 용어 목록 교정을 건다. 옮긴 글은 고치지 않는다
@@ -263,18 +266,20 @@ def _parse_answer(answer: str, truncated: bool, terms) -> tuple:
     description = _part_text(_SUMMARY_LINE_PATTERN, lines[:text_at])
     text = _part_text(_TEXT_LINE_PATTERN, lines[text_at:]) if has_text_marker else ""
     if not has_text_marker:
-        if any(_TEXT_MARKER_LIKE_PATTERN.search(line) for line in description.split("\n")):
-            # 나눌 곳을 알아보지 못한 답이다. 저장하면 옮긴 글까지 설명으로 굳어 다시 읽지 않는다
-            raise _AnswerError(FAIL_FORMAT, "글 표시 줄을 알아볼 수 없음")
-        if not description:
+        # 보통 글 한 줄인 설명만 받는다. 표시 줄을 다르게 적어 나눌 곳을 알아보지 못한 답을 저장하면 옮긴 글까지 설명으로 굳어 다시 읽지 않는다
+        if _ONLY_DECORATION_PATTERN.fullmatch(description):
             raise _AnswerError(FAIL_FORMAT, "글 표시 줄이 없고 설명도 비어 있음")       # 형식을 다 쓰지 않아 로고로 볼 근거가 없다
+        if "\n" in description or _SUMMARY_LINE_PATTERN.match(description) or _TEXT_MARKER_LIKE_PATTERN.search(description):
+            raise _AnswerError(FAIL_FORMAT, "글 표시 줄을 알아볼 수 없음")
+    if _has_another_answer(text):
+        raise _AnswerError(FAIL_FORMAT, "답을 되풀이함")
     had_content = bool(description or text)
     if len(description) > IMAGE_DESCRIPTION_MAX_CHARS or (truncated and not has_text_marker):
         description = _cut_after_sentence(description)
     if _has_repeated_lines(text):
         raise _AnswerError(FAIL_REJECTED, f"같은 줄이 {IMAGE_TEXT_REPEATED_LINES}번 이상 반복")
     if len(text) > IMAGE_TEXT_MAX_CHARS or truncated:
-        text = text[:IMAGE_TEXT_MAX_CHARS].rpartition("\n")[0].rstrip()
+        text = _strip_blank(text[:IMAGE_TEXT_MAX_CHARS].rpartition("\n")[0])
     if (truncated or had_content) and not description and not text:
         # 빈 항목으로 저장하면 로고와 구별되지 않아 다시 읽지 않는다. 저장하지 않고 다음 배치가 다시 읽게 한다
         raise _AnswerError(FAIL_FORMAT, "잘려서 남는 것이 없음")
@@ -290,6 +295,12 @@ def _is_none_answer(text: str) -> bool:
     return _NONE_PATTERN.fullmatch(text) is not None
 
 
+def _strip_blank(text: str) -> str:
+    """앞뒤의 공백을 뗀 글. 폭 없는 공백과 BOM 도 공백으로 본다 (_BLANK_CHARS)"""
+    match = _WITHOUT_OUTER_BLANK_PATTERN.search(text)
+    return match.group() if match else ""
+
+
 def _part_text(marker_pattern: re.Pattern, lines: list) -> str:
     """
     표시 줄과 그 아래의 줄들에서 한 부분의 글. 표시 줄에 붙은 글은 첫 줄로 쓰고, NONE 한 낱말뿐이면 비어 있는 것으로 본다
@@ -298,14 +309,20 @@ def _part_text(marker_pattern: re.Pattern, lines: list) -> str:
     attached = lines[0][marker_pattern.match(lines[0]).end():]
     if _ONLY_DECORATION_PATTERN.fullmatch(attached):       # 제목 표시 줄을 닫는 ## 등
         attached = ""
-    part = "\n".join([attached, *lines[1:]]).strip()
+    part = _strip_blank("\n".join([attached, *lines[1:]]))
     return "" if _is_none_answer(part) else part
+
+
+def _has_another_answer(text: str) -> bool:
+    """옮긴 글에 설명 표시 줄이 있고 그 뒤에 글 표시 줄이 또 있는지 (답을 되풀이한 것). 하나만 있으면 사진에 찍힌 글일 수 있다"""
+    lines = iter(text.split("\n"))      # 둘째 any 는 첫째가 멈춘 다음 줄부터 본다
+    return any(_SUMMARY_LINE_PATTERN.match(line) for line in lines) and any(_TEXT_LINE_PATTERN.match(line) for line in lines)
 
 
 def _cut_after_sentence(description: str) -> str:
     """설명에서 상한 안의 마지막 문장 끝까지만 남깁니다. 없으면 빈 문자열"""
     ends = [match.end() for match in _SENTENCE_END_PATTERN.finditer(description) if match.end() <= IMAGE_DESCRIPTION_MAX_CHARS]
-    return description[:ends[-1]].rstrip() if ends else ""
+    return _strip_blank(description[:ends[-1]]) if ends else ""
 
 
 def _has_repeated_lines(text: str) -> bool:
