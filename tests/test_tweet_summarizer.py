@@ -3981,6 +3981,28 @@ def test_gate_corrects_retried_answers_too(gate_env):
     assert gate.stats == Counter(checked=3, fixed=1, flagged=1, retry_passed=1)
 
 
+# 영어 원문의 긴 글 (250자 이상이라 번역·제목·요약을 모두 만든다)
+CYBERCAB = ("Tesla has registered 99 more Cybercabs in Texas for its Robotaxi fleet, according to the Texas DMV.\n\n"
+            "The Cybercab has no steering wheel or pedals and is built at Giga Texas. Public rides in Miami start this week, "
+            "and the company expects to add more cities to the service next month.")
+
+
+@pytest.mark.parametrize("mode", ["on", "check"])
+def test_gate_unifies_cybercab_in_english_post(gate_env, mode):
+    """I3-6: 영어 원문 글도 용어 목록으로 표기와 조사를 고친다. 다시 요청하지 않으며, check 모드는 값을 그대로 둔다."""
+    env, gate = gate_env, _gate(mode)
+    answers = {T: "테슬라가 사이버캐브를 99대 더 등록했습니다.", TITLE: "테슬라, 사이버캐브 99대 추가 등록",
+               SUMMARY: "* 사이버캐브가 텍사스에 99대 더 등록되었습니다."}
+    fixed = {T: "테슬라가 사이버캡을 99대 더 등록했습니다.", TITLE: "테슬라, 사이버캡 99대 추가 등록",
+             SUMMARY: "* 사이버캡이 텍사스에 99대 더 등록되었습니다."}
+    env.gemini.base.update({(CYBERCAB, name): answer for name, answer in answers.items()})
+
+    [post] = env.process(gate, _make_post("1", CYBERCAB))
+
+    assert {name: post[name] for name in answers} == (fixed if mode == "on" else answers)
+    assert env.gemini.sent(UPPER_MODEL) == [] and gate.stats == Counter(checked=3, fixed=3)
+
+
 def test_gate_does_not_check_reused_values(gate_env):
     """G-7: 재사용한 필드는 걸릴 값이어도 검사하지 않는다. 일부만 재사용한 글은 새로 만든 필드만 본다."""
     env, gate = gate_env, _gate()
