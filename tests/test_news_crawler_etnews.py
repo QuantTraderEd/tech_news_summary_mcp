@@ -914,3 +914,31 @@ def test_main_saves_subtitle_with_body(mock_get, run_main, crawler_log):
 
     assert [a['content'] for a in saved] == [SUBTITLE_TEXT + "\n" + ARTICLE_TEXT, SUBTITLE_TEXT, ""]
     assert "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 3건, 본문 빈 기사 1건" in messages(crawler_log, "INFO")
+
+@pytest.mark.parametrize("sibling", ["<h2>지어낸 다른 제목</h2>", "<h4>지어낸 머리글</h4>"], ids=["h2", "h4"])
+def test_other_heading_siblings_are_not_subtitle(mock_get, crawler, sibling):
+    """본문 상자의 앞 형제라도 h3 가 아닌 제목 태그는 부제로 보지 않는다."""
+    mock_get.return_value = make_response(article_page(ARTICLE_HEADER, sibling, article_body()))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == ARTICLE_TEXT
+
+def test_subtitle_lines_are_each_stripped(mock_get, crawler):
+    """부제의 줄마다 앞뒤 공백을 떼고, <br/> 가 겹쳐도 빈 줄을 만들지 않는다."""
+    subtitle = "<h3>\n\t지어낸 부제 첫 줄 <br/>\n <br/>\n\t  지어낸 부제 둘째 줄 \n</h3>"
+    mock_get.return_value = make_response(article_page(ARTICLE_HEADER, subtitle, article_body()))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == SUBTITLE_TEXT + "\n" + ARTICLE_TEXT
+
+def test_only_nearest_sibling_h3_is_subtitle(mock_get, crawler):
+    """앞 형제 h3 가 둘 이상이면 본문 상자에 가장 가까운 것 하나만 부제로 붙인다 (지금 동작을 고정)."""
+    mock_get.return_value = make_response(article_page(
+        ARTICLE_HEADER, "<h3>지어낸 먼 머리글</h3>", SUBTITLE_H3, article_body()))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == SUBTITLE_TEXT + "\n" + ARTICLE_TEXT
+
+def test_table_and_script_in_body_are_removed_with_subtitle(mock_get, crawler):
+    """부제를 붙여도 본문 상자 안의 표와 스크립트의 글은 들어가지 않는다."""
+    inner = BODY_HTML + "<table><tr><td>지어낸 표 칸</td></tr></table><script>var hidden = 1;</script>"
+    mock_get.return_value = make_response(article_page(ARTICLE_HEADER, SUBTITLE_H3, article_body(inner)))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == SUBTITLE_TEXT + "\n" + ARTICLE_TEXT
