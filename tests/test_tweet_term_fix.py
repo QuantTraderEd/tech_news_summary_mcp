@@ -203,15 +203,40 @@ def test_broken_word_is_fixed_when_source_has_only_english_name():
     assert fix("래피ダス은 ラピダス와 라피두ス", source) == "라피더스는 라피더스와 라피더스"
     assert tf.fix_text("라피더스(ラピダス)는", source, TERMS) == ("라피더스(ラピダス)는", [])      # 괄호 병기는 그대로
     # en 이 없는 용어는 원문에 일본어 표기가 있을 때만 고친다
-    assert [term.ko for term in TERMS.terms if term.en] == ["라피더스"]
+    assert [term.ko for term in TERMS.terms if term.en] == ["라피더스", "사이버캡"]
     assert tf.fix_text("키옥시ア와 세라ミック", "Kioxia and Kyocera ceramic", TERMS) == ("키옥시ア와 세라ミック", [])
 
 
-def test_only_rapidus_is_unified():
-    # 표기 통일은 사용자가 정한 Rapidus 에만 켠다. 다른 용어의 이표기는 깨지지 않았으면 그대로 둔다
-    assert [term.ko for term in TERMS.terms if term.unify] == ["라피더스"]
+def test_only_decided_names_are_unified():
+    # 표기 통일은 사용자가 정한 Rapidus·Cybercab 에만 켠다. 다른 용어의 이표기는 깨지지 않았으면 그대로 둔다
+    assert [term.ko for term in TERMS.terms if term.unify] == ["라피더스", "사이버캡"]
     value = "데이터 센터, 인코포레이티드, 일본경제신문, 에지 AI, 도쿄대학교"
     assert tf.fix_text(value, JA_SOURCE, TERMS) == (value, [])
+
+
+CYBERCAB_SOURCE = "Tesla has registered 99 more Cybercabs in Texas."
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("사이버캐브가", "사이버캡이"), ("사이버캐브를", "사이버캡을"), ("사이버캐브는", "사이버캡은"), ("사이버캐브와", "사이버캡과"),
+    ("사이버캐브로", "사이버캡으로"), ("사이버캐브로부터", "사이버캡으로부터"),
+    ("사이버캐브의", "사이버캡의"), ("사이버캐브입니다", "사이버캡입니다"), ("사이버캐브보다", "사이버캡보다"), ("사이버캐브들이", "사이버캡들이"),
+    ("사이버택시가", "사이버캡이"), ("사이버 택시는", "사이버캡은"),                    # 같은 차를 옮긴 다른 표기 두 가지
+    ("#사이버캐브 https://a.kr/사이버캐브", "#사이버캡 https://a.kr/사이버캐브"),      # 태그는 바꾸고 링크는 그대로
+    ("사이버캐브(사이버캡)는", "사이버캡은"),                                           # 같은 말이 겹치면 하나로
+    ("사이버캐브(Cybercab)를", "사이버캡(Cybercab)를"),                                # 괄호 뒤의 조사는 그대로
+])
+def test_cybercab_is_unified_with_matching_particle(value, expected):
+    # I3-6: Cybercab 은 "사이버캡"으로 통일하고, 받침이 생기므로 바로 뒤의 조사도 맞춘다
+    assert fix(value, CYBERCAB_SOURCE) == expected
+
+
+def test_cybercab_is_unified_only_when_source_has_it():
+    # 원문에 영문(대소문자 무시)이나 일본어 표기가 있을 때만 통일한다. 이미 맞는 표기와 다른 낱말은 그대로 둔다
+    assert fix("사이버캐브가", "CYBERCAB production starts in April") == "사이버캡이"
+    assert fix("사이버캐브가", "サイバーキャブが量産") == "사이버캡이"
+    for value, source in (("사이버캐브가", "Tesla Robotaxi rides start"), ("사이버캡이 사이버트럭보다", CYBERCAB_SOURCE)):
+        assert tf.fix_text(value, source, TERMS) == (value, [])
 
 
 # ------------------------------------------------------------------ 조사
