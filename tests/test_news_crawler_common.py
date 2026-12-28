@@ -777,3 +777,68 @@ def test_get_with_retry_itself_does_not_add_request_delay(product_file, mock_get
     common.get_with_retry(URL, HEADERS)
 
     assert mock_sleep.call_args_list == [call(2)]
+
+# --- 개발 VM 요청 대기: 독립 검증에서 더한 경계 ---
+
+@pytest.mark.parametrize("product_name, expected", [
+    ("Google Compute Engine\r\n", True),
+    ("  Google Compute Engine  \n", True),
+    ("x Google Compute Engine y\n", True),
+    ("google compute engine\n", False),
+    ("Google Compute\nEngine\n", False),
+], ids=["crlf", "padded", "surrounded_by_text", "lower_case", "split_across_lines"])
+def test_is_dev_vm_looks_for_name_inside_file_text(product_file, product_name, expected):
+    """파일 내용에 'Google Compute Engine' 이 그대로 들어 있으면 개발 VM 이다(앞뒤에 다른 글자가 있어도 됨)."""
+    product_file.write_bytes(product_name.encode("utf-8"))
+    assert common.is_dev_vm() is expected
+
+def test_is_dev_vm_is_false_when_product_name_is_not_permitted(product_file, mocker):
+    """읽기 권한이 없어도 예외 없이 False 다."""
+    mocked = mocker.patch('src.services.news_crawler_common.open', create=True, side_effect=PermissionError("denied"))
+
+    assert common.is_dev_vm() is False
+
+    mocked.assert_called_once()
+
+@pytest.mark.parametrize("cloud_env", ["K_SERVICE", "CLOUD_RUN_JOB"])
+@pytest.mark.parametrize("value, expected", [
+    ("on", True), (" On ", True), ("off", False), ("auto", False), ("", False), (None, False),
+], ids=["on", "on_case_space", "off", "auto", "empty", "unset"])
+def test_request_delay_enabled_on_cloud_run(product_file, monkeypatch, cloud_env, value, expected):
+    """Cloud Run 에서는 on 을 적었을 때만 켜진다. on 은 Cloud Run 표지보다 앞선다."""
+    monkeypatch.setenv(cloud_env, "tech-news")
+    if value is not None:
+        monkeypatch.setenv("NEWS_CRAWLER_REQUEST_DELAY", value)
+
+    assert common.request_delay_enabled() is expected
+
+@pytest.mark.parametrize("on_vm", [True, False], ids=["dev_vm", "other_machine"])
+@pytest.mark.parametrize("value", ["1", "true", "0", "false", "o n", "onn"])
+def test_request_delay_on_off_has_no_other_spelling(product_file, monkeypatch, caplog, value, on_vm):
+    """on·off 말고 다른 표기(1·true·0·false 등)는 모르는 값이라 WARNING 을 남기고 장비 판정을 따른다."""
+    if not on_vm:
+        product_file.unlink()
+    monkeypatch.setenv("NEWS_CRAWLER_REQUEST_DELAY", value)
+
+    assert common.request_delay_enabled() is on_vm
+
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+@pytest.mark.parametrize("drawn", [3.0, 5.0])
+def test_wait_before_request_sleeps_exact_range_ends(product_file, mocker, mock_sleep, drawn):
+    """범위의 양 끝 값이 뽑혀도 깎거나 늘리지 않고 그대로 쉰다."""
+    mocker.patch('src.services.news_crawler_common.random.uniform', return_value=drawn)
+
+    assert common.wait_before_request() == drawn
+
+    assert mock_sleep.call_args_list == [call(drawn)]
+
+def test_wait_before_request_draws_nothing_when_disabled(product_file, monkeypatch, mocker, mock_sleep):
+    """꺼져 있으면 난수도 뽑지 않아, 뒤이어 고르는 User-Agent 의 난수 순서가 대기를 넣기 전과 같다."""
+    monkeypatch.setenv("K_SERVICE", "tech-news")
+    mock_uniform = mocker.patch('src.services.news_crawler_common.random.uniform')
+
+    common.wait_before_request()
+
+    mock_uniform.assert_not_called()
+    mock_sleep.assert_not_called()

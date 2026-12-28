@@ -878,3 +878,17 @@ def test_start_batch_script_sections_are_accepted(monkeypatch, capsys):
 def test_script_rejects_removed_automotive_section(monkeypatch, capsys):
     """자동차는 명령줄에서도 받지 않는다."""
     assert "invalid choice" in _run_as_script(monkeypatch, capsys, "자동차")
+
+# --- 개발 VM 요청 대기는 ZDNet 만 ---
+
+def test_thelec_requests_do_not_wait_even_when_request_delay_is_on(monkeypatch, mock_get, mock_sleep, ranged_crawler):
+    """요청 대기를 켜도 디일렉은 목록·기사 요청 앞에서 쉬지 않는다."""
+    monkeypatch.setenv("NEWS_CRAWLER_REQUEST_DELAY", "on")
+    mock_get.side_effect = [make_response(list_page(list_item(101))), make_response(list_page(list_item(102, OUT_OF_RANGE))),
+                            make_response("<div></div>")]
+
+    ranged_crawler.fetch_articles()
+    ranged_crawler.fetch_article_content(ARTICLE_URL + "101")
+
+    assert mock_get.call_count == 3
+    mock_sleep.assert_not_called()
