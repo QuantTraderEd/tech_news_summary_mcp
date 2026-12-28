@@ -1,3 +1,4 @@
+import inspect
 import itertools
 import os
 import site
@@ -8,7 +9,9 @@ import random
 import threading
 import time
 from collections import Counter
-from unittest.mock import MagicMock
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import httpx2
 import pytest
@@ -21,6 +24,7 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
+from src.services import tweet_image_text
 from src.services import tweet_quality_check
 from src.services import tweet_summarizer
 from src.services import tweet_summary_backfill
@@ -768,7 +772,7 @@ def test_call_gemini_api_keyed_cooldown_skips_only_the_same_key(gemini, caplog):
      Counter(calls=1, requests=3, succeeded=1)),
     ([_quota_error()] * 4, {}, Counter(calls=1, requests=4)),
     ([httpx2.ReadTimeout("timed out")], {}, Counter(calls=1, requests=1)),
-    ([_empty_response()], {}, Counter(calls=1, requests=1)),
+    ([_empty_response()], {}, Counter(calls=1, requests=1, cut=1)),      # 종료 사유가 SAFETY 라 끊긴 답으로도 센다
     ([_api_error(400, "INVALID_ARGUMENT", "bad request")], {}, Counter(calls=1, requests=1)),
     ([], {"time_limit": 0.0005}, Counter()),
 ], ids=["success", "429_then_success", "503_connect_error_then_success", "max_attempts", "timeout", "no_text",
@@ -5120,3 +5124,935 @@ def test_first_requests_have_no_identifier_instruction(gate_env):
     assert (len(env.gemini.sent(BASE_MODEL)), len(env.gemini.sent(UPPER_MODEL)), gate.retry_calls) == (9, 5, 0)
     for request in env.gemini.requests:
         assert tweet_quality_check.RETRY_KEEP_IDENTIFIERS not in request["prompt"] and "one more exception" not in request["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# 첨부 사진 읽기 (call_gemini_api 의 max_output_tokens, read_image_text, process_posts 의 이어받기, main 의 사진 단계)
+#   - 테스트 이름의 c1·s1 은 개발 계획서(F2-3) 5.1 의 항목 번호 C-1·S-1 이다. (위 절들의 C-1·G-1 은 다른 계획서의 번호)
+#   - 실제 process_posts·call_gemini_api·ImageTextReader 를 쓰고 Gemini 클라이언트·내려받기·GCS·시계만 가짜로 바꾼다.
+#   - tests/conftest.py 가 TWEET_IMAGE_TEXT=off 를 기본으로 걸므로 photo_env 가 변수를 지워 운영 기본값(on)으로 돌린다.
+#   - 스레드 테스트는 잠들지 않고 Barrier·Event(시간 한도 있음)로 순서를 정한다.
+# ---------------------------------------------------------------------------
+
+IMAGE_KEY = "image_text"
+PHOTO_WAIT = 10     # 스레드가 서로 기다리는 시간 한도(초). 구현이 틀렸을 때 pytest 가 멈추지 않게 한다
+
+
+def _photo(name):
+    return f"https://pbs.twimg.com/media/{name}?format=jpg&name=large"
+
+
+def _item(name):
+    """PhotoGemini 의 기본 답이 저장된 모습"""
+    return {"url": _photo(name), "description": f"{name} 사진의 설명이다.", "text": f"{name} 사진의 글"}
+
+
+def _photo_answer(name):
+    item = _item(name)
+    return f"{tweet_image_text.SUMMARY_MARKER}\n{item['description']}\n\n{tweet_image_text.TEXT_MARKER}\n{item['text']}"
+
+
+def _photo_post(tag, text, names, **extra):
+    return _make_post(tag, text, image_urls=[_photo(name) for name in names], **extra)
+
+
+def _without_image_texts(posts):
+    return [{key: value for key, value in post.items() if key != "image_texts"} for post in posts]
+
+
+def _cut_response(text, reason=types.FinishReason.MAX_TOKENS):
+    """종료 사유가 reason 인 응답 (기본은 출력 토큰 상한에서 잘린 것). text 가 None 이면 글이 없는 응답"""
+    content = None if text is None else types.Content(role="model", parts=[types.Part(text=text)])
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=reason)])
+
+
+# --- C: call_gemini_api 의 max_output_tokens, read_image_text ---
+
+@pytest.mark.parametrize("options", [{}, {"max_output_tokens": None}], ids=["not_given", "none"])
+def test_c1_request_is_unchanged_without_max_output_tokens(sdk_gemini, options):
+    """C-1: max_output_tokens 를 주지 않거나 None 이면 요청 설정도 실제로 나가는 본문도 지금과 같다."""
+    server, _, _ = sdk_gemini
+    server.respond(_http(200, _ok_body("번역 결과")))
+    config = {"http_options": {"timeout": 60_000, "retry_options": {"attempts": 1}}, "automatic_continuation": False,
+              "cache_control": {"mode": types.RequestCacheControlMode.OFF}}
+
+    assert tweet_summarizer._gemini_request_config(60_000, **options).model_dump(exclude_unset=True) == config
+    assert tweet_summarizer._gemini_request_config(60_000, "MINIMAL", **options).model_dump(exclude_unset=True) == {
+        **config, "thinking_config": {"thinking_level": types.ThinkingLevel.MINIMAL}}
+
+    assert tweet_summarizer.call_gemini_api("트윗 프롬프트", **options) == "번역 결과"
+    assert json.loads(server.requests[0].content) == {
+        "contents": [{"parts": [{"text": "트윗 프롬프트"}], "role": "user"}], "cacheControl": {"mode": "OFF"}, "generationConfig": {}}
+
+
+def test_c2_max_output_tokens_is_sent_and_cut_answer_is_counted(sdk_gemini):
+    """C-2: 값을 주면 요청에 실리고, 실제 SDK 응답의 종료 사유 MAX_TOKENS 를 usage 에 센다. 답은 받은 데까지 그대로 돌려준다."""
+    server, _, _ = sdk_gemini
+    server.respond(_http(429, _quota_body()), _http(200, _ok_body("잘린 답", finish_reason="MAX_TOKENS")), _http(200, _ok_body("답")))
+    usage = Counter()
+
+    assert tweet_summarizer.call_gemini_api("p", usage=usage, max_output_tokens=8192) == "잘린 답"
+    assert usage == Counter(calls=1, requests=2, succeeded=1, cut=1)
+    assert [json.loads(request.content)["generationConfig"] for request in server.requests] == [{"maxOutputTokens": 8192}] * 2
+
+    assert tweet_summarizer.call_gemini_api("p", usage=usage, max_output_tokens=8192) == "답"
+    assert usage == Counter(calls=2, requests=3, succeeded=2, cut=1)
+
+
+@pytest.mark.parametrize("response, answer, succeeded, cut", [
+    (_cut_response("잘린 답"), "잘린 답", 1, 1),
+    (_cut_response(None), API_ERR, 0, 1),
+    (SimpleNamespace(text="잘린 답", candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")]), "잘린 답", 1, 1),
+    (_ok_response("답"), "답", 1, 0),
+    (_empty_response(), API_ERR, 0, 1),
+    (_cut_response("끊긴 답", "RECITATION"), "끊긴 답", 1, 1),
+    (_cut_response("끊긴 답", "SAFETY"), "끊긴 답", 1, 1),
+    (_cut_response("끊긴 답", "OTHER"), "끊긴 답", 1, 1),
+    (SimpleNamespace(text="끊긴 답", candidates=[SimpleNamespace(finish_reason="RECITATION")]), "끊긴 답", 1, 1),
+    (_cut_response("답", "FINISH_REASON_UNSPECIFIED"), "답", 1, 0),
+    (_cut_response("답", None), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason=MagicMock())]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason={})]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason="STOP")]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[SimpleNamespace(finish_reason=None)]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[object()]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=[]), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates=None), "답", 1, 0),
+    (SimpleNamespace(text="답", candidates={}), "답", 1, 0),
+    (SimpleNamespace(text="답"), "답", 1, 0),
+    (Mock(text="답"), "답", 1, 0),
+    (MagicMock(text="답"), "답", 1, 0),
+], ids=["cut", "cut_without_text", "cut_by_name", "stop", "safety", "recitation", "safety_with_text", "other", "recitation_by_name",
+        "unspecified", "sdk_no_reason", "mock_reason", "dict_reason", "stop_by_name", "no_reason", "candidate_without_reason",
+        "no_candidate", "candidates_none", "candidates_dict", "no_candidates_attribute", "mock", "magic_mock"])
+def test_c2_finish_reason_is_read_without_errors(gemini, response, answer, succeeded, cut):
+    """
+    C-2: 정상 종료·미지정이 아닌 종료 사유는 모두 끊긴 답(cut)으로 센다. SDK enum 이든 이름 문자열이든 받고, 글이 없는 응답이어도 센다.
+    읽을 수 없는 응답이면 세지 않고 답은 그대로다.
+    """
+    mock_models, _ = gemini
+    mock_models.generate_content.side_effect = [response, response]
+    usage = Counter()
+
+    assert tweet_summarizer.call_gemini_api("p", usage=usage, max_output_tokens=10) == answer
+    assert usage == Counter(calls=1, requests=1, succeeded=succeeded, cut=cut)
+    assert tweet_summarizer.call_gemini_api("p") == answer      # usage 를 주지 않아도 된다
+
+
+@pytest.mark.filterwarnings("ignore:SOMETHING_NEW is not a valid FinishReason")
+@pytest.mark.parametrize("reason, cut", [("RECITATION", 1), ("SOMETHING_NEW", 0)])
+def test_c2_only_finish_reasons_known_to_the_sdk_are_cut(sdk_gemini, reason, cut):
+    """C-2: SDK 는 모르는 종료 사유도 enum 값으로 만들어 준다. 끊긴 것인지 알 수 없으므로 세지 않는다."""
+    server, _, _ = sdk_gemini
+    server.respond(_http(200, _ok_body("답", finish_reason=reason)))
+    usage = Counter()
+    assert tweet_summarizer.call_gemini_api("p", usage=usage) == "답"
+    assert usage == Counter(calls=1, requests=1, succeeded=1, cut=cut)
+
+
+@pytest.mark.parametrize("reason", ["STOP", "MAX_TOKENS", "RECITATION"])
+def test_c2_finish_reason_does_not_change_text_fields(gate_env, monkeypatch, reason):
+    """C-2: 번역·제목·요약과 품질 게이트는 종료 사유를 보지 않는다. 저장하는 값·집계·로그가 정상 종료일 때와 같다."""
+    env, gate = gate_env, _gate()
+    monkeypatch.setitem(globals(), "_ok_response", lambda text: _cut_response(text, reason))      # GateGemini 의 모든 응답
+    env.gemini.base[(GOLD, T)] = GOLD_BAD
+    env.gemini.upper[(GOLD, T)] = [GOLD_GOOD]
+
+    [post] = env.process(gate, _make_post("1", GOLD))
+    gate.log_summary()
+
+    assert post[T] == GOLD_GOOD and gate.stats == Counter(checked=1, flagged=1, retry_passed=1)
+    assert env.logs("상위 모델 사용") == [_usage_log(retries=1, firsts=0, succeeded=1, requests=1)]
+    assert gate.retry_usage["cut"] == (reason != "STOP")
+
+
+def test_c3_constants():
+    """C-3: 확정한 모델과 한도. 다른 모델 호출과 쿨다운 이름이 겹치지 않는다."""
+    assert (tweet_summarizer.IMAGE_TEXT_MODEL, tweet_summarizer.IMAGE_TEXT_THINKING_LEVEL) == ("gemini-helium", "MINIMAL")
+    assert (tweet_summarizer.IMAGE_TEXT_CALL_TIME_LIMIT, tweet_summarizer.IMAGE_TEXT_MAX_OUTPUT_TOKENS) == (45.0, 8192)
+    assert tweet_summarizer.IMAGE_TEXT_COOLDOWN_KEY == IMAGE_KEY != tweet_summarizer.QUALITY_RETRY_COOLDOWN_KEY
+
+
+def _sent_parts(request):
+    """실제 SDK 가 보낸 본문의 [(사진의 base64, 형식), 프롬프트]. SDK 가 형식의 키를 어떻게 적는지는 보지 않는다"""
+    [content] = json.loads(request.content)["contents"]
+    photo, prompt = content["parts"]
+    inline = photo["inlineData"]
+    return [(inline["data"], inline.get("mimeType") or inline["mime_type"]), prompt["text"]]
+
+
+def test_c3_read_image_text_request(sdk_gemini):
+    """C-3: 사진 조각과 프롬프트가 한 요청에 차례로 실리고, 모델·생각 수준·출력 상한·시간 한도가 상수대로다."""
+    server, _, _ = sdk_gemini
+    server.respond(_http(200, _ok_body(" 답 \n")))
+    usage = Counter()
+
+    assert tweet_summarizer.read_image_text(b"\x89PNG", "image/png", usage) == " 답 \n"     # 답은 다듬지 않는다
+
+    [request] = server.requests
+    assert request.url.path.endswith("/models/gemini-helium:generateContent")
+    assert _sent_parts(request) == [("iVBORw==", "image/png"), tweet_image_text.IMAGE_TEXT_PROMPT]
+    generation_config = json.loads(request.content)["generationConfig"]
+    assert generation_config.pop("maxOutputTokens") == 8192
+    assert list(generation_config) == ["thinkingConfig"] and "MINIMAL" in generation_config["thinkingConfig"].values()
+    assert (server.read_timeouts, server.server_timeout_headers) == ([45.0], ["45"])
+    assert usage == Counter(calls=1, requests=1, succeeded=1)
+
+
+def test_c3_read_image_text_uses_injected_client(gemini):
+    """C-3: client 를 주면 모듈의 클라이언트가 아니라 그것으로 요청한다."""
+    mock_models, _ = gemini
+    injected = MagicMock()
+    injected.models.generate_content.return_value = _ok_response("답")
+
+    assert tweet_summarizer.read_image_text(b"x", "image/jpeg", Counter(), injected) == "답"
+    injected.models.generate_content.assert_called_once()
+    mock_models.generate_content.assert_not_called()
+
+
+@pytest.mark.parametrize("result, usage, cooldown", [
+    (_ok_response(""), Counter(calls=1, requests=1), False),
+    (_ok_response(" \n\t"), Counter(calls=1, requests=1), False),
+    (_empty_response(), Counter(calls=1, requests=1, cut=1), False),
+    (_cut_response(None), Counter(calls=1, requests=1, cut=1), False),
+    (_api_error(400, "INVALID_ARGUMENT", "bad request"), Counter(calls=1, requests=1), False),
+    (httpx2.ReadTimeout("timed out"), Counter(calls=1, requests=1), True),
+    (_overloaded_error(), Counter(calls=1, requests=3), True),
+], ids=["empty", "blank", "no_text", "cut_without_text", "bad_request", "timeout", "overloaded"])
+def test_c3_read_image_text_failure_is_none_and_does_not_block_other_calls(gemini, result, usage, cooldown):
+    """C-3: 실패 문구·공백은 None 이다. 포기·시간 초과의 쿨다운은 사진 읽기에만 걸리고 번역·요약과 상위 모델 호출은 막지 않는다."""
+    mock_models, fake_time = gemini
+    mock_models.generate_content.side_effect = lambda **kwargs: result if not isinstance(result, Exception) else _raise(result)
+    used, started_at = Counter(), fake_time.now
+
+    assert tweet_summarizer.read_image_text(b"x", "image/jpeg", used) is None
+    assert used == usage
+    assert fake_time.now - started_at <= 45
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == ({IMAGE_KEY: fake_time.now + 600} if cooldown else {})
+
+    mock_models.generate_content.reset_mock()
+    mock_models.generate_content.side_effect = lambda **kwargs: _ok_response("답")
+    assert tweet_summarizer.call_gemini_api("번역") == "답"
+    assert tweet_summarizer.call_gemini_api("재요청", cooldown_key=KEY) == "답"
+    assert tweet_summarizer.read_image_text(b"x", "image/jpeg", Counter()) == (None if cooldown else "답")
+    assert mock_models.generate_content.call_count == (2 if cooldown else 3)
+
+
+def _raise(error):
+    raise error
+
+
+@pytest.mark.parametrize("reason, text", [("STOP", "첫 줄\n끊긴 줄"), ("MAX_TOKENS", "첫 줄"), ("RECITATION", "첫 줄"), ("SAFETY", "첫 줄"),
+                                          ("OTHER", "첫 줄")])
+def test_c3_photo_answer_ended_early_loses_the_broken_line(gemini, reason, text):
+    """C-3: 출력 상한이 아닌 이유로 끊긴 답도 끊긴 줄을 온전한 줄로 저장하지 않는다."""
+    answer = f"{tweet_image_text.SUMMARY_MARKER}\n표다.\n{tweet_image_text.TEXT_MARKER}\n첫 줄\n끊긴 줄"
+    client, post = CallbackClient(lambda name: _cut_response(answer, reason)), _photo_post("1", "글", "A")
+    reader = tweet_image_text.ImageTextReader(tweet_summarizer.read_image_text, max_workers=1,
+                                              download=lambda url: tweet_image_text.DownloadedImage(b"A", "image/jpeg"))
+    assert reader.fill_posts([post], client) == 1
+    assert post["image_texts"] == [{"url": _photo("A"), "description": "표다.", "text": text}]
+    assert reader.usage["cut"] == (reason != "STOP")
+
+
+def test_c3_read_image_text_propagates_config_error(gemini, mocker):
+    """C-3: 설정 오류는 None 으로 삼키지 않고 그대로 올린다."""
+    mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=GeminiConfigError("키 없음"))
+    with pytest.raises(GeminiConfigError):
+        tweet_summarizer.read_image_text(b"x", "image/jpeg", Counter())
+    assert tweet_summarizer._gemini_blocked_until_by_key == {}
+
+
+class CallbackClient:
+    """여러 스레드가 부르는 가짜 클라이언트. answer(사진 이름 또는 글 프롬프트) 가 응답을 돌려주거나 예외를 올린다. (사진의 바이트가 이름이다)"""
+
+    def __init__(self, answer):
+        self.models, self.answer, self.requests = self, answer, []
+
+    def generate_content(self, model, contents, config):
+        name = contents if isinstance(contents, str) else contents[0].inline_data.data.decode()
+        self.requests.append(name)
+        return self.answer(name)
+
+
+def test_c4_usage_is_not_mixed_between_threads(gemini):
+    """C-4: 여섯 스레드가 동시에 불러도 답과 usage 가 호출마다 맞다. (첫 요청은 여섯 개가 모두 온 뒤에 답한다)"""
+    barrier = threading.Barrier(6)
+    answers = {"ok": [_ok_response("ok 답")], "cut": [_cut_response("cut 답")], "retry": [_quota_error(), _ok_response("retry 답")],
+               "empty": [_empty_response()], "bad": [_api_error(400, "INVALID_ARGUMENT", "bad")], "blank": [_ok_response(" ")]}
+    full = {name: len(items) for name, items in answers.items()}
+
+    def answer(name):
+        if len(answers[name]) == full[name]:
+            barrier.wait(PHOTO_WAIT)
+        response = answers[name].pop(0)
+        return _raise(response) if isinstance(response, Exception) else response
+
+    client, usages = CallbackClient(answer), {name: Counter() for name in answers}
+    with ThreadPoolExecutor(6) as pool:
+        futures = {name: pool.submit(tweet_summarizer.read_image_text, name.encode(), "image/jpeg", usages[name], client)
+                   for name in answers}
+        results = {name: future.result(PHOTO_WAIT) for name, future in futures.items()}
+
+    assert results == {"ok": "ok 답", "cut": "cut 답", "retry": "retry 답", "empty": None, "bad": None, "blank": None}
+    assert usages == {"ok": Counter(calls=1, requests=1, succeeded=1), "cut": Counter(calls=1, requests=1, succeeded=1, cut=1),
+                      "retry": Counter(calls=1, requests=2, succeeded=1), "empty": Counter(calls=1, requests=1, cut=1),
+                      "bad": Counter(calls=1, requests=1), "blank": Counter(calls=1, requests=1)}
+    assert tweet_summarizer._gemini_blocked_until == 0.0 and tweet_summarizer._gemini_blocked_until_by_key == {}
+
+
+def test_c4_answers_are_not_mixed_in_one_sdk_client(sdk_gemini):
+    """C-4: 실제 SDK 클라이언트 하나를 여섯 스레드가 같이 써도 요청(사진·시간 한도)과 답이 서로 섞이지 않는다."""
+    barrier, headers = threading.Barrier(6), []
+
+    def handler(request):
+        (data, mime_type), _ = _sent_parts(request)
+        headers.append(request.headers["x-server-timeout"])
+        barrier.wait(PHOTO_WAIT)
+        return httpx2.Response(200, json=_ok_body(f"답 {data} {mime_type}"))
+
+    client = _make_sdk_client(SimpleNamespace(handler=handler))
+    photos = [(bytes([n]) * 3, f"image/{kind}") for n, kind in enumerate(["jpeg", "png", "webp"] * 2)]
+    with ThreadPoolExecutor(6) as pool:
+        futures = [pool.submit(tweet_summarizer.read_image_text, data, mime_type, Counter(), client) for data, mime_type in photos]
+        results = [future.result(PHOTO_WAIT) for future in futures]
+
+    assert results == [f"답 {data} {mime_type}" for data, (_, mime_type) in zip(["AAAA", "AQEB", "AgIC", "AwMD", "BAQE", "BQUF"], photos)]
+    assert headers == ["45"] * 6
+
+
+def test_c4_cooldown_stops_only_photo_calls_started_later(gemini):
+    """
+    C-4: 동시에 나간 여섯 요청 중 하나가 시간을 넘겨 image_text 쿨다운이 걸리면, 그 뒤에 시작한 사진은 요청을 보내지 않는다.
+    이미 요청을 보낸 다섯 장의 답은 저장되고, 번역·요약 호출은 막히지 않는다.
+    """
+    _, fake_time = gemini
+    names = [f"P{n}" for n in range(9)]
+    all_sent, cooldown_set = threading.Barrier(6), threading.Event()
+
+    def download(url):
+        name = url.split("/media/")[1].split("?")[0]
+        if name == "P6":            # P0 의 실패를 집계한 뒤에야 자리가 나므로, 이때는 쿨다운이 이미 걸려 있다
+            cooldown_set.set()
+        return tweet_image_text.DownloadedImage(name.encode(), "image/jpeg")
+
+    def answer(name):
+        if name in names[:6]:
+            all_sent.wait(PHOTO_WAIT)
+            if name == "P0":
+                raise httpx2.ReadTimeout("timed out")
+            assert cooldown_set.wait(PHOTO_WAIT)
+        return _ok_response(_photo_answer(name))
+
+    client = CallbackClient(answer)
+    posts = [_photo_post(str(n), "글", names[n:n + 3]) for n in (0, 3, 6)]
+    reader = tweet_image_text.ImageTextReader(tweet_summarizer.read_image_text, download=download)
+
+    assert reader.fill_posts(posts, client) == 2
+    assert sorted(client.requests) == names[:6]
+    assert [post.get("image_texts") for post in posts] == [[_item("P1"), _item("P2")], [_item("P3"), _item("P4"), _item("P5")], None]
+    assert reader.usage == Counter(calls=6, requests=6, succeeded=5) and reader.counts[tweet_image_text.FAIL_GEMINI] == 4
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert tweet_summarizer._gemini_blocked_until_by_key == {IMAGE_KEY: fake_time.now + tweet_summarizer.GEMINI_COOLDOWN}
+    assert tweet_summarizer.call_gemini_api("번역", client=client) == _photo_answer("번역")
+
+
+# --- S: process_posts 의 이어받기 ---
+
+@pytest.fixture
+def no_photo_reading(monkeypatch):
+    """사진 읽기를 켜 두고(운영 기본값), 사진을 내려받거나 읽으면 드러나게 한다."""
+    monkeypatch.delenv("TWEET_IMAGE_TEXT", raising=False)
+    fakes = MagicMock()
+    monkeypatch.setattr(tweet_image_text, "download_image", fakes.download)
+    monkeypatch.setattr(tweet_summarizer, "read_image_text", fakes.read)
+    monkeypatch.setattr(tweet_image_text, "build_image_reader", fakes.build)
+    yield
+    assert fakes.mock_calls == []
+
+
+@pytest.mark.parametrize("text_changed", [False, True], ids=["same_text", "text_changed"])
+def test_s1_process_posts_carries_over_image_texts(pp_env, no_photo_reading, text_changed):
+    """S-1: 누적 글의 image_texts 를 맨 뒤 키로 이어받는다. 원문이 바뀐 글은 번역·제목·요약만 다시 만들고 사진 글은 이어받는다."""
+    gemini, run = pp_env
+    cached = _summarized_long('1a', image_urls=[_photo("A"), _photo("B")], image_texts=[_item("A"), _item("B")])
+    text = _long_text('1a') + (" edited" if text_changed else "")
+    new_post = _photo_post('1a', text, "AB")
+
+    out, stats = run([new_post], {cached['url']: cached})
+
+    assert out == [dict(_expected_long(new_post), image_texts=[_item("A"), _item("B")])]
+    assert list(out[0]) == [*new_post, 'translated_text', 'title', 'summary', 'image_texts']
+    assert len(gemini.calls) == stats['gemini_calls'] == (3 if text_changed else 0)
+    assert stats['reused_posts'] == (0 if text_changed else 1)
+    # 복사한 것이라 뒤에서 고쳐도 누적 글은 바뀌지 않는다
+    out[0]['image_texts'][0]['text'] = "바뀜"
+    assert cached['image_texts'] == [_item("A"), _item("B")]
+
+
+@pytest.mark.parametrize("cached_extra, expected", [
+    ({"image_texts": [_item("Old"), _item("B")]}, [_item("B")]),
+    ({"image_texts": [_item("A"), "문자열", {"url": _photo("B"), "text": "예전 형식"}]}, [_item("A")]),
+    ({"image_texts": [_item("Old")]}, None), ({"image_texts": None}, None), ({"image_texts": "문자열"}, None), ({}, None),
+], ids=["only_current_photos", "broken_items", "no_current_photo", "null", "string", "no_key"])
+def test_s1_only_usable_items_are_carried_over(pp_env, no_photo_reading, cached_extra, expected):
+    """S-1: 지금 image_urls 에 있는 사진의 올바른 항목만 이어받는다. 이어받을 것이 없으면 키를 만들지 않는다."""
+    _, run = pp_env
+    cached = _summarized_long('1a', **cached_extra)
+
+    [post], _ = run([_photo_post('1a', _long_text('1a'), "AB")], {cached['url']: cached})
+
+    assert post.get("image_texts", None) == expected and ("image_texts" in post) == (expected is not None)
+
+
+def test_s1_same_url_later_in_the_run_carries_over_too(pp_env, no_photo_reading):
+    """S-1: 같은 실행에서 같은 url 이 다시 나오면 앞에서 처리한 글(이어받은 항목이 들어 있음)에서 이어받는다."""
+    _, run = pp_env
+    cached = _summarized_long('1a', image_texts=[_item("A")])
+    posts = [_photo_post('1a', _long_text('1a'), "A"), _photo_post('1a', _long_text('1a') + " edited", "A")]
+
+    out, _ = run(posts, {cached['url']: cached})
+
+    assert [post["image_texts"] for post in out] == [[_item("A")]] * 2
+
+
+def test_s2_process_posts_reads_no_photo_and_calls_gemini_as_before(pp_env, no_photo_reading):
+    """S-2: 사진이 있는 글도 내려받기·사진 호출이 없고, 호출 수·프롬프트·통계가 사진 없는 같은 글과 같다. 인자도 그대로다."""
+    gemini, run = pp_env
+    texts = [_long_text('1a'), _mid_text('1b'), "tiny", "", KO_LONG, KO_MID]
+    plain = [_make_post(str(n), text) for n, text in enumerate(texts)]
+    seen = []
+    for posts in (plain, [dict(post, image_urls=[_photo("A")]) for post in plain]):
+        gemini.calls.clear()
+        gemini.prompts.clear()
+        out, stats = run(posts, {})
+        assert all("image_texts" not in post for post in out)
+        seen.append((list(gemini.calls), list(gemini.prompts), stats))
+
+    assert seen[0] == seen[1] and len(seen[0][0]) == 6
+    assert list(inspect.signature(tweet_summarizer.process_posts).parameters) == [
+        "input_filename", "summarized_posts", "reuse_posts", "stats", "client", "extra_instructions", "gemini_options", "quality_gate"]
+
+
+@pytest.mark.parametrize("text", ["", "tiny"], ids=["empty", "short"])
+@pytest.mark.parametrize("cached_text", ["same", "예전 원문"])
+def test_s3_empty_and_short_posts_carry_over_image_texts(pp_env, no_photo_reading, text, cached_text):
+    """S-3: 원문이 비었거나 15자 미만인 글도 이어받는다. 번역·요약 필드는 지금처럼 없다."""
+    gemini, run = pp_env
+    post = _photo_post('1a', text, "A")
+    cached = dict(post, text=text if cached_text == "same" else cached_text, title="옛 제목", image_texts=[_item("A")])
+
+    out, _ = run([dict(post)], {cached['url']: cached})
+
+    assert out == [dict(post, image_texts=[_item("A")])] and gemini.calls == []
+
+
+def test_s3_empty_post_without_url_is_untouched(pp_env, no_photo_reading):
+    """S-3: url 이 없는 빈 글은 이어받을 곳이 없어 그대로다."""
+    _, run = pp_env
+    post = {"id": "1", "text": "", "image_urls": [_photo("A")]}
+    cached = _summarized_long('1a', image_texts=[_item("A")])
+
+    assert run([dict(post)], {cached['url']: cached})[0] == [post]
+
+
+def test_s10_korean_post_keeps_empty_translation_before_image_texts(pp_env, no_photo_reading):
+    """S-10: 한국어 원문의 빈 번역은 그대로이고 image_texts 가 그 뒤(긴 글이면 제목·요약 뒤)에 온다."""
+    _, run = pp_env
+    posts = [_photo_post('1a', KO_MID, "A"), _photo_post('1b', KO_LONG, "B")]
+    reuse = {post["url"]: dict(post, image_texts=[_item(name)]) for post, name in zip(posts, "AB")}
+
+    mid, long = run([dict(post) for post in posts], reuse)[0]
+
+    assert mid["translated_text"] == long["translated_text"] == ""
+    assert list(mid) == [*posts[0], "translated_text", "image_texts"]
+    assert list(long) == [*posts[1], "translated_text", "title", "summary", "image_texts"]
+
+
+@pytest.mark.parametrize("image_texts", [[_item("A")], [_item("Old")], [], None, "예전 형식"],
+                         ids=["valid", "other_photo", "empty", "null", "string"])
+def test_s12_backfill_keeps_stored_image_texts_as_is(pp_env, no_photo_reading, image_texts):
+    """S-12: 저장된 글 자신을 후보로 넘기는 과거 글 보완은 실패한 필드만 바꾸고, image_texts 의 값(형식이 달라도)과 키 위치는 그대로다."""
+    gemini, _ = pp_env
+    stored = _photo_post('1a', _long_text('1a'), "A", image_texts=image_texts)     # 키가 맨 뒤가 아닌 글
+    stored.update(translated_text="번역", title=API_ERR, summary="* 요약")
+    before = json.dumps(stored)
+
+    result = tweet_summary_backfill.summarize_post(stored, Counter(), reuse=stored)
+
+    assert [kind for kind, _ in gemini.calls] == ["title"]
+    assert result == dict(stored, title=_gen("title", stored["text"])) and list(result) == list(stored)
+    assert tweet_summary_backfill.check_only_errors_filled([stored], [result], {0}) == (True, None)
+    assert json.dumps(stored) == before
+
+
+# --- S: main 의 사진 읽기 단계 ---
+
+class PhotoGemini(GateGemini):
+    """
+    GateGemini 에 사진 읽기를 더한 가짜 클라이언트. 사진의 바이트가 사진 이름이고(PhotoEnv.download) 답은 _photo_answer(이름) 이다.
+    photos[이름] 을 넣으면 그 답을 쓴다. 예외면 올리고, None 이면 글이 없는 응답을 돌려준다.
+    """
+
+    def __init__(self, fake_time, events):
+        super().__init__(fake_time)
+        self.events, self.photos = events, {}
+
+    def generate_content(self, model, contents, config):
+        if isinstance(contents, str):
+            self.events.append(("요약", _kind_and_text(contents)[0]))
+            return super().generate_content(model, contents, config)
+        assert model == "gemini-helium" and contents[1] == tweet_image_text.IMAGE_TEXT_PROMPT
+        name = contents[0].inline_data.data.decode()
+        self.events.append(("사진", name))
+        answer = self.photos.get(name, _photo_answer(name))
+        if isinstance(answer, Exception):
+            raise answer
+        return _empty_response() if answer is None else _ok_response(answer)
+
+
+class PhotoEnv(GateEnv):
+    """
+    events 에 일어난 순서를 남긴다: ("요약", 필드), ("내려받기", 이름), ("사진", 이름), ("저장", 시도 번호)
+    saved 는 누적 파일로 올라간 바이트(충돌한 시도는 빠짐). broken 에 든 사진은 내려받지 못한다.
+    """
+
+    def __init__(self, data_dir, gcs, gemini, fake_time, caplog):
+        super().__init__(data_dir, gcs, gemini, fake_time, caplog)
+        self.events, self.saved, self.broken = gemini.events, [], set()
+
+    def download(self, url):
+        name = url.split("/media/")[1].split("?")[0]
+        self.events.append(("내려받기", name))
+        if name in self.broken:
+            raise tweet_image_text.ImageDownloadError("http_404")
+        return tweet_image_text.DownloadedImage(name.encode(), "image/jpeg")
+
+    def upload(self, content, file_name, generation, **kwargs):
+        self.events.append(("저장", len(self.gcs.saves) + 1))
+        new_generation = self.gcs.upload_bytes(content, file_name, generation, **kwargs)
+        self.saved.append(content)
+        return new_generation
+
+    def kinds(self):
+        """events 의 종류만, 잇달아 나온 같은 종류는 하나로"""
+        return [kind for kind, _ in itertools.groupby(kind for kind, _ in self.events)]
+
+    def names(self, kind):
+        return sorted(name for event, name in self.events if event == kind)
+
+    def agg(self):
+        return self.gcs.get(BASE_YMD, AGG_FILE)
+
+
+@pytest.fixture
+def photo_env(gate_env, mocker, monkeypatch):
+    """gate_env 에 가짜 사진 내려받기와 사진을 읽는 가짜 Gemini 를 더하고, 사진 읽기를 운영 기본값(환경 변수 없음)으로 켠다."""
+    monkeypatch.delenv("TWEET_IMAGE_TEXT")
+    env = PhotoEnv(gate_env.data_dir, gate_env.gcs, PhotoGemini(gate_env.time, []), gate_env.time, gate_env.caplog)
+    mocker.patch.object(tweet_summarizer, 'client', env.gemini)
+    mocker.patch.object(tweet_summarizer.gcs_upload_json, 'upload_bytes_if_generation_match', side_effect=env.upload)
+    build = tweet_image_text.build_image_reader
+
+    def build_with_fake_download(*args):
+        reader = build(*args)
+        if reader is not None:
+            reader._download = env.download
+        return reader
+
+    mocker.patch.object(tweet_image_text, 'build_image_reader', side_effect=build_with_fake_download)
+    return env
+
+
+PHOTO_SUMMARY = "Tweet 사진 읽기 집계 - "
+PHOTO_USAGE = "[사진 읽기 사용] gemini-helium - "
+
+
+def _two_photo_users(env):
+    """두 사용자의 글. :return: 사진을 읽기 전의 모습 (image_texts 가 없는 처리 결과)"""
+    posts = {"u1": [_photo_post("1", GOLD, "AB"), _make_post("2", GTE)], "u2": [_photo_post("3", GTE, "C")]}
+    for user, items in posts.items():
+        env.write_user(user, *items)
+    return [{**posts["u1"][0], T: PASSING[T]}, {**posts["u1"][1], **PASSING}, {**posts["u2"][0], **PASSING}]
+
+
+def test_s4_photos_are_read_after_all_summaries_are_saved(photo_env):
+    """S-4: 사진 호출은 모든 사용자의 번역·요약과 사용자별 저장이 끝난 뒤에만 나가고, 그 뒤에 누적 파일을 한 번 더 저장한다."""
+    env = photo_env
+    expected = _two_photo_users(env)
+    expected[0]["image_texts"], expected[2]["image_texts"] = [_item("A"), _item("B")], [_item("C")]
+
+    posts = env.main("u1", "u2")
+
+    split = env.events.index(("저장", 2)) + 1
+    assert [kind for kind, _ in env.events[:split]] == ["요약"] * 4 + ["저장"] + ["요약"] * 3 + ["저장"]
+    assert {kind for kind, _ in env.events[split:-1]} == {"내려받기", "사진"} and env.events[-1] == ("저장", 3)
+    assert env.names("사진") == env.names("내려받기") == ["A", "B", "C"]
+    assert posts == env.agg() == expected
+    assert env.logs("Gemini 호출") == [("INFO", "Tweet 요약 집계 - Gemini 호출: 7회")]      # 사진 호출은 세지 않는다
+
+
+def test_s5_agg_is_saved_once_more_and_next_run_reads_nothing(photo_env):
+    """S-5: 사진 글이 붙으면 직전 저장의 generation 에서 이어 한 번 더 저장한다. 다음 실행은 이어받아 사진 호출도 추가 저장도 없다."""
+    env = photo_env
+    _two_photo_users(env)
+    env.main("u1", "u2")
+    assert env.gcs.saves == [(0, 1), (1, 2), (2, 3)]
+    assert (env.data_dir / AGG_FILE).read_bytes() == env.saved[-1]
+
+    first = env.agg()
+    env.events.clear()
+    env.main("u1", "u2")
+
+    assert env.kinds() == ["저장"] and env.gcs.saves[3:] == [(3, 4), (4, 5)]
+    assert env.agg() == first and env.saved[-1] == env.saved[2]
+
+
+@pytest.mark.parametrize("case", ["no_photo", "all_failed", "already_read"])
+def test_s5_agg_is_not_saved_again_when_nothing_was_added(photo_env, case):
+    """S-5: 붙은 사진 글이 없으면(사진 없음, 모두 실패, 모두 이어받음) 저장 횟수가 지금과 같다."""
+    env = photo_env
+    env.broken = {"A"}
+    env.write_user("u1", _make_post("1", GOLD) if case == "no_photo" else _photo_post("1", GOLD, "A"))
+    env.write_user("u2", _make_post("2", GOLD))
+    if case == "already_read":
+        env.gcs.put(PREV_YMD, AGG_FILE, [_photo_post("1", "예전 원문", "A", image_texts=[_item("A")])])
+
+    env.main("u1", "u2")
+
+    assert env.gcs.saves == [(0, 1), (1, 2)]
+    assert env.names("내려받기") == (["A"] if case == "all_failed" else []) and env.names("사진") == []
+    assert [post.get("image_texts") for post in env.agg()] == [[_item("A")] if case == "already_read" else None, None]
+
+
+def test_s5_conflict_in_the_photo_save_is_merged(photo_env):
+    """S-5: 사진 단계의 저장이 다른 실행과 충돌하면 다시 읽어 합친다. 그 실행의 글도 이번 사진 글도 남고 [중복] 표시는 섞이지 않는다."""
+    env = photo_env
+    _two_photo_users(env)
+    env.gcs.put(PREV_YMD, AGG_FILE, [_make_post("1", GOLD)])
+    other = _make_post("9", "another run", **{T: "다른 실행의 글"})
+    env.gcs.before_save[3] = lambda: env.gcs.put(BASE_YMD, AGG_FILE, [other, *env.agg()])
+
+    posts = env.main("u1", "u2")
+
+    assert env.gcs.saves == [(0, 1), (1, 2), (2, None), (3, 4)]
+    assert env.agg()[3:] == [other] and env.agg()[1:3] == posts[1:]
+    assert [post.get("image_texts") for post in env.agg()] == [[_item("A"), _item("B")], None, [_item("C")], None]
+    assert posts[0][T].startswith("[중복]") and "[중복]" not in env.saved[-1].decode()
+
+
+def test_s6_only_image_texts_differ_from_the_previous_save(photo_env):
+    """S-6: 마지막 저장분에서 image_texts 를 빼면 직전 저장분과 바이트까지 같다. (다른 키의 값·순서, 이번에 처리하지 않은 글도 그대로)"""
+    env = photo_env
+    _two_photo_users(env)
+    old = _photo_post("8", "이번에 처리하지 않은 글", "Old", image_texts=[_item("Old")], extra={"b": 1, "a": 2})
+    env.gcs.put(BASE_YMD, AGG_FILE, [{"title": "키 순서가 다른 글", "url": "https://x.com/u/status/7"}, _make_post("6", "사진 없는 글")])
+    env.main("u1", "u2")
+    previous, last = env.saved[-2:]
+
+    assert previous != last and b"image_texts" not in previous
+    assert tweet_summarizer.serialize_posts(_without_image_texts(json.loads(last))) == previous
+    assert [list(post)[-1] for post in json.loads(last) if "image_texts" in post] == ["image_texts"] * 2
+
+    # 앞 배치의 사진 글이 있던 누적 파일이면 양쪽에서 빼고 견준다
+    env.gcs.put(BASE_YMD, AGG_FILE, [old])
+    env.main("u1", "u2")
+    previous, last = env.saved[-2:]
+    assert json.loads(previous)[-1] == json.loads(last)[-1] == old
+    previous, last = (tweet_summarizer.serialize_posts(_without_image_texts(json.loads(content))) for content in (previous, last))
+    assert previous == last
+
+
+def test_s7_dup_tag_is_not_in_the_last_save(photo_env):
+    """S-7: [중복] 표시는 사진 단계의 저장에도 들어가지 않는다. 메일용 파일에는 표시와 image_texts 가 함께 있다."""
+    env = photo_env
+    expected = _two_photo_users(env)
+    env.gcs.put(PREV_YMD, AGG_FILE, [_make_post("1", "예전 원문"), _make_post("3", "예전 원문")])
+
+    posts = env.main("u1", "u2")
+
+    assert len(env.saved) == 3 and all("[중복]" not in content.decode() for content in env.saved)
+    assert _without_image_texts(env.agg()) == expected
+    assert posts[0][T] == f"[중복] {PASSING[T]}" and posts[2][TITLE] == f"[중복] {PASSING[TITLE]}"
+    assert [post.get("image_texts") for post in posts] == [[_item("A"), _item("B")], None, [_item("C")]]
+
+
+def test_s8_off_has_no_photo_stage_but_carries_over(photo_env, monkeypatch):
+    """S-8: 끄면 내려받기·사진 호출·로그·추가 저장이 없고 저장 내용이 지금과 같다. 이미 읽은 사진 글은 이어받는다."""
+    env = photo_env
+    monkeypatch.setenv("TWEET_IMAGE_TEXT", "off")
+    expected = _two_photo_users(env)
+
+    assert env.main("u1", "u2") == expected
+    assert env.saved == [tweet_summarizer.serialize_posts(expected[:2]), tweet_summarizer.serialize_posts(expected)]
+
+    env.gcs.put(BASE_YMD, AGG_FILE, [_photo_post("3", "예전 원문", "C", image_texts=[_item("C")])])
+    env.main("u1", "u2")
+    expected[2]["image_texts"] = [_item("C")]
+    assert env.agg() == expected and env.gcs.saves[2:] == [(3, 4), (4, 5)]
+    assert env.names("내려받기") == env.names("사진") == [] and env.logs("사진 읽기") == []
+
+
+def test_s9_batch_finishes_when_every_photo_fails(photo_env):
+    """S-9: 사진 단계가 전부 실패해도(내려받기 실패, 모델 실패, 형식이 어긋난 답) 사용자별 저장분은 그대로이고 배치가 정상으로 끝난다."""
+    env = photo_env
+    expected = _two_photo_users(env)
+    env.broken, env.gemini.photos = {"A"}, {"B": None, "C": "I cannot read this image."}
+
+    assert env.main("u1", "u2") == env.agg() == expected
+    assert env.gcs.saves == [(0, 1), (1, 2)]
+    assert env.logs("읽지 못한 사진") == [("INFO", f"{PHOTO_SUMMARY}읽지 못한 사진: 3장 (내려받기 1 · Gemini 1 · 형식 어긋남 1 · 답 버림 0)")]
+
+
+def test_s9_partly_read_post_is_completed_by_the_next_run(photo_env):
+    """S-9: 한 장만 읽은 글은 그 항목만 저장하고, 다음 실행이 빠진 사진만 다시 읽어 image_urls 순서로 채운다."""
+    env = photo_env
+    env.write_user("u1", _photo_post("1", GOLD, "AB"))
+    env.broken = {"A"}
+    env.main("u1")
+    assert env.agg()[0]["image_texts"] == [_item("B")]
+
+    env.broken = set()
+    env.events.clear()
+    env.main("u1")
+    assert env.events == [("저장", 3), ("내려받기", "A"), ("사진", "A"), ("저장", 4)]
+    assert env.agg()[0]["image_texts"] == [_item("A"), _item("B")]
+
+
+class FakeReader:
+    """판독기 대역. fill_posts 는 result 를 돌려주거나(예외면 올리고) 받은 인자와 순서를 남긴다."""
+
+    def __init__(self, env, result):
+        self.events, self.result, self.calls = env.events, result, []
+
+    def fill_posts(self, posts, client=None):
+        self.events.append(("판독", len(posts)))
+        self.calls.append((posts, client))
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+    def log_summary(self):
+        self.events.append(("집계", len(self.calls)))
+
+
+@pytest.mark.parametrize("gcs_mode", [True, False], ids=["gcs", "local"])
+@pytest.mark.parametrize("result", [0, 1, 3])
+def test_s5_reader_result_decides_the_extra_save(photo_env, mocker, gcs_mode, result):
+    """S-5·S-11: 처리한 글 전체와 주입한 클라이언트를 판독기에 넘기고, 집계를 남긴 뒤, 늘어난 글이 있고 gcs_mode 일 때만 저장한다."""
+    env, reader = photo_env, FakeReader(photo_env, result)
+    build = mocker.patch.object(tweet_image_text, 'build_image_reader', return_value=reader)
+    _two_photo_users(env)
+
+    env.main("u1", "u2", gcs_mode=gcs_mode, client=env.gemini)
+
+    build.assert_called_once_with(tweet_summarizer.read_image_text, "gemini-helium")
+    [(posts, client)] = reader.calls
+    assert [post["id"] for post in posts] == ["1", "2", "3"] and client is env.gemini
+    saves = [("저장", 3)] if gcs_mode and result else []
+    assert env.events[env.events.index(("판독", 3)):] == [("판독", 3), ("집계", 1), *saves]
+    assert len(env.gcs.saves) == (2 + len(saves) if gcs_mode else 0)
+
+
+def test_s9_error_in_the_photo_stage_does_not_stop_the_batch(photo_env, mocker):
+    """S-9: fill_posts 가 예외를 던져도 ERROR(스택 포함)와 집계를 남기고, 저장분은 그대로인 채 메일용 파일까지 쓴다."""
+    env = photo_env
+    mocker.patch.object(tweet_image_text, 'build_image_reader', return_value=FakeReader(env, RuntimeError("뜻밖의 오류")))
+    expected = _two_photo_users(env)
+
+    assert env.main("u1", "u2") == env.agg() == expected
+    assert env.events[-3:] == [("저장", 2), ("판독", 3), ("집계", 1)]
+    [record] = [record for record in env.caplog.records if record.levelname == "ERROR"]
+    assert "[사진 읽기]" in record.getMessage() and "RuntimeError: 뜻밖의 오류" in record.getMessage()
+    assert record.exc_info[0] is RuntimeError
+
+
+def test_s9_config_error_in_the_photo_stage_aborts_after_summary(photo_env, mocker):
+    """S-9: 설정 오류는 지금처럼 배치를 끝낸다(종료 코드 1). 사용자별 저장분과 집계는 남고 추가 저장·메일용 파일은 없다."""
+    env = photo_env
+    expected = _two_photo_users(env)
+    clients = [env.gemini] * 7 + [GeminiConfigError("키 없음")] * 3      # 번역·요약 7회 뒤 사진 호출부터 설정 오류
+    mocker.patch.object(tweet_summarizer, 'get_gemini_client', side_effect=clients)
+
+    with pytest.raises(SystemExit) as exit_info:
+        env.main("u1", "u2")
+
+    assert exit_info.value.code == 1
+    assert env.agg() == expected and env.gcs.saves == [(0, 1), (1, 2)]
+    assert not (env.data_dir / "summarized_posts.json").exists()
+    assert len(env.logs(PHOTO_SUMMARY)) == 4 and len(env.logs(PHOTO_USAGE)) == 1
+
+
+def test_s9_failed_photo_save_aborts_but_keeps_summary_and_saved_posts(photo_env):
+    """S-9: 사진 단계의 저장이 실패하면(충돌 3번) 사용자별 저장과 같이 종료 코드 1 이다. 집계는 저장보다 먼저 남고 저장분은 그대로다."""
+    env = photo_env
+    expected = _two_photo_users(env)
+    for n in (3, 4, 5):
+        env.gcs.before_save[n] = lambda: env.gcs.put(BASE_YMD, AGG_FILE, env.agg())
+
+    with pytest.raises(SystemExit) as exit_info:
+        env.main("u1", "u2")
+
+    assert exit_info.value.code == 1
+    assert env.gcs.saves == [(0, 1), (1, 2), (2, None), (3, None), (4, None)] and env.agg() == expected
+    messages = [message for _, message in _logs(env.caplog)]
+    usage_at = next(index for index, message in enumerate(messages) if message.startswith(PHOTO_USAGE))
+    conflict_at = next(index for index, message in enumerate(messages) if "[누적 파일 충돌]" in message)
+    assert usage_at < conflict_at
+
+
+def test_s3_photos_of_empty_and_short_posts_are_read(photo_env):
+    """S-3·S-10: 원문이 비었거나 15자 미만인 글, 한국어 글의 사진도 읽는다. 번역·요약 필드는 지금과 같고 image_texts 가 맨 뒤다."""
+    env = photo_env
+    posts = [_photo_post("1", "", "A"), _photo_post("2", "Q3 results:", "B"), _photo_post("3", KO_MID, "C")]
+    env.write_user("u1", *posts)
+
+    saved = env.main("u1")
+
+    assert saved == env.agg() == [{**posts[0], "image_texts": [_item("A")]}, {**posts[1], "image_texts": [_item("B")]},
+                                  {**posts[2], T: "", "image_texts": [_item("C")]}]
+    assert [list(post)[-1] for post in saved] == ["image_texts"] * 3 and list(saved[2])[-2] == T
+    assert env.names("요약") == []
+
+
+def test_s11_without_gcs_image_texts_are_only_in_the_mail_file(photo_env):
+    """S-11: gcs_mode=False 면 GCS 를 읽지도 쓰지도 않고 작업 폴더의 summarized_posts.json 에만 들어간다."""
+    env = photo_env
+    _two_photo_users(env)
+
+    posts = env.main("u1", "u2", gcs_mode=False)
+
+    assert [post.get("image_texts") for post in posts] == [[_item("A"), _item("B")], None, [_item("C")]]
+    assert env.gcs.downloads == [] and env.gcs.saves == [] and not (env.data_dir / AGG_FILE).exists()
+
+
+def test_s13_reader_follows_environment_on_each_call(photo_env, monkeypatch):
+    """S-13: main 을 부를 때마다 환경 변수를 읽는다. 켜면 끝에 집계 다섯 줄, 끄면 집계가 없고, 모르는 값이면 WARNING 만 남긴다."""
+    env = photo_env
+    env.write_user("u1", _photo_post("1", GOLD, "AB"), _make_post("2", GOLD))
+
+    env.main("u1", gcs_mode=False)
+    logs = _logs(env.caplog)
+    start = next(index for index, (_, message) in enumerate(logs) if message.startswith(PHOTO_SUMMARY))
+    assert [message for _, message in logs[start:start + 4]] == [
+        f"{PHOTO_SUMMARY}사진 있는 글: 1건 (읽을 사진이 없던 글 0건)",
+        f"{PHOTO_SUMMARY}읽은 사진: 2장 (설명·글 2 · 설명만 0 · 글만 0 · 저장할 것 없음 0)",
+        f"{PHOTO_SUMMARY}읽지 못한 사진: 0장 (내려받기 0 · Gemini 0 · 형식 어긋남 0 · 답 버림 0)",
+        f"{PHOTO_SUMMARY}미룬 사진: 0장 (시간 상한 0 · 장수 상한 0 · 잇단 실패 0 · 글당 상한 0)"]
+    assert logs[start + 4][1].startswith(f"{PHOTO_USAGE}2건 · 성공 2건 · 잘림 0건 · API 요청 2회 · 내려받기 0.0MB")
+    assert any("Tweet 요약 집계 - " in message for _, message in logs[:start])      # 요약 집계 다음이다
+
+    for value, warnings in (("off", 0), ("of", 1)):
+        env.caplog.clear()
+        env.events.clear()
+        monkeypatch.setenv("TWEET_IMAGE_TEXT", value)
+        assert all("image_texts" not in post for post in env.main("u1", gcs_mode=False))
+        assert env.names("내려받기") == env.names("사진") == [] and env.logs(PHOTO_SUMMARY) == env.logs(PHOTO_USAGE) == []
+        assert [level for level, _ in env.logs("[사진 읽기]")] == ["WARNING"] * warnings
+
+    env.caplog.clear()
+    monkeypatch.setenv("TWEET_IMAGE_TEXT", "on")
+    env.main("u1", gcs_mode=False)
+    assert env.names("사진") == ["A", "B"] and len(env.logs(PHOTO_SUMMARY)) == 4 and len(env.logs(PHOTO_USAGE)) == 1
+
+
+def test_s13_summary_is_logged_without_photos(photo_env):
+    """S-13: 사진이 있는 글이 없어도 켜져 있으면 집계를 남긴다."""
+    env = photo_env
+    env.write_user("u1", _make_post("1", GOLD))
+
+    env.main("u1")
+
+    assert env.logs(PHOTO_SUMMARY)[0] == ("INFO", f"{PHOTO_SUMMARY}사진 있는 글: 0건 (읽을 사진이 없던 글 0건)")
+    assert len(env.logs(PHOTO_SUMMARY)) == 4 and len(env.logs(PHOTO_USAGE)) == 1
+
+
+# --- 독립 검증(단계 4)에서 더한 테스트. 이름의 v52_N 은 개발 계획서(F2-3) 5.2 의 항목 번호 ---
+
+@pytest.mark.parametrize("broken", [
+    None, "예전 글", 7, {}, {"url": _photo("A"), "text": "글"}, [None], ["예전 글"], [["url"]], [{"url": _photo("A"), "text": "예전 형식"}],
+    [{"url": _photo("A"), "description": None, "text": None}], [{"url": None, "description": "", "text": ""}],
+], ids=["null", "string", "number", "dict", "item_not_in_list", "list_of_null", "list_of_string", "list_of_list", "old_format", "null_parts",
+        "null_url"])
+def test_v52_1_broken_stored_image_texts_do_not_stop_the_batch(photo_env, broken):
+    """5.2-1: 누적 파일의 image_texts 형식이 달라도 배치가 끝까지 돈다. 이번에 처리한 글은 새로 읽고, 처리하지 않은 글의 값은 건드리지 않는다."""
+    env = photo_env
+    untouched = _make_post("8", "이번에 처리하지 않은 글", image_urls=[_photo("Old")], image_texts=broken)
+    env.gcs.put(BASE_YMD, AGG_FILE, [_photo_post("1", GOLD, "AB", **{T: "저장된 번역"}, image_texts=broken), untouched])
+    env.write_user("u1", _photo_post("1", GOLD, "AB"))
+
+    env.main("u1")
+
+    assert env.agg() == [_photo_post("1", GOLD, "AB", **{T: "저장된 번역"}, image_texts=[_item("A"), _item("B")]), untouched]
+    assert env.names("사진") == ["A", "B"] and env.names("요약") == []
+
+
+def test_v52_2_repost_in_the_same_run_is_read_once(photo_env):
+    """5.2-2: 같은 url 의 글이 두 계정에 나오면(원문이 달라도) 사진은 한 번만 읽고 두 글 모두에 항목이 붙는다. 누적 파일에는 한 번 들어간다."""
+    env = photo_env
+    env.write_user("u1", _photo_post("1", GOLD, "AB"), _photo_post("2", "", "C"))
+    env.write_user("u2", _photo_post("1", GOLD + " (edited)", "AB"), _photo_post("2", "", "C"))
+
+    posts = env.main("u1", "u2")
+
+    assert env.names("내려받기") == env.names("사진") == ["A", "B", "C"]
+    assert [post["image_texts"] for post in posts] == [[_item("A"), _item("B")], [_item("C")]] * 2
+    assert [post["id"] for post in env.agg()] == ["1", "2"] and all("image_texts" in post for post in env.agg())
+
+
+def test_v52_5_conflict_with_a_run_that_saved_the_same_post(photo_env):
+    """
+    5.2-5: 충돌한 실행이 같은 글을 사진 글 없이 저장했어도 다시 합친 파일에는 이번 실행의 사진 글이 남는다.
+    두 번 잇달아 충돌해도 같고, 다른 실행의 새 글도 남으며 [중복] 표시는 어느 저장분에도 없다.
+    """
+    env = photo_env
+    expected = _two_photo_users(env)
+    env.gcs.put(PREV_YMD, AGG_FILE, [_make_post(tag, "예전 원문") for tag in "123"])
+    other = _photo_post("9", "another run", "Z", **{T: "다른 실행의 글"}, image_texts=[_item("Z")])
+    for n in (3, 4):
+        env.gcs.before_save[n] = lambda n=n: env.gcs.put(BASE_YMD, AGG_FILE, [{**expected[0], T: f"다른 실행의 번역 {n}"}, other])
+
+    posts = env.main("u1", "u2")
+
+    expected[0]["image_texts"], expected[2]["image_texts"] = [_item("A"), _item("B")], [_item("C")]
+    assert [saved for _, saved in env.gcs.saves[2:]] == [None, None, env.gcs.generation(BASE_YMD, AGG_FILE)]
+    assert env.agg() == [*expected, other]
+    assert all("[중복]" not in content.decode() for content in env.saved) and posts[0][T].startswith("[중복]")
+    assert env.names("사진") == ["A", "B", "C"]             # 다시 합칠 때 사진을 다시 읽지 않는다
+
+
+@pytest.mark.parametrize("photos", [False, True], ids=["no_photo", "photo"])
+def test_on_and_off_make_the_same_summaries(photo_env, monkeypatch, photos):
+    """켜고 끈 실행의 번역·요약 요청(프롬프트·모델·설정)과 사용자별 저장분이 바이트까지 같다. 사진 있는 글이 없으면 저장 횟수도 같다."""
+    env, seen = photo_env, []
+    env.write_user("u1", _make_post("1", GOLD, image_urls=[_photo("A")] if photos else []), _make_post("2", KO_LONG))
+    env.write_user("u2", _make_post("3", GTE))
+    for value in ("off", "on"):
+        monkeypatch.setenv("TWEET_IMAGE_TEXT", value)
+        env.gcs.store.clear()
+        env.saved.clear()
+        env.gemini.requests.clear()
+        posts = env.main("u1", "u2")
+        requests = [(request["model"], request["prompt"], repr(request["config"])) for request in env.gemini.requests]
+        seen.append((requests, list(env.saved), posts))
+
+    (off_requests, off_saved, off_posts), (on_requests, on_saved, on_posts) = seen
+    # 요청 설정의 시간 한도는 가짜 시계라 같다
+    assert on_requests == off_requests and len(off_requests) == 6
+    assert len(off_saved) == 2 and on_saved[:2] == off_saved and len(on_saved) == (3 if photos else 2)
+    assert _without_image_texts(on_posts) == off_posts
+
+
+def test_photo_stage_with_model_outage_leaves_saved_files_as_they_were(photo_env):
+    """모델 장애(시간 초과)로 사진 단계가 전부 실패해도 저장분·메일용 파일은 끈 실행과 같고, 요청은 동시 수를 넘지 않는다."""
+    env = photo_env
+    names = [f"P{n}" for n in range(24)]
+    env.gemini.photos = {name: httpx2.ReadTimeout("timed out") for name in names}
+    posts = [_photo_post(str(n), "", names[n * 4:n * 4 + 4]) for n in range(6)]
+    env.write_user("u1", *posts)
+
+    assert env.main("u1") == env.agg() == posts
+    assert env.gcs.saves == [(0, 1)]
+    assert 1 <= len(env.names("사진")) <= 6                     # 쿨다운이 걸린 뒤에는 요청을 보내지 않는다
+    assert tweet_summarizer._gemini_blocked_until == 0.0

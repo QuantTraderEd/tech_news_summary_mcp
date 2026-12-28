@@ -632,3 +632,13 @@ def _tweet_quality_gate_off(monkeypatch):
     게이트를 시험하는 테스트만 이 환경 변수를 따로 정하거나 지운다.
     """
     monkeypatch.setenv("TWEET_QUALITY_GATE", "off")
+
+
+@pytest.fixture(autouse=True)
+def _tweet_image_text_off(monkeypatch):
+    """
+    일일 요약의 사진 읽기(tweet_image_text.build_image_reader)를 기본으로 끈다. 운영 기본값은 on 이다.
+    글에 image_urls 가 있는 main 테스트가 사진을 실제로 내려받으려 하기 때문이다.
+    사진 읽기를 시험하는 테스트만 이 환경 변수를 따로 정하거나 지운다.
+    """
+    monkeypatch.setenv("TWEET_IMAGE_TEXT", "off")
