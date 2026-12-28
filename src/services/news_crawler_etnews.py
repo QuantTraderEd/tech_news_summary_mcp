@@ -91,9 +91,11 @@ class NewsCrawlerEtnews:
         주어진 URL의 HTML 콘텐츠를 가져옵니다.
         요청마다 헤더를 새로 만들고(한 요청의 재시도는 같은 헤더), 결과를 연속 실패 차단 장치에 넣습니다.
         재시도까지 하고도 실패한 요청만 실패로 셉니다. 403·404 처럼 재시도하지 않는 오류는 곧바로 돌아와 세지 않습니다.
+        개발 VM 에서는 보내기 직전에 잠시 쉽니다(재시도 사이에는 더하지 않는다). 운영에서는 쉬지 않습니다.
         :param url: HTML을 가져올 URL
         :return: 성공 시 HTML 문자열, 실패 시 None
         """
+        news_crawler_common.wait_before_request()
         self._update_headers()
         try:
             response = news_crawler_common.get_with_retry(url, self.headers)
@@ -285,6 +287,11 @@ def main(target_section: str, base_ymd: str):
     crawler = NewsCrawlerEtnews(ETNEWS_URL)
     crawler.set_target_date_range(start_date, end_date)
     
+    if news_crawler_common.request_delay_enabled():
+        min_delay, max_delay = news_crawler_common.DEV_VM_REQUEST_DELAY_RANGE_SEC
+        logger.info(f"개발 VM 요청 대기: 요청마다 {min_delay:g}~{max_delay:g}초를 쉽니다 "
+                    f"({news_crawler_common.REQUEST_DELAY_ENV} 로 끌 수 있음)")
+
     try:
         logger.info(f"--- Fetching recent articles from {ETNEWS_URL} ---")
         articles = crawler.fetch_articles(target_page_num=ETNEWS_MAX_PAGES)

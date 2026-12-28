@@ -879,7 +879,7 @@ def test_script_rejects_removed_automotive_section(monkeypatch, capsys):
     """자동차는 명령줄에서도 받지 않는다."""
     assert "invalid choice" in _run_as_script(monkeypatch, capsys, "자동차")
 
-# --- 개발 VM 요청 대기는 ZDNet 만 ---
+# --- 개발 VM 요청 대기는 ZDNet·ETNews 만 (디일렉은 쉬지 않는다) ---
 
 def test_thelec_requests_do_not_wait_even_when_request_delay_is_on(monkeypatch, mock_get, mock_sleep, ranged_crawler):
     """요청 대기를 켜도 디일렉은 목록·기사 요청 앞에서 쉬지 않는다."""
