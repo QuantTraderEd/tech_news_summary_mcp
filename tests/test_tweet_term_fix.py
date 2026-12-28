@@ -239,6 +239,17 @@ def test_cybercab_is_unified_only_when_source_has_it():
         assert tf.fix_text(value, source, TERMS) == (value, [])
 
 
+def test_cybercab_unification_leaves_robotaxi_alone():
+    # 저장된 번역(2026-12-24)의 문장: 한 값에 여러 번 나와도 모두 고치고, 함께 나오는 로보택시(Robotaxi)는 바꾸지 않는다
+    source = ("Tesla registered a record 416 Cybercabs for its Robotaxi fleet in Texas this morning. Tesla has now registered "
+              "a total of 2,862 Cybercab and Model Y robotaxis to date in the state, with 74% being Cybercabs.")
+    value = ("로보택시 플릿을 위해 기록적인 416대의 사이버택시를 등록했습니다. 총 2,862대의 사이버택시 및 모델 Y 로보택시를 등록했으며, "
+             "이 중 74%가 사이버택시입니다.")
+    assert fix(value, source) == (
+        "로보택시 플릿을 위해 기록적인 416대의 사이버캡을 등록했습니다. 총 2,862대의 사이버캡 및 모델 Y 로보택시를 등록했으며, "
+        "이 중 74%가 사이버캡입니다.")
+
+
 # ------------------------------------------------------------------ 조사
 
 @pytest.mark.parametrize("value, expected", [
