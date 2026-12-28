@@ -98,14 +98,25 @@ TWEET_BATCHES = [
 ]
 
 
+# 쿠키 파일을 내려받지 못하면 BatchFailed 로 알리는 배치. 나머지는 조용히 돌아온다
+BATCHES_RAISING_ON_COOKIE_FAILURE = ("run_tweet_batch", "run_tweet_2nd_batch")
+
+
 @pytest.mark.parametrize("batch_name, args", TWEET_BATCHES)
 def test_tweet_batch_stops_when_cookie_download_fails(caplog, batch_name, args):
-    """쿠키 파일을 내려받지 못하면 [쿠키 파일 오류] 로그를 남기고 수집·요약을 실행하지 않는다."""
+    """
+    쿠키 파일을 내려받지 못하면 [쿠키 파일 오류] 로그를 남기고 수집·요약을 실행하지 않는다.
+    정기 배치(tweet, tweet_2nd)는 BatchFailed 를 올리고, 단일 계정 배치는 조용히 돌아온다.
+    """
     with patch("src.main.download_tweet_cookies", return_value=False), \
          patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
          patch("src.main.tweet_summarizer.main") as mock_summary_main, \
          patch("src.main.count_tweet_posts") as mock_count:
-        getattr(app_main, batch_name)(*args)
+        if batch_name in BATCHES_RAISING_ON_COOKIE_FAILURE:
+            with pytest.raises(app_main.BatchFailed):
+                getattr(app_main, batch_name)(*args)
+        else:
+            getattr(app_main, batch_name)(*args)
 
     mock_scrape_main.assert_not_called()
     mock_summary_main.assert_not_called()
@@ -532,7 +543,8 @@ def test_unknown_collector_value_still_stops_when_cookie_download_fails(monkeypa
     with patch("src.main.download_tweet_cookies", return_value=False), \
          patch("src.main.tweet_scrapper_post.main") as mock_scrape_main, \
          patch("src.main.tweet_summarizer.main") as mock_summary_main:
-        app_main.run_tweet_batch()
+        with pytest.raises(app_main.BatchFailed):
+            app_main.run_tweet_batch()
 
     mock_scrape_main.assert_not_called()
     mock_summary_main.assert_not_called()
@@ -989,7 +1001,7 @@ def test_every_tweet_batch_removes_its_temp_work_dir(temp_root, batch_name, args
 
 @pytest.mark.parametrize("batch_name, args", TWEET_BATCHES + [("run_tweet_rerun_batch", (RERUN_YMD,))])
 def test_early_return_removes_temp_work_dir(temp_root, batch_name, args):
-    """쿠키를 내려받지 못했거나(수집 배치) GCS 에 수집 파일이 없어(rerun) 중간에 돌아가도 임시 폴더가 남지 않는다."""
+    """쿠키를 내려받지 못했거나(수집 배치) GCS 에 수집 파일이 없어(rerun) 중간에 멈춰도(BatchFailed 포함) 임시 폴더가 남지 않는다."""
     during = []
 
     def stop(result):
@@ -1000,7 +1012,11 @@ def test_early_return_removes_temp_work_dir(temp_root, batch_name, args):
 
     with patch("src.main.download_tweet_cookies", side_effect=stop(False)), \
          patch("src.main.gcs_download_json.download_gcs_posts_json_to_local", side_effect=stop([])):
-        getattr(app_main, batch_name)(*args)
+        if batch_name in BATCHES_RAISING_ON_COOKIE_FAILURE:
+            with pytest.raises(app_main.BatchFailed):
+                getattr(app_main, batch_name)(*args)
+        else:
+            getattr(app_main, batch_name)(*args)
 
     assert during == [1]
     assert os.listdir(temp_root) == []
