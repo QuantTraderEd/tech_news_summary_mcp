@@ -5,7 +5,7 @@ import logging
 import traceback
 import re
 import json
-import time  # 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
+import time  # 요청 대기와 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
 import datetime as dt
 
 from typing import List, Dict
@@ -41,8 +41,9 @@ REQUEST_TIMEOUT_SEC = news_crawler_common.REQUEST_TIMEOUT_SEC
 MAX_REQUEST_ATTEMPTS = news_crawler_common.MAX_REQUEST_ATTEMPTS
 RETRY_BACKOFF_SEC = news_crawler_common.RETRY_BACKOFF_SEC
 
-# 목록을 읽는 최대 쪽수
-ZDNET_MAX_PAGES = 8
+# 목록을 읽는 최대 쪽수. 요청 수를 줄이려고 낮게 둔 값이다.
+# 글이 가장 많은 컴퓨팅 섹션이 하루 약 30건이라 2쪽(40건)이면 하루치를 덮는다.
+ZDNET_MAX_PAGES = 2
 # 목록 쪽 요청이 이만큼 이어서 실패하면 목록 읽기를 멈춘다.
 MAX_CONSECUTIVE_PAGE_FAILURES = 2
 
@@ -82,7 +83,9 @@ class NewsCrawler_ZDNet:
         """
         헤더를 새로 만들어 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
         재시도 대상과 실패 시 던지는 예외는 news_crawler_common.get_with_retry() 를 따릅니다.
+        개발 VM 에서는 보내기 직전에 잠시 쉽니다(재시도 사이에는 더하지 않는다). 운영에서는 쉬지 않습니다.
         """
+        news_crawler_common.wait_before_request()
         self._update_headers()
         return news_crawler_common.get_with_retry(url, self.headers)
 
@@ -130,6 +133,7 @@ class NewsCrawler_ZDNet:
         """
         목록 화면에서 수집 기간(start_date ~ end_date) 안의 기사를 뽑습니다.
         sub_news·top_news 는 모바일 화면에만 있는 영역이고 1쪽에서만 읽습니다.
+        1쪽의 회전 목록(div.featured-carousel)도 읽습니다. newskey 화면은 가장 새 기사를 여기에만 싣습니다.
         """
         page_articles = []
 
@@ -214,7 +218,42 @@ class NewsCrawler_ZDNet:
                 })
             else:
                 logger.debug(f"Skipping old article: {title} ({published_datetime})")
-            
+
+        # 1쪽 맨 위의 회전 목록. 같은 URL 이면 dedupe_by_url 이 바이라인 날짜를 쓴 newsPost 항목을 남기도록 맨 뒤에 붙인다.
+        carousel_items = soup.select('div.featured-carousel div.item') if page == 1 else []
+        for item in carousel_items:
+            link_tag = item.select_one('a.story-link[href]') or item.select_one('a[href]')
+            article_link = link_tag.get('href') if link_tag else None
+            title_tag = item.find('h3')
+            title = title_tag.get_text(strip=True) if title_tag else None
+            author_tag = item.select_one('p.top_reporter')
+            author = author_tag.get_text() if author_tag else ""
+            # 회전 목록에는 날짜 글이 없어 주소의 no= 에서 읽는다.
+            article_datetime = self._parse_date_from_link(article_link) if article_link else None
+
+            logger.info("=========================")
+            logger.info(f'title: {title}')
+            logger.info(f'link: {article_link}')
+            logger.info(f'article_datetime: {article_datetime}')
+
+            if not title or not article_link:
+                logger.debug(f"news item: {item.prettify()}")
+                logger.info("skip article post...")
+                continue
+
+            # Check if the article is within from start_date to end_date
+            published_datetime = kst_timezone.localize(article_datetime)
+            if published_datetime >= self.start_date and published_datetime <= self.end_date:
+                page_articles.append({
+                    "title": title,
+                    "url": base_domain + article_link,
+                    "published_date": published_datetime.strftime('%Y-%m-%d'),
+                    "author": news_crawler_common.strip_reporter_suffix(author),
+                    "content": ""  # 내용은 fetch_article_content에서 채움
+                })
+            else:
+                logger.debug(f"Skipping old article: {title} ({published_datetime})")
+
         return page_articles
 
     def fetch_articles(self, max_pages: int = ZDNET_MAX_PAGES) -> List[Dict[str, str]]:
@@ -260,7 +299,8 @@ class NewsCrawler_ZDNet:
             seen_urls |= page_urls
 
             if page == max_pages:
-                logger.warning(f"쪽수 상한({max_pages}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {url}")
+                # 상한을 일부러 낮게 두어 날마다 닿는 섹션이 있고 그 뒤의 글은 앞선 날 받은 것이라 WARNING 으로 남기지 않는다.
+                logger.info(f"쪽수 상한({max_pages}쪽)에 닿았습니다. 수집 기간의 기사가 더 있을 수 있습니다: {url}")
 
         return news_crawler_common.dedupe_by_url(news_list)
 
@@ -360,6 +400,11 @@ def main(target_section: str, base_ymd: str):
     crawler = NewsCrawler_ZDNet(ZDNET_URL)
     crawler.set_target_date_range(start_date, end_date)
     
+    if news_crawler_common.request_delay_enabled():
+        min_delay, max_delay = news_crawler_common.DEV_VM_REQUEST_DELAY_RANGE_SEC
+        logger.info(f"개발 VM 요청 대기: 요청마다 {min_delay:g}~{max_delay:g}초를 쉽니다 "
+                    f"({news_crawler_common.REQUEST_DELAY_ENV} 로 끌 수 있음)")
+
     try:
         logger.info(f"--- Fetching recent articles from {ZDNET_URL} ---")
         articles = crawler.fetch_articles()
