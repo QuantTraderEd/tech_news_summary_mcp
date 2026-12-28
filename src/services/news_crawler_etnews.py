@@ -226,10 +226,11 @@ class NewsCrawlerEtnews:
     
     def fetch_article_content(self, article_url: str) -> str:
         """
-        개별 기사 페이지를 가져와 본문 텍스트를 파싱합니다. 요청이 이어서 실패해 차단된 뒤에는 요청하지 않습니다.
+        개별 기사 페이지를 가져와 본문 텍스트를 파싱합니다. 부제가 있으면 본문 앞에 붙입니다.
+        요청이 이어서 실패해 차단된 뒤에는 요청하지 않습니다.
         (실패 문구를 바꾸면 news_summarizer.has_usable_content() 의 판별 값도 함께 바꿔야 한다)
         :param article_url: 기사 페이지 URL
-        :return: 기사 본문 텍스트. 본문을 받지 못하면 그 이유를 적은 문구
+        :return: 기사 본문 텍스트(부제 포함). 본문을 받지 못하면 그 이유를 적은 문구
         """
         if self._guard.blocked:
             return "Content not found. (request fail!!)"
@@ -252,7 +253,12 @@ class NewsCrawlerEtnews:
             
             # 텍스트 추출 및 공백 정리
             text = content_div.get_text(separator='\n', strip=True)
-            return text
+
+            # 데스크톱 화면은 부제가 본문 상자 밖, 그 앞의 형제 h3 에 있다.
+            # 본문 앞에 붙여, 모바일 화면으로 받아 저장해 온 본문과 같은 형태(부제 줄 + 본문)를 지킨다.
+            subtitle_tag = content_div.find_previous_sibling('h3')
+            subtitle = subtitle_tag.get_text(separator='\n', strip=True) if subtitle_tag else ""
+            return '\n'.join(part for part in (subtitle, text) if part)
         
         return "Content not found."
 

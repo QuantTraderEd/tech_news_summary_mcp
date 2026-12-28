@@ -43,7 +43,9 @@ RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
 MAX_CONSECUTIVE_FAILURES = 3
 
 # 개발 VM 에서만 요청 하나를 보내기 직전에 쉬는 시간(초)의 범위. 이 안에서 무작위로 뽑는다.
-# 개발 VM 의 Cloud NAT 는 같은 목적지로 120초 안에 새 접속을 64개까지만 열어 준다. 3초 이상 띄우면 이 한도에 걸리지 않는다.
+# 개발 VM 의 Cloud NAT 는 같은 목적지로 120초 안에 새 접속을 64개까지만 열어 준다.
+# 요청 하나에 접속을 1개 여는 ZDNet 은 3초 이상 띄우면 이 한도에 걸리지 않는다. ETNews 는 www 로 넘어가는 리다이렉트 때문에
+# 접속을 2개 열지만, 기사 뒤의 1~3초 대기가 더해져 실제 확인(2026-12-28)에서 125초 구간의 새 접속이 최대 46개였다.
 DEV_VM_REQUEST_DELAY_RANGE_SEC = (3.0, 5.0)
 # 요청 대기를 켜고 끄는 환경 변수: auto(기본, 개발 VM 이면 켜짐), on, off
 REQUEST_DELAY_ENV = "NEWS_CRAWLER_REQUEST_DELAY"

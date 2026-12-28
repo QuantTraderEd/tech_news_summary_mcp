@@ -833,3 +833,84 @@ def test_list_request_after_block_still_waits_on_dev_vm(mock_get, mock_sleep, cr
 
     assert requested_urls(mock_get) == [page_url(1)]
     assert mock_sleep.call_args_list == [call(3.04)]
+
+# --- 부제: 본문 상자 앞의 형제 h3 ---
+
+ARTICLE_HEADER = '<div class="article_header"><h2>지어낸 기사 제목</h2></div>'
+SUBTITLE_H3 = "<h3>지어낸 부제 첫 줄<br/>지어낸 부제 둘째 줄</h3>"
+SUBTITLE_TEXT = "지어낸 부제 첫 줄\n지어낸 부제 둘째 줄"
+BODY_HTML = "<p>첫째 문단이다.</p>\n<p>둘째 문단이다.</p>"
+
+def article_body(inner=BODY_HTML):
+    """본문 상자. 본문에서 지우는 사진과 광고도 넣는다."""
+    return f"""
+    <div class="article_body" id="articleBody">
+      <figure><img src="photo.jpg" alt=""><figcaption>지어낸 사진 설명</figcaption></figure>
+      {inner}
+      <div class="ad">광고 글</div>
+    </div>
+    """
+
+def article_page(*parts):
+    """데스크톱 기사 화면. parts 는 article 바로 아래에 차례로 들어간다."""
+    return f"<html><body><article>{''.join(parts)}</article></body></html>"
+
+@pytest.mark.parametrize("html", [
+    article_page(ARTICLE_HEADER, SUBTITLE_H3, article_body()),
+    article_page(ARTICLE_HEADER, SUBTITLE_H3, '<div class="bnr_view">배너 글</div>', article_body()),
+], ids=["just_before_body", "banner_between"])
+def test_subtitle_is_put_before_body(mock_get, crawler, html):
+    """본문 상자 앞의 형제 h3 를 부제로 붙인다. <br/> 는 줄바꿈이 되고, 사이에 낀 다른 형제의 글은 넣지 않는다."""
+    mock_get.return_value = make_response(html)
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == SUBTITLE_TEXT + "\n" + ARTICLE_TEXT
+
+@pytest.mark.parametrize("html", [
+    article_page(ARTICLE_HEADER, article_body()),
+    article_page(ARTICLE_HEADER, "<h3> <br/> </h3>", article_body()),
+    article_page(ARTICLE_HEADER, article_body(), SUBTITLE_H3),
+    article_page(f'<div class="article_header"><h2>지어낸 기사 제목</h2>{SUBTITLE_H3}</div>', article_body()),
+    SUBTITLE_H3 + article_page(ARTICLE_HEADER, article_body()),
+], ids=["no_h3", "empty_h3", "h3_after_body", "h3_in_header", "h3_outside_article"])
+def test_content_is_body_only_without_subtitle(mock_get, crawler, html):
+    """부제가 없거나 비어 있으면 본문만 돌려준다. 본문 뒤의 h3 와 본문의 형제가 아닌 h3 는 부제로 보지 않는다."""
+    mock_get.return_value = make_response(html)
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == ARTICLE_TEXT
+
+def test_h3_inside_body_stays_in_place(mock_get, crawler):
+    """본문 상자 안의 h3 는 소제목이므로 본문의 제자리에 그대로 둔다."""
+    mock_get.return_value = make_response(article_page(
+        ARTICLE_HEADER, article_body("<p>첫째 문단이다.</p><h3>지어낸 소제목</h3><p>둘째 문단이다.</p>")))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == "첫째 문단이다.\n지어낸 소제목\n둘째 문단이다."
+
+@pytest.mark.parametrize("subtitle, expected", [(SUBTITLE_H3, SUBTITLE_TEXT), ("<h3></h3>", ""), ("", "")],
+                         ids=["subtitle_only", "empty_h3", "no_h3"])
+def test_empty_body_adds_no_blank_line(mock_get, crawler, subtitle, expected):
+    """본문이 비어 있으면 부제만 돌려주고 빈 줄을 덧붙이지 않는다. 부제도 없으면 빈 글이다."""
+    mock_get.return_value = make_response(article_page(ARTICLE_HEADER, subtitle, article_body(inner="")))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == expected
+
+def test_subtitle_without_body_box_is_not_found(mock_get, crawler):
+    """본문 상자가 없으면 부제가 있어도 본문을 찾지 못한 것으로 본다."""
+    mock_get.return_value = make_response(article_page(ARTICLE_HEADER, SUBTITLE_H3))
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == "Content not found."
+
+def test_main_saves_subtitle_with_body(mock_get, run_main, crawler_log):
+    """저장하는 content 에 부제가 들어간다. 부제만 있는 기사는 본문 빈 기사로 세지 않는다."""
+    pages = {
+        page_url(1): list_page(list_item(101), list_item(102), list_item(103)),
+        page_url(2): LAST_PAGE,
+        SITE_URL + "101": article_page(ARTICLE_HEADER, SUBTITLE_H3, article_body()),
+        SITE_URL + "102": article_page(ARTICLE_HEADER, SUBTITLE_H3, article_body(inner="")),
+        SITE_URL + "103": article_page(ARTICLE_HEADER, article_body(inner="")),
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    _, saved = run_main()
+
+    assert [a['content'] for a in saved] == [SUBTITLE_TEXT + "\n" + ARTICLE_TEXT, SUBTITLE_TEXT, ""]
+    assert "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 3건, 본문 빈 기사 1건" in messages(crawler_log, "INFO")
