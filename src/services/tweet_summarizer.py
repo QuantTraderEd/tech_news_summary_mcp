@@ -30,6 +30,7 @@ site.addsitedir(pjt_home_path)
 from src.services import gcs_upload_json
 from src.services import gcs_download_json
 from src.services import gemini_config
+from src.services import tweet_image_text
 from src.services import tweet_quality_check
 from src.services import tweet_scrapper_post
 from src.services import tweet_term_fix
@@ -202,7 +203,7 @@ def _remaining_timeout_ms(deadline: float) -> int:
     """
     return max(int((deadline - time.monotonic()) * 1000), 0)
 
-def _gemini_request_config(timeout_ms: int, thinking_level: str = None):
+def _gemini_request_config(timeout_ms: int, thinking_level: str = None, max_output_tokens: int = None):
     """
     generate_content 한 번에 쓸 요청 설정을 만듭니다.
       - timeout: 응답 대기 시간(밀리초). SDK 는 이 값이 0 이나 None 이면 시간 제한 없이 기다리므로 1 이상만 넘긴다.
@@ -211,8 +212,13 @@ def _gemini_request_config(timeout_ms: int, thinking_level: str = None):
         (후속 요청마다 timeout 이 새로 적용되어 호출당 시간 한도를 넘길 수 있으므로)
       - cache_control(mode=OFF): 게시물마다 프롬프트가 달라 프리픽스 캐시 쓰기가 불필요하므로 요청 단위 캐시 쓰기를 끈다.
       - thinking_config: thinking_level(생각 수준)을 줄 때만 넣는다.
+      - max_output_tokens: 답의 토큰 수 상한. 값을 줄 때만 넣는다.
     """
-    thinking = {} if thinking_level is None else {"thinking_config": types.ThinkingConfig(thinking_level=thinking_level)}
+    optional = {}
+    if thinking_level is not None:
+        optional["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+    if max_output_tokens is not None:
+        optional["max_output_tokens"] = max_output_tokens
     return types.GenerateContentConfig(
         http_options=types.HttpOptions(
             timeout=timeout_ms,
@@ -220,7 +226,7 @@ def _gemini_request_config(timeout_ms: int, thinking_level: str = None):
         ),
         automatic_continuation=False,
         cache_control=types.RequestCacheControl(mode=types.RequestCacheControlMode.OFF),
-        **thinking,
+        **optional,
     )
 
 def _describe_empty_response(response) -> str:
@@ -230,6 +236,23 @@ def _describe_empty_response(response) -> str:
     block_reason = getattr(prompt_feedback, "block_reason", None)
     finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
     return f"block_reason={block_reason}, finish_reason={finish_reason}"
+
+# 답이 도중에 끊긴 것으로 보지 않는 종료 사유: 정상 종료, 미지정
+_NOT_CUT_FINISH_REASONS = (types.FinishReason.STOP, types.FinishReason.FINISH_REASON_UNSPECIFIED)
+
+def _is_cut_answer(response) -> bool:
+    """
+    첫 번째 후보의 답이 도중에 끊겼는지. SDK 가 아는 종료 사유 가운데 정상 종료·미지정이 아닌 것(출력 토큰 상한 MAX_TOKENS,
+    안전 필터 SAFETY, 저작물 인용 RECITATION 등)이면 True. 종료 사유를 읽을 수 없는 응답이면 False
+    """
+    try:
+        finish_reason = response.candidates[0].finish_reason
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return False
+    # SDK 의 FinishReason 은 문자열 enum 이라 이름 문자열("MAX_TOKENS")도 같은 값으로 찾는다. 모르는 이름도 enum 값으로 만들어 오므로
+    # 자료형이 아니라 이름 목록으로 확인한다
+    return (isinstance(finish_reason, str) and finish_reason in types.FinishReason.__members__
+            and finish_reason not in _NOT_CUT_FINISH_REASONS)
 
 def _gemini_error_name(exc) -> str:
     """로그에서 오류 종류를 알아볼 이름: API 오류는 HTTP 상태 코드(예: 429), 전송 계층 오류는 예외 클래스 이름(예: ConnectError)"""
@@ -287,7 +310,8 @@ def _block_gemini_calls(reason: str, cooldown_key: str = None):
         logger.error(f"{reason} -> 이후 {GEMINI_COOLDOWN:.0f}초 동안 '{cooldown_key}' 용 Gemini API 호출만 건너뜁니다.")
 
 def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level: str = None,
-                    time_limit: float = None, cooldown_key: str = None, usage: Counter = None):
+                    time_limit: float = None, cooldown_key: str = None, usage: Counter = None,
+                    max_output_tokens: int = None):
     """
     주어진 프롬프트로 Gemini API를 호출하고 결과를 반환합니다. 실패하면 API_ERROR_TEXT 를 반환합니다.
 
@@ -307,7 +331,8 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
     (HttpRetryOptions)이 있으면 SDK 안에서 재시도합니다. 그래서 요청마다 남은 시간을 응답 대기 시간(밀리초)으로
     넘기고 SDK 자체 재시도는 꺼서(_gemini_request_config), 대기와 재시도를 모두 이 함수 안에서만 관리합니다.
 
-    :param str prompt_text: Gemini API 에 전달할 프롬프트 텍스트
+    :param prompt_text: Gemini API 에 전달할 프롬프트 텍스트. SDK 의 contents 로 그대로 넘기므로 [사진 조각(types.Part), 프롬프트]
+                        목록도 된다 (read_image_text)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
     :param str model: 사용할 모델. None 이면(일일 배치의 첫 요청) GEMINI_MODEL
     :param str thinking_level: 생각 수준 (예: "MINIMAL"). None 이면(일일 배치의 첫 요청) 요청에 넣지 않는다
@@ -317,7 +342,9 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
                              전역 쿨다운 중에는 이름을 준 호출도 건너뛴다.
     :param Counter usage: 주면 이 호출이 실제로 쓴 양을 더한다. API 요청을 보내지 않은 호출은 세지 않는다.
                           calls(요청을 한 번이라도 보냈으면 1), requests(보낸 요청 수, 재시도 포함),
-                          succeeded(공백이 아닌 글자가 있는 글이 돌아왔으면 1)
+                          succeeded(공백이 아닌 글자가 있는 글이 돌아왔으면 1),
+                          cut(답이 도중에 끊겼으면 1, _is_cut_answer. 글이 없는 응답이어도 센다)
+    :param int max_output_tokens: 답의 토큰 수 상한 (생각 토큰 포함). None 이면(번역·요약) 요청에 넣지 않는다
     :raises gemini_config.GeminiConfigError: client 가 None 이고 config.json 또는 API 키가 유효하지 않을 때
                                              API_ERROR_TEXT 로 삼키거나 쿨다운을 걸지 않고 그대로 전파합니다.
     """
@@ -351,8 +378,10 @@ def call_gemini_api(prompt_text, client=None, model: str = None, thinking_level:
             response = active_client.models.generate_content(
                 model=model or GEMINI_MODEL,
                 contents=prompt_text,
-                config=_gemini_request_config(timeout_ms, thinking_level),
+                config=_gemini_request_config(timeout_ms, thinking_level, max_output_tokens),
             )
+            if usage is not None and _is_cut_answer(response):
+                usage["cut"] += 1
             text = response.text
             if text is None:
                 # 안전 필터 차단 등으로 응답에 텍스트가 없음 (구 SDK 는 이때 response.text 에서 ValueError 를 냈다)
@@ -693,6 +722,32 @@ def build_quality_gate():
         return None
     return QualityGate(mode, terms)
 
+# --- 첨부 사진 읽기 ---
+#
+# main 이 모든 사용자의 번역·요약을 저장한 뒤, 이번 실행에서 처리한 글의 첨부 사진을 읽어 image_texts 필드에 넣는다.
+# 내려받기, 답 정리, 여러 장을 동시에 읽는 판독기는 tweet_image_text 에 있고, 여기에는 판독기에 넘길 Gemini 호출만 둔다.
+
+IMAGE_TEXT_MODEL = "gemini-helium"
+IMAGE_TEXT_THINKING_LEVEL = "MINIMAL"
+IMAGE_TEXT_COOLDOWN_KEY = "image_text"  # 사진 읽기의 포기·시간 초과가 번역·요약 호출을 막지 않도록 쿨다운을 따로 둔다
+IMAGE_TEXT_CALL_TIME_LIMIT = 45.0       # 사진 한 장의 Gemini 호출 시간 한도(초)
+IMAGE_TEXT_MAX_OUTPUT_TOKENS = 8192     # 답의 토큰 수 상한. 생각 토큰도 여기에 들어가 2,048 에서는 표 한 장이 잘렸다
+
+def read_image_text(image_bytes: bytes, mime_type: str, usage: Counter, client=None) -> str | None:
+    """
+    사진 한 장을 Gemini 에 보내 내용을 글로 받습니다. (tweet_image_text.ImageTextReader 의 read_image)
+    여러 스레드에서 동시에 불립니다. 스레드끼리 함께 쓰는 것은 Gemini 클라이언트와 쿨다운 시각뿐이고 usage 는 사진마다 따로 받습니다.
+    :param Counter usage: call_gemini_api 의 usage
+    :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 get_gemini_client() 로 지연 초기화합니다.
+    :return: 모델의 답 그대로. 실패했거나 공백뿐이면 None
+    :raises gemini_config.GeminiConfigError: 설정 오류는 그대로 올립니다.
+    """
+    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+    answer = call_gemini_api([image_part, tweet_image_text.IMAGE_TEXT_PROMPT], client=client, model=IMAGE_TEXT_MODEL,
+                             thinking_level=IMAGE_TEXT_THINKING_LEVEL, time_limit=IMAGE_TEXT_CALL_TIME_LIMIT,
+                             cooldown_key=IMAGE_TEXT_COOLDOWN_KEY, usage=usage, max_output_tokens=IMAGE_TEXT_MAX_OUTPUT_TOKENS)
+    return answer if _is_usable_answer(answer) else None
+
 def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict = None, stats: Counter = None, client=None,
                   extra_instructions: dict = None, gemini_options: dict = None, quality_gate: QualityGate = None):
     """
@@ -707,6 +762,11 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
         이 값은 재사용 후보를 보지 않고 항상 비운다. (누적 파일에 남은 번역 거절 문구를 이어 쓰지 않도록)
         250자 이상이면 title / summary 는 위 규칙대로 재사용하거나 생성한다.
       - 처리한 게시물은 reuse_posts 에 반영해, 같은 실행에서 같은 url 이 다시 나오면 재사용되게 한다.
+
+    첨부 사진의 글(image_texts)은 reuse_posts 의 같은 url 게시물에서 이어받기만 하고, 사진을 내려받거나 읽지 않습니다. (읽는 것은 main)
+      - 사진의 글은 본문에 달려 있지 않으므로 원문이 다르거나 비어 있어도 이어받는다. 지금 image_urls 에 있는 사진의 것만 복사한다.
+      - 사진 읽기를 꺼도(TWEET_IMAGE_TEXT=off) 이어받는다. 이미 읽은 값이 누적 파일에서 사라지지 않게 하려는 것이다.
+      - 게시물에 이미 키가 있으면 그대로 둔다.
 
     :param str input_filename: 수집 결과 파일 경로 ({user}_posts.json)
     :param list summarized_posts: 처리한 게시물을 추가할 리스트
@@ -754,6 +814,7 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
 
         if not original_text:
             logger.info("  - 내용이 비어있어 API 호출을 건너뜁니다.")
+            tweet_image_text.carry_over_image_texts(post, reuse_posts.get(post.get('url')))
             summarized_posts.append(post)
             continue
         
@@ -859,6 +920,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                 logger.info(f"  - 기존 결과 일부를 재사용합니다. 재사용: {', '.join(reused_fields)}, "
                             f"다시 요약: {', '.join(resummarized_fields)}")
 
+        # 원문이 달라도 이어받으므로 reuse_candidate(원문이 다르면 None)가 아니라 재사용 맵의 게시물을 넘긴다.
+        tweet_image_text.carry_over_image_texts(post, reuse_posts.get(post_url))
         summarized_posts.append(post)
 
         # 방금 처리한 게시물을 재사용 맵에 반영 (같은 실행에서 같은 url 이 다시 나오면 재사용)
@@ -968,12 +1031,18 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
       2. 사용자 한 명의 처리가 끝날 때마다 당일 누적 파일을 GCS 에 저장해, 중간에 인스턴스가 종료돼도
          그때까지의 요약이 남게 한다. (처리한 게시물이 없는 사용자는 건너뜀)
          마지막으로 읽거나 쓴 뒤 다른 실행이 파일을 바꿨으면 다시 읽어 합쳐 올린다. (save_summarized_posts_agg)
-      3. 모든 사용자를 처리한 뒤 summarized_posts.json 에서 전일 누적 파일에 url 이 있는 게시물에 [중복] 태그를 붙인다.
+      3. 모든 사용자를 처리한 뒤 첨부 사진을 읽고(아래), 글이 늘었으면 당일 누적 파일을 한 번 더 저장한다.
+      4. summarized_posts.json 에서 전일 누적 파일에 url 이 있는 게시물에 [중복] 태그를 붙인다.
     gcs_mode=False 이면 GCS 에 접근하지 않고 summarized_posts.json 만 로컬에 씁니다.
 
     새로 만든 번역·제목·요약은 저장하기 전에 품질 검사를 하고 걸린 필드만 상위 모델로 다시 요청합니다. (QualityGate)
     일본어 원문 글은 첫 요청부터 상위 모델로 합니다.
     환경 변수 TWEET_QUALITY_GATE 로 끄거나(off) 관찰만(check) 할 수 있고, 이 함수가 불릴 때마다 읽습니다.
+
+    모든 사용자의 번역·요약을 저장한 뒤, 이번 실행에서 처리한 게시물의 첨부 사진을 여러 장씩 동시에 읽어 게시물의 image_texts 에
+    넣습니다. (tweet_image_text.ImageTextReader) 이미 읽은 사진은 process_posts 가 이어받으므로 다시 읽지 않습니다.
+    사진을 읽지 못하거나 이 단계에서 예외가 나도(설정 오류 제외) 배치는 계속하고, 읽지 못한 사진은 다음 실행이 다시 읽습니다.
+    환경 변수 TWEET_IMAGE_TEXT 로 끌(off) 수 있고, 이 함수가 불릴 때마다 읽습니다.
 
     summarized_posts.json 은 이번 실행에서 처리한 게시물만 담는 메일용 산출물이라 gcs_mode 와 관계없이 작업 폴더(data_dir)에만
     쓰고 GCS 에는 올리지 않습니다. 이 함수가 GCS 에 쓰는 것은 당일 누적 파일뿐입니다.
@@ -1000,6 +1069,7 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
 
     try:
         quality_gate = build_quality_gate()
+        image_reader = tweet_image_text.build_image_reader(read_image_text, IMAGE_TEXT_MODEL)
 
         data_dir = _resolve_data_dir(data_dir)
         base_ymd_prev = (dt.datetime.strptime(base_ymd, "%Y%m%d") - dt.timedelta(days=1)).strftime("%Y%m%d")
@@ -1056,6 +1126,23 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
         if quality_gate is not None:
             quality_gate.log_summary()
 
+        # 첨부 사진 읽기. 늦거나 실패해도 번역·요약은 이미 GCS 에 있다.
+        if image_reader is not None:
+            image_post_cnt = 0      # image_texts 가 늘어난 게시물 수
+            try:
+                image_post_cnt = image_reader.fill_posts(summarized_posts, client)
+            except gemini_config.GeminiConfigError:
+                raise
+            except Exception as e:
+                logger.error(f"[사진 읽기] 오류가 나 사진의 글을 저장하지 않고 계속 진행합니다. => {type(e).__name__}: {e}", exc_info=True)
+            finally:
+                image_reader.log_summary()
+
+            # 아래의 [중복] 태그보다 먼저 저장해야 태그가 누적 파일에 들어가지 않는다.
+            if gcs_mode and image_post_cnt > 0:
+                agg_snapshot = save_summarized_posts_agg(summarized_posts, agg_snapshot, base_ymd, data_dir=data_dir)
+                agg_saved = True
+
         output_filename = os.path.join(data_dir, 'summarized_posts.json')
 
         # 메일용 산출물이라 작업 폴더에만 쓰고 GCS 에는 올리지 않는다. (GCS 의 글은 당일 누적 파일에 있다)
@@ -1070,7 +1157,7 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
         
 
         if gcs_mode:
-            # 당일 누적 파일은 사용자마다 이미 저장했다 (save_summarized_posts_agg)
+            # 당일 누적 파일은 사용자마다, 그리고 사진을 읽은 뒤에 이미 저장했다 (save_summarized_posts_agg)
             output_filename = os.path.join(data_dir, AGG_FILE_NAME)
             if agg_saved:
                 logger.info(f"✅ 통합 처리가 완료되었습니다. 결과가 '{output_filename}' 파일에 저장되었습니다.")
