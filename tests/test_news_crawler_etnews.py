@@ -800,3 +800,36 @@ def test_main_without_delay_keeps_sleeps_and_logs(
         ("INFO", "Articles saved to etnews_electronics_articles.json"),
         ("INFO", "[수집 집계] etnews_electronics_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건"),
     ]
+
+# --- 개발 VM 요청 대기: 독립 검증 보강 ---
+
+def test_delay_log_precedes_first_request_even_without_article(
+        mock_get, run_main, crawler_log, dev_vm, mock_uniform):
+    """기간 내 기사가 0건인 섹션에서도 대기 안내는 첫 요청을 보내기 전에 한 번 남는다."""
+    logged_at_request = []
+
+    def fake_get(url, **kwargs):
+        logged_at_request.append(messages(crawler_log, "INFO").count(DELAY_LOG))
+        return make_response(list_page(list_item(101, OUT_OF_RANGE)))
+
+    mock_get.side_effect = fake_get
+
+    assert run_main()[1] == []
+
+    assert logged_at_request == [1]
+    assert messages(crawler_log, "INFO").count(DELAY_LOG) == 1
+
+def test_list_request_after_block_still_waits_on_dev_vm(mock_get, mock_sleep, crawler, dev_vm, mock_uniform):
+    """기사 요청이 차단된 뒤에도 목록 요청은 나가므로, 그 요청 앞에서는 쉰다."""
+    mock_get.side_effect = requests.exceptions.ConnectionError("connection refused")
+    for _ in range(3):
+        crawler.fetch_article_content(ARTICLE_URL)
+    mock_get.side_effect = None
+    mock_get.return_value = make_response(LAST_PAGE)
+    mock_get.reset_mock()
+    mock_sleep.reset_mock()
+
+    crawler.fetch_articles(target_page_num=1)
+
+    assert requested_urls(mock_get) == [page_url(1)]
+    assert mock_sleep.call_args_list == [call(3.04)]

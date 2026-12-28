@@ -771,7 +771,7 @@ def test_wait_before_request_does_nothing_when_disabled(product_file, monkeypatc
     assert caplog.records == []
 
 def test_get_with_retry_itself_does_not_add_request_delay(product_file, mock_get, mock_sleep):
-    """대기는 ZDNet 크롤러가 부른다. 디일렉도 쓰는 get_with_retry 는 개발 VM 에서도 재시도 대기만 한다."""
+    """대기는 ZDNet·ETNews 크롤러가 부른다. 디일렉도 쓰는 get_with_retry 는 개발 VM 에서도 재시도 대기만 한다."""
     mock_get.side_effect = [make_response(503), make_response(200)]
 
     common.get_with_retry(URL, HEADERS)
