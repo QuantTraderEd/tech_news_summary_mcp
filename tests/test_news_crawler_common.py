@@ -646,3 +646,134 @@ def test_log_collect_summary_counts_article_without_content_key(caplog):
     caplog.set_level("INFO", logger=news_crawler_zdnet.logger.name)
     common.log_collect_summary(news_crawler_zdnet.logger, "a.json", [{"title": "제목"}])
     assert caplog.records[-1].getMessage() == "[수집 집계] a.json: 기간 내 기사 1건, 본문 빈 기사 1건"
+
+# --- 개발 VM 요청 대기: is_dev_vm, request_delay_enabled, wait_before_request ---
+
+@pytest.fixture
+def product_file(tmp_path, monkeypatch):
+    """제품 이름 파일을 임시 파일(GCE VM 의 값)로 바꾸고 Cloud Run 표지와 대기 설정을 지운다. 파일 경로를 돌려준다."""
+    path = tmp_path / "product_name"
+    path.write_text("Google Compute Engine\n", encoding="utf-8")
+    monkeypatch.setattr(common, "GCE_PRODUCT_NAME_FILE", str(path))
+    for name in ("K_SERVICE", "CLOUD_RUN_JOB", "NEWS_CRAWLER_REQUEST_DELAY"):
+        monkeypatch.delenv(name, raising=False)
+    return path
+
+def test_request_delay_constants():
+    """대기 시간·환경 변수 이름·VM 판정 값은 정해 둔 값이다."""
+    assert common.DEV_VM_REQUEST_DELAY_RANGE_SEC == (3.0, 5.0)
+    assert common.REQUEST_DELAY_ENV == "NEWS_CRAWLER_REQUEST_DELAY"
+    assert common.GCE_PRODUCT_NAME_FILE == "/sys/class/dmi/id/product_name"
+    assert common.GCE_PRODUCT_NAME == "Google Compute Engine"
+
+@pytest.mark.parametrize("product_name, expected", [
+    ("Google Compute Engine", True),
+    ("Google Compute Engine\n", True),
+    ("Google", False),
+    ("VMware Virtual Platform\n", False),
+    ("", False),
+], ids=["gce", "gce_with_newline", "google_only", "other_vm", "empty"])
+def test_is_dev_vm_reads_product_name(product_file, product_name, expected):
+    """Cloud Run 표지가 없으면 제품 이름으로 정한다. 줄바꿈이 붙어 있어도 알아본다."""
+    product_file.write_text(product_name, encoding="utf-8")
+    assert common.is_dev_vm() is expected
+
+@pytest.mark.parametrize("env_name", ["K_SERVICE", "CLOUD_RUN_JOB"])
+def test_is_dev_vm_is_false_on_cloud_run(product_file, monkeypatch, env_name):
+    """제품 이름이 GCE 여도 Cloud Run 표지가 있으면 개발 VM 이 아니다. 빈 값은 표지로 보지 않는다."""
+    monkeypatch.setenv(env_name, "tech-news")
+    assert common.is_dev_vm() is False
+
+    monkeypatch.setenv(env_name, "")
+    assert common.is_dev_vm() is True
+
+def test_is_dev_vm_is_false_when_product_name_cannot_be_read(product_file, tmp_path, monkeypatch):
+    """파일이 없거나(다른 운영체제) 읽지 못하거나 글자로 풀 수 없어도 예외 없이 False 다."""
+    product_file.write_bytes(b"\xff\xfe\x00")
+    assert common.is_dev_vm() is False
+
+    product_file.unlink()
+    assert common.is_dev_vm() is False
+
+    monkeypatch.setattr(common, "GCE_PRODUCT_NAME_FILE", str(tmp_path))   # 폴더라서 읽지 못한다
+    assert common.is_dev_vm() is False
+
+@pytest.mark.parametrize("on_vm", [True, False], ids=["dev_vm", "other_machine"])
+@pytest.mark.parametrize("value, expected", [
+    ("on", True),
+    (" ON \n", True),
+    ("off", False),
+    ("\tOff ", False),
+    ("auto", None),
+    (" Auto ", None),
+    ("", None),
+    ("   ", None),
+    (None, None),
+], ids=["on", "on_case_space", "off", "off_case_space", "auto", "auto_case_space", "empty", "blank", "unset"])
+def test_request_delay_enabled(product_file, monkeypatch, caplog, value, expected, on_vm):
+    """on·off 는 장비와 무관하게 그대로 따르고, auto·빈 값·없음(expected None)은 장비 판정을 따른다. 로그는 없다."""
+    if not on_vm:
+        product_file.unlink()
+    if value is not None:
+        monkeypatch.setenv("NEWS_CRAWLER_REQUEST_DELAY", value)
+
+    assert common.request_delay_enabled() is (on_vm if expected is None else expected)
+    assert caplog.records == []
+
+@pytest.mark.parametrize("on_vm", [True, False], ids=["dev_vm", "other_machine"])
+def test_request_delay_unknown_value_warns_and_uses_auto(product_file, monkeypatch, caplog, on_vm):
+    """모르는 값이면 값이 든 WARNING 을 남기고 장비 판정을 따른다."""
+    if not on_vm:
+        product_file.unlink()
+    monkeypatch.setenv("NEWS_CRAWLER_REQUEST_DELAY", "yes")
+
+    assert common.request_delay_enabled() is on_vm
+
+    assert [(r.name, r.levelname) for r in caplog.records] == [(common.logger.name, "WARNING")]
+    message = caplog.records[0].getMessage()
+    assert "NEWS_CRAWLER_REQUEST_DELAY" in message and "'yes'" in message
+
+def test_request_delay_is_off_by_default_in_tests():
+    """tests/conftest.py 가 대기를 꺼 두므로 개발 VM 에서 테스트를 돌려도 실제로 쉬지 않는다."""
+    assert os.environ["NEWS_CRAWLER_REQUEST_DELAY"] == "off"
+    assert common.request_delay_enabled() is False
+
+def test_wait_before_request_sleeps_random_seconds(product_file, mocker, mock_sleep):
+    """켜져 있으면 3~5초에서 뽑은 값만큼 한 번 쉬고 그 값을 돌려준다."""
+    mock_uniform = mocker.patch('src.services.news_crawler_common.random.uniform', return_value=4.25)
+
+    assert common.wait_before_request() == 4.25
+
+    mock_uniform.assert_called_once_with(3.0, 5.0)
+    mock_sleep.assert_called_once_with(4.25)
+
+def test_wait_before_request_draws_new_value_each_time(product_file, mock_sleep):
+    """쉬는 시간은 부를 때마다 새로 뽑고 늘 3초 이상 5초 이하다."""
+    waited = [common.wait_before_request() for _ in range(50)]
+
+    assert [c.args[0] for c in mock_sleep.call_args_list] == waited
+    assert all(3 <= seconds <= 5 for seconds in waited)
+    assert len(set(waited)) > 1
+
+@pytest.mark.parametrize("env", [
+    {"NEWS_CRAWLER_REQUEST_DELAY": "off"},
+    {"K_SERVICE": "tech-news"},
+    {"CLOUD_RUN_JOB": "tech-news-job"},
+], ids=["off", "cloud_run_service", "cloud_run_job"])
+def test_wait_before_request_does_nothing_when_disabled(product_file, monkeypatch, mock_sleep, caplog, env):
+    """꺼져 있거나 Cloud Run 이면 쉬지 않고 0.0 을 돌려주며 로그도 없다."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert common.wait_before_request() == 0.0
+
+    mock_sleep.assert_not_called()
+    assert caplog.records == []
+
+def test_get_with_retry_itself_does_not_add_request_delay(product_file, mock_get, mock_sleep):
+    """대기는 ZDNet 크롤러가 부른다. 디일렉도 쓰는 get_with_retry 는 개발 VM 에서도 재시도 대기만 한다."""
+    mock_get.side_effect = [make_response(503), make_response(200)]
+
+    common.get_with_retry(URL, HEADERS)
+
+    assert mock_sleep.call_args_list == [call(2)]

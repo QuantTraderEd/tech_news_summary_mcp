@@ -1,12 +1,14 @@
 """
 뉴스 크롤러 3종(ZDNet·디일렉·ETNews)이 함께 쓰는 요청·파싱 도우미.
 
-requests, time 은 모듈로 import 하고 requests.get(...), time.sleep(...) 형태로 부른다.
+requests, time, random 은 모듈로 import 하고 requests.get(...), time.sleep(...), random.uniform(...) 형태로 부른다.
 크롤러 테스트가 바꿔 끼우는 대역(<크롤러 모듈>.requests.get, <크롤러 모듈>.time.sleep)이 여기에도 그대로 듣게 하기 위해서다.
 """
+import os
 import re
 import sys
 import time
+import random
 import logging
 
 import requests
@@ -40,6 +42,17 @@ RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
 # 재시도까지 한 요청이 이만큼 이어서 실패하면 그 크롤러의 기사 요청을 멈춘다.
 MAX_CONSECUTIVE_FAILURES = 3
 
+# 개발 VM 에서만 요청 하나를 보내기 직전에 쉬는 시간(초)의 범위. 이 안에서 무작위로 뽑는다.
+# 개발 VM 의 Cloud NAT 는 같은 목적지로 120초 안에 새 접속을 64개까지만 열어 준다. 3초 이상 띄우면 이 한도에 걸리지 않는다.
+DEV_VM_REQUEST_DELAY_RANGE_SEC = (3.0, 5.0)
+# 요청 대기를 켜고 끄는 환경 변수: auto(기본, 개발 VM 이면 켜짐), on, off
+REQUEST_DELAY_ENV = "NEWS_CRAWLER_REQUEST_DELAY"
+# GCE VM 인지 보는 파일과 값
+GCE_PRODUCT_NAME_FILE = "/sys/class/dmi/id/product_name"
+GCE_PRODUCT_NAME = "Google Compute Engine"
+# Cloud Run 이 서비스와 작업에 넣어 주는 환경 변수. 하나라도 값이 있으면 운영으로 본다.
+CLOUD_RUN_ENVS = ("K_SERVICE", "CLOUD_RUN_JOB")
+
 # 글을 나눌 때 줄이 바뀌는 자리로 보는 태그
 BLOCK_TAGS = {'p', 'div', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
               'table', 'tr', 'td', 'th', 'section', 'article', 'dl', 'dt', 'dd', 'pre', 'br', 'hr'}
@@ -72,6 +85,51 @@ def build_headers(user_agent: str) -> dict:
         'Cache-Control': 'no-cache',
         'Pragma': 'no-cache'
     }
+
+
+def is_dev_vm() -> bool:
+    """
+    Cloud Run 이 아닌 GCE VM(개발 VM)에서 도는지 확인합니다. 환경 변수와 로컬 파일만 봅니다.
+    Cloud Run 도 제품 이름이 GCE 로 보일 수 있어 Cloud Run 표지를 먼저 본다. 제품 이름을 읽지 못하면 False 입니다.
+    """
+    if any(os.environ.get(name) for name in CLOUD_RUN_ENVS):
+        return False
+    try:
+        with open(GCE_PRODUCT_NAME_FILE, encoding='utf-8') as f:
+            return GCE_PRODUCT_NAME in f.read()
+    except (OSError, ValueError):   # ValueError: 글자로 풀 수 없는 값(UnicodeDecodeError)
+        return False
+
+
+def request_delay_enabled() -> bool:
+    """
+    환경 변수 NEWS_CRAWLER_REQUEST_DELAY 로 요청 대기를 켤지 정합니다. 부를 때 환경 변수를 읽습니다(import 할 때 읽지 않음).
+    앞뒤 공백·대소문자는 무시합니다.
+    - on -> True, off -> False
+    - 없음·빈 값·auto -> is_dev_vm()
+    - 그 밖 -> WARNING 을 남기고 auto 로 봅니다
+    """
+    value = os.environ.get(REQUEST_DELAY_ENV, "")
+    normalized = value.strip().lower()
+    if normalized == "on":
+        return True
+    if normalized == "off":
+        return False
+    if normalized not in ("", "auto"):
+        logger.warning(f"{REQUEST_DELAY_ENV} 값 '{value}' 를 알 수 없어 auto(개발 VM 에서만 대기)로 봅니다.")
+    return is_dev_vm()
+
+
+def wait_before_request() -> float:
+    """
+    요청 대기가 켜져 있으면 DEV_VM_REQUEST_DELAY_RANGE_SEC 안에서 무작위로 뽑은 만큼 쉬고, 쉰 시간(초)을 돌려줍니다.
+    꺼져 있으면 쉬지 않고 0.0 을 돌려줍니다.
+    """
+    if not request_delay_enabled():
+        return 0.0
+    delay = random.uniform(*DEV_VM_REQUEST_DELAY_RANGE_SEC)
+    time.sleep(delay)
+    return delay
 
 
 def get_with_retry(url: str, headers: dict, timeout: int = REQUEST_TIMEOUT_SEC) -> requests.Response:

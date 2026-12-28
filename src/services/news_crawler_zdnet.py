@@ -5,7 +5,7 @@ import logging
 import traceback
 import re
 import json
-import time  # 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
+import time  # 요청 대기와 재시도 대기는 news_crawler_common 이 한다. 테스트가 이 모듈 이름으로 time.sleep 을 바꾸므로 남겨 둔다.
 import datetime as dt
 
 from typing import List, Dict
@@ -41,7 +41,7 @@ REQUEST_TIMEOUT_SEC = news_crawler_common.REQUEST_TIMEOUT_SEC
 MAX_REQUEST_ATTEMPTS = news_crawler_common.MAX_REQUEST_ATTEMPTS
 RETRY_BACKOFF_SEC = news_crawler_common.RETRY_BACKOFF_SEC
 
-# 목록을 읽는 최대 쪽수. 같은 주소에서 접속이 많으면 사이트가 접속을 잠시 막아 요청 수를 줄인다(2026-12-24 실제 확인).
+# 목록을 읽는 최대 쪽수. 요청 수를 줄이려고 낮게 둔 값이다.
 # 글이 가장 많은 컴퓨팅 섹션이 하루 약 30건이라 2쪽(40건)이면 하루치를 덮는다.
 ZDNET_MAX_PAGES = 2
 # 목록 쪽 요청이 이만큼 이어서 실패하면 목록 읽기를 멈춘다.
@@ -83,7 +83,9 @@ class NewsCrawler_ZDNet:
         """
         헤더를 새로 만들어 GET 요청을 보냅니다. 한 요청의 재시도는 같은 헤더로 합니다.
         재시도 대상과 실패 시 던지는 예외는 news_crawler_common.get_with_retry() 를 따릅니다.
+        개발 VM 에서는 보내기 직전에 잠시 쉽니다(재시도 사이에는 더하지 않는다). 운영에서는 쉬지 않습니다.
         """
+        news_crawler_common.wait_before_request()
         self._update_headers()
         return news_crawler_common.get_with_retry(url, self.headers)
 
@@ -398,6 +400,11 @@ def main(target_section: str, base_ymd: str):
     crawler = NewsCrawler_ZDNet(ZDNET_URL)
     crawler.set_target_date_range(start_date, end_date)
     
+    if news_crawler_common.request_delay_enabled():
+        min_delay, max_delay = news_crawler_common.DEV_VM_REQUEST_DELAY_RANGE_SEC
+        logger.info(f"개발 VM 요청 대기: 요청마다 {min_delay:g}~{max_delay:g}초를 쉽니다 "
+                    f"({news_crawler_common.REQUEST_DELAY_ENV} 로 끌 수 있음)")
+
     try:
         logger.info(f"--- Fetching recent articles from {ZDNET_URL} ---")
         articles = crawler.fetch_articles()

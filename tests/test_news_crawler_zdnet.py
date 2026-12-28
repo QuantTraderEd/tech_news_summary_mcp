@@ -4,7 +4,7 @@ import pytest
 import requests
 import datetime as dt
 
-from unittest.mock import patch, MagicMock, mock_open
+from unittest.mock import call, patch, MagicMock, mock_open
 
 import pytz
 
@@ -14,7 +14,7 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-from src.services import news_crawler_zdnet
+from src.services import news_crawler_common, news_crawler_zdnet
 from src.services.news_crawler_zdnet import (
     NewsCrawler_ZDNet, PARSE_FAILED_DATETIME, MAX_REQUEST_ATTEMPTS, ZDNET_MAX_PAGES, main as zdnet_main,
 )
@@ -1328,3 +1328,140 @@ def test_default_limit_reads_second_page_after_carousel_only_first_page(mock_get
 
     assert requested_urls(mock_get) == [BASE_URL, BASE_URL + "&page=2"]
     assert [level for level, _ in limit_logs(crawler_log)] == ["INFO"]
+
+# --- 개발 VM 요청 대기 ---
+
+DELAY_LOG = "개발 VM 요청 대기: 요청마다 3~5초를 쉽니다 (NEWS_CRAWLER_REQUEST_DELAY 로 끌 수 있음)"
+
+@pytest.fixture
+def dev_vm(tmp_path, monkeypatch):
+    """제품 이름이 GCE 이고 Cloud Run 표지와 대기 설정이 없는 장비(자동 판정으로 대기가 켜지는 개발 VM)"""
+    path = tmp_path / "product_name"
+    path.write_text("Google Compute Engine\n", encoding="utf-8")
+    monkeypatch.setattr(news_crawler_common, "GCE_PRODUCT_NAME_FILE", str(path))
+    for name in ("K_SERVICE", "CLOUD_RUN_JOB", "NEWS_CRAWLER_REQUEST_DELAY"):
+        monkeypatch.delenv(name, raising=False)
+
+@pytest.fixture
+def delays(mocker):
+    """무작위 대기 시간 대역. 뽑을 때마다 3.01, 3.02, ... 로 달라진다."""
+    values = [round(3 + i / 100, 2) for i in range(1, 21)]
+    mocker.patch('src.services.news_crawler_common.random.uniform', side_effect=values)
+    return values
+
+def test_each_request_waits_just_before_it_on_dev_vm(mock_get, mock_sleep, ranged_crawler, dev_vm, delays):
+    """목록 쪽 요청과 기사 요청마다 요청 직전에 새로 뽑은 시간만큼 한 번 쉰다."""
+    pages = {
+        BASE_URL: list_page(news_post(101)),
+        BASE_URL + "&page=2": list_page(news_post(102, OUT_OF_RANGE)),
+        ARTICLE_URL: DESKTOP_ARTICLE_HTML,
+    }
+    events = []
+    mock_sleep.side_effect = lambda seconds: events.append(("sleep", seconds))
+
+    def fake_get(url, **kwargs):
+        events.append(("get", url))
+        return make_response(pages[url])
+
+    mock_get.side_effect = fake_get
+
+    ranged_crawler.fetch_articles()
+    ranged_crawler.fetch_article_content(ARTICLE_URL)
+    ranged_crawler.fetch_article_content(ARTICLE_URL)
+
+    urls = [BASE_URL, BASE_URL + "&page=2", ARTICLE_URL, ARTICLE_URL]
+    assert events == [event for delay, url in zip(delays, urls) for event in (("sleep", delay), ("get", url))]
+
+@pytest.mark.parametrize("fetch", [
+    lambda crawler: crawler.fetch_articles(max_pages=1),
+    lambda crawler: crawler.fetch_article_content(ARTICLE_URL),
+], ids=["list", "article"])
+def test_retry_adds_no_request_delay_on_dev_vm(mock_get, mock_sleep, ranged_crawler, dev_vm, delays, fetch):
+    """재시도에는 요청 대기를 더하지 않는다. 첫 요청 전에 한 번 쉰 뒤에는 재시도의 2초·4초만 쉰다."""
+    mock_get.side_effect = connection_errors(2) + [make_response(list_page(news_post(101)))]
+
+    fetch(ranged_crawler)
+
+    assert mock_get.call_count == 3
+    assert mock_sleep.call_args_list == [call(delays[0]), call(2), call(4)]
+
+def test_blocked_article_does_not_wait_on_dev_vm(mock_get, mock_sleep, crawler, dev_vm, delays):
+    """연속 실패로 차단된 뒤의 기사는 요청도 대기도 없이 실패 문구를 돌려준다."""
+    mock_get.side_effect = connection_errors(9)
+    for _ in range(3):
+        crawler.fetch_article_content(ARTICLE_URL)
+    assert mock_sleep.call_count == 9   # 기사마다 요청 대기 1번 + 재시도 대기 2번
+    mock_sleep.reset_mock()
+
+    assert crawler.fetch_article_content(ARTICLE_URL) == REQUEST_ERROR_MESSAGE
+
+    mock_sleep.assert_not_called()
+    assert mock_get.call_count == 9
+
+def test_main_logs_request_delay_once_on_dev_vm(mock_get, mock_sleep, run_main, crawler_log, dev_vm, delays):
+    """main 한 번(섹션 하나)에 대기 안내는 INFO 로 한 번 남고, 대기 횟수는 요청 수와 같다."""
+    pages = {
+        BASE_URL: list_page(news_post(101), news_post(102)),
+        BASE_URL + "&page=2": list_page(news_post(103, OUT_OF_RANGE)),
+        VIEW_URL + "101": DESKTOP_ARTICLE_HTML,
+        VIEW_URL + "102": DESKTOP_ARTICLE_HTML,
+    }
+    mock_get.side_effect = lambda url, **kwargs: make_response(pages[url])
+
+    assert article_nos(run_main()) == [101, 102]
+
+    assert mock_get.call_count == 4
+    assert mock_sleep.call_args_list == [call(delay) for delay in delays[:4]]
+    assert [(r.levelname, r.getMessage()) for r in crawler_log.records if "요청 대기" in r.getMessage()] == [
+        ("INFO", DELAY_LOG)]
+
+@pytest.mark.parametrize("env", [
+    {"NEWS_CRAWLER_REQUEST_DELAY": "off"},
+    {"K_SERVICE": "tech-news"},
+    {"CLOUD_RUN_JOB": "tech-news-job"},
+], ids=["off", "cloud_run_service", "cloud_run_job"])
+def test_main_without_delay_keeps_sleeps_and_logs(mock_get, mock_sleep, run_main, crawler_log, dev_vm, monkeypatch, env):
+    """대기가 꺼진 장비(운영)에서는 쉬는 시간이 재시도 2초뿐이고, 로그가 대기를 넣기 전과 한 줄도 다르지 않다."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    article_url = VIEW_URL + "101"
+    mock_get.side_effect = [
+        make_response(news_post(101)),
+        make_response(news_post(102, OUT_OF_RANGE)),
+        make_response(status_code=503),
+        make_response(DESKTOP_ARTICLE_HTML),
+    ]
+
+    assert article_nos(run_main()) == [101]
+
+    assert requested_urls(mock_get) == [BASE_URL, BASE_URL + "&page=2", article_url, article_url]
+    assert mock_sleep.call_args_list == [call(2)]
+    content = "\n".join(ARTICLE_LINES)
+    assert [(r.levelname, r.getMessage()) for r in crawler_log.records] == [
+        ("INFO", f"ZDNet NewsCrawler initialized for base URL: {BASE_URL}"),
+        ("INFO", "start_date=> 2026-12-22 00:00:00+09:00"),
+        ("INFO", "end_date=> 2026-12-25 00:00:00+09:00"),
+        ("INFO", f"--- Fetching recent articles from {BASE_URL} ---"),
+        ("INFO", f"Fetching articles from {BASE_URL} published from 2026-12-22 to 2026-12-25"),
+        ("INFO", f"Fetching page 1: {BASE_URL}"),
+        ("INFO", "========================="),
+        ("INFO", "title: 지어낸 기사 제목 101"),
+        ("INFO", "link: /view/?no=101"),
+        ("INFO", "article_datetime: 2026.12.24 AM 09:46"),
+        ("INFO", f"Fetching page 2: {BASE_URL}&page=2"),
+        ("INFO", "========================="),
+        ("INFO", "title: 지어낸 기사 제목 102"),
+        ("INFO", "link: /view/?no=102"),
+        ("INFO", f"article_datetime: {OUT_OF_RANGE}"),
+        ("INFO", "Found 1 recent articles."),
+        ("INFO", "\n--- Article 1 ---"),
+        ("INFO", "Title: 지어낸 기사 제목 101"),
+        ("INFO", f"URL: {article_url}"),
+        ("INFO", "Published Date: 2026-12-24"),
+        ("INFO", f"Fetching content for article: {article_url}"),
+        ("WARNING", f"Request attempt 1/3 failed for {article_url}: HTTP 503. Retrying in 2s..."),
+        ("INFO", f"Successfully fetched content for {article_url}"),
+        ("INFO", f"Content Snippet (first 100 chars): {content[:100]}..."),
+        ("INFO", "Articles saved to zdnet_semiconductor_articles.json"),
+        ("INFO", "[수집 집계] zdnet_semiconductor_articles.json: 기간 내 기사 1건, 본문 빈 기사 0건"),
+    ]
