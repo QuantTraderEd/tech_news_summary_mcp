@@ -308,3 +308,112 @@ def test_long_source_is_fast(source):
         started = time.process_time()
         function("매출 400억 달러, 투자 5천 달러", source)
         assert time.process_time() - started < 1
+
+
+# ------------------------------------------------------------------ 독립 검증
+# 원문 표기와 한국어 금액을 구현의 표·표기 함수 없이 만들어, 참값을 아는 채로 견준다
+
+_BILLION = 10 ** 9
+
+
+def _korean(amount):
+    """12억 5,000만"""
+    parts = []
+    for name, size in (("조", 10 ** 12), ("억", 10 ** 8), ("만", 10 ** 4), ("", 1)):
+        count, amount = amount // size, amount % size
+        if count:
+            parts.append(f"{count:,}{name}")
+    return " ".join(parts)
+
+
+@pytest.mark.parametrize("notation, amount, name", [
+    ("$400 billion", 400 * _BILLION, "달러"), ("$400bn", 400 * _BILLION, "달러"), ("US$400B", 400 * _BILLION, "미국 달러"),
+    ("USD 400 billion", 400 * _BILLION, "달러"), ("400 billion U.S. dollars", 400 * _BILLION, "달러"),
+    ("$400,000,000,000", 400 * _BILLION, "달러"), ("$1.25-billion", 1_250_000_000, "달러"), ("$555K", 555_000, "미 달러"),
+    ("NT$38.8B", 38_800_000_000, "신대만달러"), ("TWD 5.035 billion", 5_035_000_000, "타이완 달러"), ("7.5 million NT dollars", 7_500_000, "대만달러"),
+    ("¥30 billion", 30 * _BILLION, "엔"), ("JPY 1.2 trillion", 1_200 * _BILLION, "엔"), ("50,000,000 yen", 50_000_000, "엔"),
+    ("₩47.5T", 47_500 * _BILLION, "원"), ("KRW 726 million", 726_000_000, "원"), ("3.75 trillion won", 3_750 * _BILLION, "원"),
+])
+def test_verified_only_shifted_digits_are_wrong(notation, amount, name):
+    source = f"BREAKING: in Q3 2026 it signed ({notation}), up 15% YoY, for 2,000 employees https://t.co/a1B2c3"
+    for numerator, denominator in ((1, 1), (3, 1), (1000, 1), (3, 2), (1, 1000)):
+        assert wrong(f"회사는 {_korean(amount * numerator // denominator)} {name}에 샀다", source) == []
+    for numerator, denominator in ((10, 1), (100, 1), (1, 10), (1, 100)):
+        value = f"{_korean(amount * numerator // denominator)} {name}"
+        findings = en.find_wrong_amounts(f"회사는 {value}에 샀다", source)
+        assert findings == [f"'{value}' ({value}에): 원문의 {notation} 과 자릿수가 다른 금액"]
+    korean_name = {"미국 달러": "달러", "미 달러": "달러", "신대만달러": "대만달러", "타이완 달러": "대만달러"}.get(name, name)
+    assert guide(source) == f"{notation} = {_korean(amount)} {korean_name}"
+
+
+@pytest.mark.parametrize("small, large", [
+    ("$2B", "$20B"), ("$500M", "$5 billion"), ("$30M", "$300M"), ("$100 billion", "$1T"), ("$5,000", "$50K"), ("$10M", "$1B")])
+@pytest.mark.parametrize("text", [
+    "from {a} in 2024 to {b} in 2026", "{b} (up from {a})", "raised {a} at a {b} valuation", "{a} ARR to {b} ARR", "{a} vs. {b}", "{b}, or {a}/month",
+    "{a}/{b}", "{a}–{b}", "{a} to {b}", "between {a} and {b}", "{a} → {b}", "~{a}, then {b}+", "({b}) and\n{a}"])
+def test_verified_right_amounts_ten_times_apart(text, small, large):
+    """한 글에 정확히 10배·100배인 맞는 금액이 함께 있어도 걸지 않는다"""
+    amounts = {"$2B": "20억", "$20B": "200억", "$500M": "5억", "$5 billion": "50억", "$30M": "3천만", "$300M": "3억", "$100 billion": "1,000억",
+               "$1T": "1조", "$5,000": "5천", "$50K": "5만", "$10M": "1,000만", "$1B": "10억"}
+    source = text.format(a=small, b=large)
+    assert en.find_wrong_amounts(f"{amounts[small]} 달러에서 {amounts[large]} 달러로", source) == []
+
+
+@pytest.mark.parametrize("value, source", [
+    # 금액이 아닌 수가 금액과 10배 관계인 글
+    ("2026년 2만 260달러", "FY2026 $20,260"), ("213억 6,000만 달러", "https://x.com/a/status/2136 $21.36B"), ("50억 달러", "500K GPUs, call 555-5000, $5B"),
+    ("100만 토큰당 3달러, 총 300만 달러", "$3/1M tokens, $3M total"), ("월 20달러, 연 2,000달러", "$20/month, $2,000/yr"), ("주당 0.89달러, 89억 달러", "EPS $0.89, $8.9B"),
+    ("20달러/200달러/2,000달러 요금제", "$20/$200/$2,000 plans"),
+    # 환산값을 함께 쓴 글, 다른 통화
+    ("50억 3,500만 달러(1,600억 대만달러)", "US$5.035 billion (NT$160 billion)"), ("100억 대만달러(3억 달러)", "NT$10 billion ($300M)"),
+    ("50억 호주 달러, 500억 달러", "A$5 billion, $50 billion"), ("50억 캐나다 달러, 500억 달러", "C$5 billion, $50 billion"),
+    ("50억 싱가포르 달러, 500억 달러", "S$5 billion, $50 billion"), ("50억 뉴질랜드 달러, 500억 달러", "NZ$5 billion, $50 billion"),
+    ("50억 위안, 5억 엔", "RMB 5B, ¥500M"), ("50억 헤알, 5억 달러", "R$5 billion, $500M"), ("50억 달러", "5 billion Hong Kong dollars, $50 billion"),
+    # won 과 Yen 이 통화가 아닌 글
+    ("3개 상 수상, 3만 원", "has won 3 awards, ₩30,000"), ("5,000엔", "Janet Yen paid ¥5,000"),
+    # 낱말로 쓴 금액이 있는 글
+    ("10억 달러짜리 회사, 1억 달러", "a billion dollar company, $100 million"), ("1조 달러 기업, 1,000억 달러", "a trillion-dollar company, $100B"),
+    ("100만 달러, 1,000만 달러", "a million bucks, $10M"),
+    # 번역이 원문 표기를 그대로 두거나 줄여 쓴 범위
+    ("$400 billion 투자, 400B 달러", "$400 billion"), ("9~11억 달러", "$900M-1.1B"), ("5~10만 달러", "$50,000-$100,000"), ("3~5천만 달러", "$30-50 million"),
+    ("1조2천억 달러, 0.12조 달러", "$1.2T, $120B"),
+    # 드문 줄표와 빈칸
+    ("50억~500억 달러", "$5\u201150B"), ("50억~500억 달러", "$5\u2212$50B"), ("50억~500억 달러", "$5\u2009–\u2009$50B"), ("50억, 500억 달러", "$5\u202fbillion, $5\u200b0B"),
+])
+def test_verified_right_translations(value, source):
+    assert en.find_wrong_amounts(value, source) == []
+
+
+@pytest.mark.parametrize("source, expected", [
+    # 연도·수량·ID·주가는 싣지 않는다
+    ("In 2026, 500K GPUs, 10M units, 2,000 employees, GPT-5, H100, 10x, 15%, 7:30, status/2136266160626942306", ""),
+    ("FY27 revenue $20.26B in 2026, EPS $0.89", "$20.26B = 202억 6,000만 달러"),
+    ("shipped 10M units for $100M", "$100M = 1억 달러"),
+    # 범위가 아닌 두 수
+    ("$30M at a $300M valuation", "$30M = 3,000만 달러; $300M = 3억 달러"), ("$10M ARR to $100M ARR", "$10M = 1,000만 달러; $100M = 1억 달러"),
+    ("between $5,000 and $10,000", "$5,000 = 5,000 달러; $10,000 = 1만 달러"), ("$1,000–$1.5M", "$1,000 = 1,000 달러; $1.5M = 150만 달러"),
+    # 단위가 다른 범위
+    ("$900M-$1.1B, $500K–1M", "$900M-$1.1B = 9억~11억 달러; $500K–1M = 50만~100만 달러"),
+    # 다른 통화는 싣지 않는다
+    ("A$5B, C$5B, S$5B, R$5B, MX$5B, NZ$5B, TW$5B, ₹5B, CHF 5B", ""), ("A $5B deal", "$5B = 50억 달러"),
+])
+def test_verified_amount_guide(source, expected):
+    assert guide(source) == expected
+
+
+@pytest.mark.parametrize("source", ["\x00", "\ud800$5B", "$5B\udfff", "$" + "9" * 10_000 + " billion", "$1" + ",111" * 5_000 + "B", "$1." + "1" * 10_000 + "B", "$٣ billion"],
+                         ids=lambda source: ascii(source[:8]))
+def test_verified_odd_source_does_not_raise(source):
+    assert isinstance(en.find_wrong_amounts("400억 달러", source), list)
+    assert isinstance(en.amount_guide("400억 달러", source), str)
+
+
+@pytest.mark.parametrize("make", [
+    lambda n: "$1 " + "million" * (n // 7), lambda n: "$1K to " * (n // 7), lambda n: "1K" * (n // 2), lambda n: "$1 and $2 billion " * (n // 18),
+    lambda n: "$5B" + " " * n + "$6B", lambda n: " ".join(f"${10 + i / 100_000:.5f}B" for i in range(n // 10)),
+], ids=["million", "K to", "1K", "and", "spaces", "near values"])
+def test_verified_long_source_is_fast(make):
+    source = make(100_000)
+    started = time.process_time()
+    en.find_wrong_amounts("100억 달러, 1,000억 달러", source)
+    assert time.process_time() - started < 1
