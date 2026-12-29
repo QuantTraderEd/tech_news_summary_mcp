@@ -6461,3 +6461,18 @@ def test_photo_stage_with_model_outage_leaves_saved_files_as_they_were(photo_env
     assert env.gcs.saves == [(0, 1)]
     assert 1 <= len(env.names("사진")) <= 6                     # 쿨다운이 걸린 뒤에는 요청을 보내지 않는다
     assert tweet_summarizer._gemini_blocked_until == 0.0
+
+
+# --- 변이 검사: 영어 원문 금액 검사의 연결부 ---
+
+
+def test_mutation_retry_instruction_has_no_amount_part_when_english_amounts_is_off(gate_env):
+    """english_amounts 가 꺼진 게이트는 금액이 함께 틀린 값을 다른 사유로 다시 요청할 때에도 금액 지시를 넣지 않는다."""
+    env, gate = gate_env, _gate()
+    env.gemini.base[(FAB, T)] = MIXED_PREFIX + FAB_BAD
+    env.gemini.upper[(FAB, T)] = [FAB_GOOD]
+
+    [post] = env.process(gate, _make_post("1", FAB))
+
+    assert post[T] == FAB_GOOD
+    assert _retry_tails(env, FAB, T) == [tweet_quality_check.RETRY_BROKEN_WORDS]

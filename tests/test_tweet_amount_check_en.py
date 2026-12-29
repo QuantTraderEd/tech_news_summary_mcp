@@ -690,3 +690,119 @@ def test_verified_long_counts_are_fast(make):
     started = time.process_time()
     en.find_wrong_amounts("100억 달러, 1억 달러", source)
     assert time.process_time() - started < 1
+
+
+# ------------------------------------------------------------------ 변이 검사
+# 코드에 결함을 하나씩 넣었을 때 위의 테스트가 잡지 못한 동작
+
+@pytest.mark.parametrize("source, expected", [
+    # 수 뒤에만 쓴 통화
+    ("5 billion Taiwan dollars", "5 billion Taiwan dollars = 50억 대만달러"),
+    ("5 billion JPY", "5 billion JPY = 50억 엔"), ("5 billion KRW", "5 billion KRW = 50억 원"),
+    # ¥ 뒤의 다른 나라 달러
+    ("¥5 billion HKD", ""),
+    # 소문자나 띄어 쓴 대상 밖 통화 표기
+    ("HK $5 billion", ""),
+    # 점으로 시작하는 소수, 쉼표 묶음이 넷인 수
+    ("$.5 billion", "$.5 billion = 5억 달러"), ("$1,000,000,000,000", "$1,000,000,000,000 = 1조 달러"),
+    # 연도 모양의 양 끝
+    ("1900 yen, 2099 yen", ""),
+    # ₩ 를 붙인 범위는 뒤의 수에 won 이 와도 금액이다. won 이 동사일 수 있는 것은 금액이 아니다
+    ("₩1,500-3000 won", "₩1,500-3000 won = 1,500~3,000 원"), ("Players ranked 5,000–6000 won nothing", ""),
+])
+def test_mutation_amount_guide_of_single_notations(source, expected):
+    assert guide(source) == expected
+
+
+@pytest.mark.parametrize("code", ["CNY", "RMB", "HKD", "AUD", "CAD", "SGD", "NZD", "MXN", "CHF", "BRL", "EUR", "GBP", "INR"])
+def test_mutation_every_other_currency_code(code):
+    """대상이 아닌 통화 코드는 앞에 쓰든 뒤에 쓰든 $ 금액을 달러로 읽지 않는다"""
+    assert guide(f"$5 billion {code}") == ""
+    assert guide(f"{code} $5 billion") == ""
+
+
+@pytest.mark.parametrize("source, expected", [
+    # 잇는 글자: 물결, to 뒤의 물결, 빈칸을 둔 빗금
+    ("$4~11B", "$4~11B = 40억~110억 달러"), ("$4〜11B", "$4〜11B = 40억~110억 달러"),
+    ("$10 to ~12 billion", "$10 to ~12 billion = 100억~120억 달러"), ("$1B / $2B", "$1B / $2B = 10억/20억 달러"),
+    # 한 표기가 아닌 것: 통화가 다른 두 수, 빈칸 있는 줄표 뒤의 통화 없는 수, 잇는 말이 바뀌는 곳, 1,000 이상인 수의 빗금
+    ("$5 billion-6 billion yen", "$5 billion = 50억 달러; 6 billion yen = 60억 엔"), ("$1,500 - 3,000 units", "$1,500 = 1,500 달러"),
+    ("$10-20B/$30B", "$10-20B = 100억~200억 달러; $30B = 300억 달러"), ("$1,000/$1,200M", "$1,000 = 1,000 달러; $1,200M = 12억 달러"),
+    # or 로 이은 달러 환산값은 달러다. 앞의 대만달러를 이어받지 않는다
+    ("NT$100 billion or $3.2 billion", "NT$100 billion = 1,000억 대만달러; $3.2 billion = 32억 달러"),
+    # 0 을 나누는 빗금에서 예외를 내지 않는다
+    ("$1,000/0", "$1,000 = 1,000 달러"),
+])
+def test_mutation_amount_guide_of_joined_numbers(source, expected):
+    assert guide(source) == expected
+
+
+@pytest.mark.parametrize("value, source", [
+    # 읽지 못한 표기: 수 뒤의 기호, 앞에 글자가 붙은 ¥·₩, Korean won, hundreds of won, 한글 단위(통화와 무관)
+    ("400억 달러", "$400 billion, 40$ each"), ("3억 엔", "¥30 billion, c¥40"), ("12억 원", "₩120 billion, c₩40"),
+    ("12조 원", "₩120 trillion, paid in Korean won"), ("12조 원", "₩120 trillion, hundreds of won"), ("3억 엔", "¥30 billion, 3억 원"),
+    # 다른 통화의 어림값은 맞는 것으로 본다
+    ("약 50억 달러", "€4.95B, $50 billion"), ("약 50억 달러", "4.95 billion yuan, $50 billion"),
+    ("약 50억 달러", "4.95 billion renminbi, $50 billion"), ("약 50억 달러", "4.95 billion euros, $50 billion"),
+    ("약 50억 달러", "4.95 billion pounds, $50 billion"), ("약 50억 달러", "4.95 billion rupees, $50 billion"),
+    # 위안일 수 있는 ¥ 의 다른 표기
+    ("5억 엔", "¥5 billion, or 5 billion renminbi"), ("5억 엔", "¥5 billion (CNY)"), ("5억 엔", "¥5 billion, CN¥1 billion"),
+    ("5억 엔", "¥5 billion (人民币)"), ("5억 엔", "¥5 billion (人民幣)"),
+    # 통화 없는 분수, 통화 없는 and 범위
+    ("5억 달러", "nearly 1/2 billion, $5 billion"), ("10억~100억 달러", "between 1 and 10 billion dollars"),
+    # 사람 낱말 앞의 꾸미는 말이 셋이면 사람 수가 아니다 (금액일 수 있다)
+    ("500만 달러", "5 million helps us reach users, $50M"),
+    # 통화가 붙은 mm 는 백만이라 앞의 수가 그 단위를 함께 쓴다
+    ("500만 달러", "$5, $10, and $50mm"),
+    # 떨어진 뒤 수의 단위는 사이가 25자까지면 함께 쓴다
+    ("50억 달러", "$5" + " " * 25 + "$50B"),
+    # 단위 없는 수가 이어지면 모두 뒤 수의 단위를 함께 쓴다
+    ("60억 달러", "$5, 6, and $50 billion, $600 billion"),
+    # 수 바로 뒤의 단위와 그 줄임
+    ("50억 달러", "$5-odd billion, $50 billion"), ("50억 달러", "$5-something billion, $50 billion"),
+    ("50억 달러", "$5 or so billion, $50 billion"), ("5조 달러", "$5 tril, $50 trillion"), ("5조 달러", "$5 trln, $50 trillion"),
+    ("50억 달러", "$5 bil, $50 billion"),
+    # 분수 글자: 분수를 더한 값과 빠뜨린 값 모두 자릿수 오류가 아니다
+    ("10억 달러", "$1½ billion, $10 billion"), ("52억 5천만 달러", "$5¼ billion, $52.5 billion"),
+    ("57억 5천만 달러", "$5¾ billion, $57.5 billion"),
+    # 천 단위를 ’ 와 _ 로 나눈 수
+    ("5만 달러", "$50’000, $500,000"), ("5만 달러", "$50_000, $500,000"),
+])
+def test_mutation_keeps_right_or_uncertain_values(value, source):
+    assert en.find_wrong_amounts(value, source) == []
+
+
+@pytest.mark.parametrize("value, source", [
+    # 위안이 함께 있어도 달러는 본다. CN¥ 는 엔의 읽지 못한 표기가 아니다
+    ("400억 달러", "$400 billion and 5 billion yuan"), ("3억 엔", "CN¥40 billion, JPY 30 billion"),
+    # 사이가 25자를 넘으면 단위를 함께 쓰지 않는다
+    ("50억 달러", "$5" + " " * 26 + "$50B"),
+    # 길이(300 mm), 통화 없는 첫 수(GPT 5)는 뒤 수의 단위를 함께 쓰지 않는다
+    ("300조 달러", "$5, 300 mm, and $3 trillion"), ("50억 달러", "GPT 5, $50 billion"),
+    # 뒤 수의 단위는 가장 가까운 것 하나만 함께 쓴다
+    ("5조 달러", "$5, $50B, $50 trillion"),
+    # $5.0001 은 천 단위를 나눈 수가 아니고, "1,5 billion" 의 5 는 따로 읽는 수가 아니다
+    ("5천 달러", "$5.0001 per unit, $50,000"), ("50억 달러", "1,5 billion tons, $50 billion"),
+])
+def test_mutation_flags_wrong_values(value, source):
+    assert wrong(value, source) == [value]
+
+
+@pytest.mark.parametrize("people", ["people", "employees", "workers", "staff", "users", "customers", "subscribers", "members",
+                                    "followers", "developers", "engineers", "jobs"])
+def test_mutation_every_people_word(people):
+    """사람 수는 금액의 근거가 아니다. 80,000 명이 있어도 $0.8M 을 잘못 옮긴 "8만 달러" 는 걸린다"""
+    assert wrong("8만 달러", f"to 80,000+ {people}. $0.8M ADBE") == ["8만 달러"]
+
+
+@pytest.mark.parametrize("length, word", [(30, "가" * 22 + "400억 달러를"), (31, "가" * 23 + "400억 달러…")])
+def test_mutation_word_is_shortened_over_30_characters(length, word):
+    value = "가" * (length - 8) + "400억 달러를"
+    assert len(value) == length
+    assert _finding_word(en.find_wrong_amounts(value, "$400 billion")[0]) == word
+
+
+def test_mutation_first_notation_of_same_amount_is_reported():
+    """같은 값을 두 번 쓴 원문은 처음 쓴 표기를 걸린 설명에 적는다"""
+    assert en.find_wrong_amounts("400억 달러", "$400 billion, later $400B") == [
+        "'400억 달러' (400억 달러): 원문의 $400 billion 과 자릿수가 다른 금액"]

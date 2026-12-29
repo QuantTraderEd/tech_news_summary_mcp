@@ -440,3 +440,29 @@ def test_amount_instruction_texts():
         "억 (100 million), and 조 (1 trillion), so 1 million = 100만, 1 billion = 10억, and 100 billion = 1,000억. "
         "Write every amount with the same value and currency as in the text.")
     assert "RETRY_WRONG_AMOUNT_DIGITS" not in vars(sb)
+
+
+# ------------------------------------------------------------------ 변이 검사
+# 코드에 결함을 하나씩 넣었을 때 위의 테스트가 잡지 못한 동작
+
+# 금액이 없는 영어 원문. 일본어 쪽 금액 대조는 번역의 금액을 "원문에 없는 금액" 으로 건다
+NO_AMOUNT = "They invested a lot in new chip plants."
+AMOUNT_VALUE = "회사는 50억 달러를 투자했습니다."
+
+
+def test_mutation_japanese_amount_case_would_be_flagged():
+    """아래 두 테스트의 값은 일본어 쪽 금액 대조라면 걸리는 것이다"""
+    assert tweet_amount_check.find_wrong_amounts(AMOUNT_VALUE, NO_AMOUNT) != []
+
+
+def test_mutation_english_source_is_not_compared_like_japanese_source():
+    """일본어가 아닌 원문은 자릿수만 본다. 원문에 없는 금액이라는 이유로는 걸지 않는다"""
+    for name in qc.SUMMARY_FIELDS:
+        assert both_ways(AMOUNT_VALUE, NO_AMOUNT, name) == [(None, None)] * 2
+
+
+def test_mutation_english_retry_instruction_has_no_japanese_amount_part():
+    """일본어가 아닌 원문의 값이 다른 사유로 걸리면, 금액이 원문에 없어도 일본어 쪽 금액 지시를 넣지 않는다"""
+    for problem, instruction in both_ways(f"블룸버グ에 따르면 {AMOUNT_VALUE}", NO_AMOUNT, "title"):
+        assert problem["reason"] == "mixed_script"
+        assert instruction == qc.RETRY_BROKEN_WORDS
