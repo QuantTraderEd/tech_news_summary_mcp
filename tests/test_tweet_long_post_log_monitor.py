@@ -1449,3 +1449,52 @@ def test_strange_cache_lines_are_skipped_and_counted(tmp_path, capsys, change):
     report = json.loads(capsys.readouterr().out)
     assert report["summary"] == {**expected["summary"], "skipped_lines": 1}
     assert report["timeouts"] == expected["timeouts"]
+
+
+# ============================================================
+# 독립 재검증 보강: 합치기·경고·기간 상한의 경계
+# ============================================================
+
+def test_merge_lines_keeps_the_cached_line_for_the_same_insert_id():
+    cached = hourly_logs("2026-12-10", [1])
+    received = [dict(cached[0], text="다시 받은 내용")]
+    assert mon.merge_lines(cached, received) == cached
+
+
+def test_line_limit_is_judged_by_the_received_lines_not_the_merged_ones(tmp_path, caplog):
+    """캐시가 상한보다 많아도 이번에 받은 줄이 상한보다 적으면 잘린 것이 아니다"""
+    logs = two_instance_logs()
+    path = write_cache(tmp_path, "20261210", by_time(logs.rows))
+    assert run_main(tmp_path, *ONE_DAY, "--refetch", "--limit-per-day", "5", gcloud=FakeGcloud(logs.rows[:3])) == 0
+    assert mon.load_cache(path)["complete"] is True
+    assert "상한" not in caplog.text
+
+
+def test_same_number_of_lines_received_again_is_not_warned_as_fewer(tmp_path, caplog):
+    logs = two_instance_logs()
+    write_cache(tmp_path, "20261210", by_time(logs.rows))
+    assert run_main(tmp_path, *ONE_DAY, "--refetch", gcloud=FakeGcloud(logs.rows)) == 0
+    assert "적습니다" not in caplog.text
+
+
+def test_day_with_cached_lines_is_not_warned_as_having_no_line(tmp_path, caplog):
+    write_cache(tmp_path, "20261210", two_instance_logs().rows, complete=False)
+    assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud()) == 0
+    assert "받은 줄이 없습니다" not in caplog.text
+
+
+def test_since_until_period_limit_is_exactly_3650_days(tmp_path, capsys):
+    until = day("20261210")
+    longest = f"{until - dt.timedelta(days=3649):%Y%m%d}"
+    too_long = f"{until - dt.timedelta(days=3650):%Y%m%d}"
+    assert run_main(tmp_path, "--since", longest, "--until", "20261210", "--offline", "--format", "json") == 0
+    assert json.loads(capsys.readouterr().out)["period"]["days"] == 3650
+    with pytest.raises(SystemExit) as raised:
+        run_main(tmp_path, "--since", too_long, "--until", "20261210", "--offline")
+    assert raised.value.code == 2
+
+
+def test_incomplete_day_label_in_text_report(tmp_path, capsys):
+    write_cache(tmp_path, "20261210", two_instance_logs().rows, complete=False)
+    assert run_main(tmp_path, *ONE_DAY, "--offline") == 0
+    assert "미완료(보존 기간 안이면 다음 실행 때 다시 받음): 1일 (20261210)" in capsys.readouterr().out
