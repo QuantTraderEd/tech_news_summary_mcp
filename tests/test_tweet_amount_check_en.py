@@ -520,3 +520,70 @@ def test_verified_long_source_is_fast(make):
     started = time.process_time()
     en.find_wrong_amounts("100억 달러, 1,000억 달러", source)
     assert time.process_time() - started < 1
+
+
+@pytest.mark.parametrize("value, source, expected", [
+    # 느슨한 값이 많은 글에서도 틀린 값은 걸린다: 실적 글, 수량이 많은 글
+    ("매출 8억 9천만 달러, 가이던스 91억~95억 달러", "Q3 2025: Revenue $8.9B (Est. $8.7B), +15% YoY\nEPS $0.89 (Est. $0.84)\nQ4 Guide: $9.1B-$9.5B", ["8억 9천만 달러"]),
+    ("4,500만 달러, 7억 1,500만~7억 9,500만 달러", "Adj. Op Inc: $715M-$795M (Est. $605M); 2,000-2,100 homes; FCF $450M", ["4,500만 달러"]),
+    ("75억 달러", "500K GPUs, 120MW, 10TB, 3.2T parameters, 25,000 wafers and $750 million", ["75억 달러"]),
+    ("160억 대만달러, 5억 달러, 16억 대만달러", "NT$16 billion ($500 million) for 300 mm fabs", ["16억 대만달러"]),
+    ("3억 엔, 30조 원", "¥3 billion for 120 lines; ₩3 trillion by 2030", ["3억 엔", "30조 원"]),
+    # 빗금 나열과 범위의 한쪽만 틀린 것
+    ("10억/2억 달러", "$1/$2B", ["2억 달러"]), ("9억/110억 달러", "$900M/$1.1B", ["110억 달러"]), ("1,000/500달러", "$1,000/$2,000/$5K", ["500달러"]),
+    ("5억~120억 달러", "$500M-$1.2B", ["5억~120억 달러"]), ("2만 5천~30만 달러", "$250,000 to 300,000", ["2만 5천~30만 달러"]),
+    # 다른 달러와 함께 쓴 미국달러
+    ("50억 캐나다 달러(3억 6천만 달러)", "$5B CAD ($3.6B USD)", ["3억 6천만 달러"]),
+    # "~당" 과 수가 붙지 않은 복수형은 1 × 단위가 아니다
+    ("10억 달러", "$100 million and billions of users", ["10억 달러"]), ("100만 달러", "$10M, price / million tokens", ["100만 달러"]),
+])
+def test_verified_wrong_amounts_among_other_numbers(value, source, expected):
+    assert wrong(value, source) == expected
+
+
+@pytest.mark.parametrize("value, source", [
+    # 빗금·범위를 어느 쪽으로 읽어도 맞는 번역
+    ("50억/500억 달러", "$5/$50B"), ("5달러/500억 달러", "$5/$50B, $5,000"), ("10억/20억 달러, 100억 달러", "$1/$2B, $10B"), ("102억/100억/88억 달러", "$10.2/$10/$8.8B, $1B"),
+    ("50억 달러, 5억 달러", "CA$7B - $5B, $500M"), ("64억 달러", "HK$50B/$6.4B, $640M"),
+    # 연도 모양의 수가 정말 금액인 글
+    ("2,000달러", "USD 2000, $20,000"), ("1,900~2,000달러", "$1900-2000, $20,000"), ("1,800~2,000달러", "$1800-2000, $20,000, $18,000"),
+    # 천 단위를 달리 나눈 수는 두 가지로 읽는다
+    ("50달러, 5만 달러", "$50.000, $5,000, $500,000"), ("12억 3,400만 달러", "$1.234 billion, $123.4M"), ("5천 달러", "5 000 dollars, $50,000"),
+    # 낱말로 쓴 수
+    ("5억 달러", "half-a-billion, $5B"), ("5억 달러", "half billion, $5B"), ("20억 달러", "two-billion, $200M"), ("5천 달러", "five thousand, $50,000"),
+    ("10억 달러짜리", "a billion-dollar company, $10B"),
+])
+def test_verified_either_reading_is_right(value, source):
+    assert en.find_wrong_amounts(value, source) == []
+
+
+@pytest.mark.parametrize("source, expected", [
+    # AI 요금 표기의 빗금은 백만 토큰당 값이다
+    ("$3/$15/M tokens, $0.98/$3.08 per 1M input/output, $3/M input, $5/$30 per million tokens", ""),
+    ("$1/$2B, $900/$1.1B, $900M/$1.1B", "$1/$2B = 10억/20억 달러; $1.1B = 11억 달러; $900M/$1.1B = 9억/11억 달러"),
+    ("$100/$200/$300M, $999/$1M", "$100/$200/$300M = 1억/2억/3억 달러; $1M = 100만 달러"),
+    ("NT$5/NT$6 billion, ¥1/¥2 trillion", "NT$5/NT$6 billion = 50억/60억 대만달러; ¥1/¥2 trillion = 1조/2조 엔"),
+    # 내림·같은 값·통화나 단위가 한쪽에만 있는 것
+    ("$12 to $10 billion", "$10 billion = 100억 달러"), ("$12B-10B", "$12B = 120억 달러"), ("$1.2B-$500M", "$1.2B = 12억 달러; $500M = 5억 달러"),
+    ("$10B-12B, $5 - 6B, 10–12 billion dollars", "$10B-12B = 100억~120억 달러; $5 - 6B = 50억~60억 달러; 10–12 billion dollars = 100억~120억 달러"),
+    ("$1,500 to 2,500 people, $1500 to 2500 employees", "$1,500 = 1,500 달러; $1500 = 1,500 달러"),
+    # 통화가 다른 두 수
+    ("¥5B-$6B", "¥5B = 50억 엔; $6B = 60억 달러"), ("HK$5B/$640M, A$5B-$6B, C$5B – $6B", ""), ("NT$1.6 billion–$50 billion", "NT$1.6 billion–$50 billion = 16억~500억 대만달러"),
+    # 연도와 금액이 이어진 것
+    ("2026-$20B, FY2026: $5B-2027: $6B, 2025/2026 USD", "$20B = 200억 달러; $5B = 50억 달러; $6B = 60억 달러"), ("$1.234 billion", "$1.234 billion = 12억 3,400만 달러"),
+    # 뒤에 이어진 단위 낱말이 따로 쓰인 것
+    ("$5 billion, billion-dollar deals", "$5 billion = 50억 달러"), ("wait…5 billion dollars", "5 billion dollars = 50억 달러"),
+])
+def test_verified_amount_guide_of_joined_numbers(source, expected):
+    assert guide(source) == expected
+
+
+@pytest.mark.parametrize("make", [
+    lambda n: "$1/$2/$3B/" * (n // 10), lambda n: "$1Bs " * (n // 5), lambda n: "$1 " + "and " * (n // 4) + "$2B", lambda n: "a " * (n // 2) + "million",
+    lambda n: "$1 000 000 000 " * (n // 15), lambda n: "$1 plus " * (n // 8), lambda n: "$1" + "-" * n + "billion", lambda n: ", ".join(f"${i}" for i in range(n // 7)) + ", $1B",
+], ids=["slash", "glued", "and", "a", "thousands", "plus", "dashes", "waiting"])
+def test_verified_long_loose_source_is_fast(make):
+    source = make(100_000)
+    started = time.process_time()
+    en.find_wrong_amounts("100억 달러, 1,000억 달러", source)
+    assert time.process_time() - started < 1
