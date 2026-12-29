@@ -833,7 +833,8 @@ def test_fewer_lines_are_merged_into_the_cache_with_a_warning(tmp_path, capsys, 
     assert code == 0
     cache = mon.load_cache(path)
     assert (cache["lines"], cache["complete"]) == (by_time(logs.rows), True)
-    assert "기존 줄을 그대로 두고" in caplog.text and "덮어쓰지 않" not in caplog.text
+    assert f"새로 받은 줄(5)이 기존 캐시({len(logs.rows)})보다 적습니다. 기존 줄을 그대로 두고 합칩니다." in caplog.text
+    assert "그대로 둡니다" not in caplog.text                     # 0줄이 왔을 때의 문구
     assert json.loads(capsys.readouterr().out)["summary"]["attempts"] == 5   # 합친 줄로 리포트한다
 
 
@@ -1348,7 +1349,7 @@ def test_zero_new_lines_do_not_complete_a_half_received_day(tmp_path, caplog):
     before = read_bytes(path)
     assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud()) == 0
     assert read_bytes(path) == before                            # 받은 시각도 그대로 (이번에 받은 것이 없다)
-    assert "기존 줄을 그대로 두고" in caplog.text
+    assert "받은 줄이 없어 기존 캐시(4줄)를 그대로 둡니다" in caplog.text
     assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud(logs.rows)) == 0
     assert (mon.load_cache(path)["lines"], mon.load_cache(path)["complete"]) == (by_time(logs.rows), True)
 
@@ -1498,3 +1499,27 @@ def test_incomplete_day_label_in_text_report(tmp_path, capsys):
     write_cache(tmp_path, "20261210", two_instance_logs().rows, complete=False)
     assert run_main(tmp_path, *ONE_DAY, "--offline") == 0
     assert "미완료(보존 기간 안이면 다음 실행 때 다시 받음): 1일 (20261210)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("ymd", ["20261210", "20261112"], ids=["within_retention", "partly_expired"])
+@pytest.mark.parametrize("complete", [True, False])
+def test_zero_new_lines_leave_the_cache_with_a_single_warning(tmp_path, caplog, ymd, complete):
+    """합치지 않으므로 "합칩니다" 라고 하지 않는다. 보존 기간 경계의 일자여도 경고는 한 줄뿐이다"""
+    path = write_cache(tmp_path, ymd, two_instance_logs().rows[:4], complete=complete)
+    before = read_bytes(path)
+    with caplog.at_level(logging.WARNING):
+        assert run_main(tmp_path, "--since", ymd, "--until", ymd, "--refetch", gcloud=FakeGcloud()) == 0
+    warned = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warned) == 1
+    assert warned[0].startswith(f"[{ymd}] 받은 줄이 없어 기존 캐시(4줄)를 그대로 둡니다(완료 여부도 바꾸지 않음).")
+    assert "--service" in warned[0] and "합칩니다" not in warned[0]
+    assert read_bytes(path) == before
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_zero_line_cache_is_rewritten_as_incomplete_when_zero_lines_come_again(tmp_path, complete):
+    """지킬 줄이 없는 캐시는 그대로 두지 않는다. 이번에 받은 시각의 미완료 0줄 캐시로 저장한다"""
+    path = write_cache(tmp_path, "20261210", [], complete=complete)
+    assert run_main(tmp_path, *ONE_DAY, "--refetch", gcloud=FakeGcloud()) == 0
+    cache = mon.load_cache(path)
+    assert (cache["lines"], cache["complete"], cache["fetched_at"]) == ([], False, "2026-12-12T03:00:00Z")

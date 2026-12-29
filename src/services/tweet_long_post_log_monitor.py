@@ -352,13 +352,18 @@ def _warn_changed_markers(days: list, caches: dict) -> None:
 
 
 def _fetch_day(day: dt.date, old_cache: dict | None, gcloud: str, args, run_command, now: dt.datetime) -> dict:
-    """하루치를 받아 기존 캐시의 줄과 합쳐 저장하고, 그 캐시를 돌려줍니다."""
+    """하루치를 받아 기존 캐시의 줄과 합쳐 저장하고, 그 캐시를 돌려줍니다 (0줄이 오면 기존 캐시를 그대로 둠)."""
     ymd = format_ymd(day)
     command = build_command(gcloud, args.service, day, args.limit_per_day, args.project)
     received = read_day_logs(command, args.timeout, run_command)
     old_lines = old_cache["lines"] if old_cache else []
-    lines = merge_lines(old_lines, received)
+    if old_lines and not received:
+        # 합칠 것이 없다. gcloud 설정이 틀려 0줄이 온 것일 수 있으므로 미완료였던 일자를 완료로 바꾸지 않는다
+        logger.warning(f"[{ymd}] 받은 줄이 없어 기존 캐시({len(old_lines)}줄)를 그대로 둡니다(완료 여부도 바꾸지 않음). "
+                       f"로그 보존 기간이 지났거나 gcloud 의 프로젝트 설정·--service 가 다를 수 있습니다.")
+        return old_cache
 
+    lines = merge_lines(old_lines, received)
     truncated = len(received) >= args.limit_per_day
     if truncated:
         logger.warning(f"[{ymd}] 받은 줄 수가 상한({args.limit_per_day})에 닿아 잘렸을 수 있습니다. 미완료로 저장합니다. "
@@ -371,9 +376,6 @@ def _fetch_day(day: dt.date, old_cache: dict | None, gcloud: str, args, run_comm
     if len(received) < len(old_lines):
         logger.warning(f"[{ymd}] 새로 받은 줄({len(received)})이 기존 캐시({len(old_lines)})보다 적습니다. 기존 줄을 그대로 두고 "
                        f"합칩니다. 로그 보존 기간이 지났거나 프로젝트 설정이 다를 수 있습니다.")
-    if old_lines and not received:
-        # 합칠 것이 없다. gcloud 설정이 틀려 0줄이 온 것일 수 있으므로 미완료였던 일자를 완료로 바꾸지 않는다
-        return old_cache
 
     cache = {
         "format_version": CACHE_FORMAT_VERSION,
