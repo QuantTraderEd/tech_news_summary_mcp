@@ -82,6 +82,14 @@ def test_find_wrong_amounts_describes_amount_word_and_original(value, source, am
     ("100억~12억 달러", "$10 to $12 billion", ["100억~12억 달러"]),
     ("88억 달러, 8.8억 달러, 4.5억 달러", "$10.2/$10/$8.8/$6.7/$4.5B", ["8.8억 달러", "4.5억 달러"]),
     ("1만 5천~25만 대만달러", "NT$150,000–$250,000", ["1만 5천~25만 대만달러"]),
+    # to 로 이어진 두 수는 앞 수에 단위가 있으면 따로 읽지만 둘 다 걸 근거다
+    ("10억~120억 달러, 100억~12억 달러", "$10 billion to $12 billion", ["10억~120억 달러", "100억~12억 달러"]),
+    ("300만 달러 올린 8,750만~8억 7,600만 달러", "by $30 million to $875M-$876M", ["300만 달러", "8,750만~8억 7,600만 달러"]),
+    ("2,025달러", "from 2025 to 2026, $20,250", ["2,025달러"]), ("10억 달러", "1B to 2B euros, $10 billion", ["10억 달러"]),
+    ("2,025달러", "raised in 2025 to $9,000, $20,250", ["2,025달러"]),
+    # 낱말 won 은 수에 단위나 쉼표가 있어야 걸 근거다. 없는 것이 함께 있어도 다른 원화 금액은 본다
+    ("500원, 500억 원, 500만 원", "5,000 won, 5 billion won, 50K won", ["500원", "500억 원", "500만 원"]),
+    ("5천 원", "in 2026 won more orders, KRW 50,000", ["5천 원"]), ("2만 260원", "KRW 2026", ["2만 260원"]),
     # 대상이 아닌 통화와 길이(mm)는 달러를 거는 데 영향이 없다
     ("400억 달러", "A$180M, €5 billion, $400 billion", ["400억 달러"]), ("3억 달러", "300 mm fabs cost $3 billion", ["3억 달러"]),
     # 전각 문자, 폭 없는 문자, 줄바꿈 없는 공백
@@ -111,6 +119,9 @@ def test_find_wrong_amounts(value, source, expected):
     ("10억~100억 달러, 100억 달러", "1/10bn, $1/10bn, $10 billion"),
     ("500달러에서 100만 달러로, 5,000달러에서 1,000만 달러로", "from $500 to $1 million, $5,000 to $10 million"),
     ("10억 달러에서 100억 달러로", "from $1 B to $10 billion"), ("500만 달러, 5억 달러", "$5 mil, $0.5bln, $50 million"),
+    # to 로 갈라 읽은 두 수 중 통화를 쓰지 않은 쪽
+    ("100억~1,000억 달러", "10B to 100B dollars"), ("100억~1,000억 엔", "10 billion to 100 billion yen"),
+    ("100억~1,000억 달러", "$10B to 100B"), ("100억~1,000억 달러", "$10 billion to 100 billion"), ("100억~1,000억 달러", "10B to $100B"),
     # 어림수
     ("약 100억 달러", "$10.2B, $100 billion"), ("약 100억 달러", "$9.6B, $100 billion"), ("약 1조 엔", "¥0.98 trillion"),
     # 읽지 못한 표기가 있는 통화
@@ -131,6 +142,9 @@ def test_find_wrong_amounts(value, source, expected):
     ("5억 엔", "¥5 billion, or 5 billion yuan"), ("5억 엔", "¥5 billion (RMB)"),
     # won 은 수 바로 뒤에 올 때만 통화다
     ("50억 달러, 5억 원", "won a $5 billion contract"), ("20만 원", "in 2,000 won a contract"), ("5만 원", "GPT 5000 won't help"),
+    # 단위도 쉼표도 없는 수 뒤의 won 은 동사일 수 있어 걸 근거가 아니지만, 그 값은 맞는 것으로 본다
+    ("2만 260원", "in 2026 won more orders"), ("5천 원", "a 50000 won ticket"), ("5,000원, 5만 원", "5000 won, KRW 50,000"),
+    ("2,000~3,000원", "2000-3000 won, KRW 20,000, KRW 30,000"), ("5,000~6,000원", "5,000–6000 won, KRW 60,000"),
     # 네 통화 밖의 표기
     ("4억 달러", "HK$40 billion"), ("4억 달러", "A$40 billion, AU$4B"), ("4억 달러", "C$40 billion, CA$4B"),
     ("4억 달러", "S$40 billion, SG$4B"), ("4억 달러", "€40 billion, £4B"), ("4억 달러", "$40 billion CAD"),
@@ -202,6 +216,17 @@ def test_not_string(value, source):
     ("$1B-$2B to $3B-$4B", "$1B-$2B = 10억~20억 달러; $3B-$4B = 30억~40억 달러"),
     ("$5,000 to $1 million", "$5,000 = 5,000 달러; $1 million = 100만 달러"),
     ("$5B/¥700B", "$5B = 50억 달러; ¥700B = 7,000억 엔"), ("$1,500 - 2026 target", "$1,500 = 1,500 달러"),
+    # to 앞의 수에 단위가 있으면 범위가 아니라 "~만큼 올려 ~로" 일 수 있다. 줄표와 빗금은 단위가 있어도 한 표기다
+    ("raised its forecast by $30 million to $875M-$876M", "$30 million = 3,000만 달러; $875M-$876M = 8억 7,500만~8억 7,600만 달러"),
+    ("$10 billion to $12 billion, ₩1 trillion to ₩2 trillion", "$10 billion = 100억 달러; $12 billion = 120억 달러; "
+     "₩1 trillion = 1조 원; ₩2 trillion = 2조 원"),
+    ("$10 to 12 billion, $10 billion–$12 billion, $1B/$2B", "$10 to 12 billion = 100억~120억 달러; "
+     "$10 billion–$12 billion = 100억~120억 달러; $1B/$2B = 10억/20억 달러"),
+    # 낱말 won 은 수에 단위나 쉼표가 있을 때만 금액이다. 통화 부호·코드를 쓴 것은 없어도 금액이다
+    ("in 2026 won more orders, a 50000 won ticket, 2000-3000 won", ""),
+    ("5,000 won, 5K won, 5 billion won, 5-6 trillion won", "5,000 won = 5,000 원; 5K won = 5,000 원; 5 billion won = 50억 원; "
+     "5-6 trillion won = 5조~6조 원"),
+    ("KRW 2026, 2027 KRW, ₩2028, ₩2029 won", "KRW 2026 = 2,026 원; 2027 KRW = 2,027 원; ₩2028 = 2,028 원; ₩2029 won = 2,029 원"),
     # 1,000 미만은 넣지 않는다. 범위는 한쪽이라도 1,000 이상이면 넣는다
     ("$0.35, $5, $999, $1,000", "$1,000 = 1,000 달러"), ("$500–1,500", "$500–1,500 = 500~1,500 달러"),
     # 같은 표기는 한 번만
@@ -231,6 +256,24 @@ def test_amount_guide_has_at_most_20_notations():
     assert entries[-1] == "$119 billion = 1,190억 달러"
     # 길게 이어진 수는 한 표기로 읽지 않는다
     assert max(entry.count("~") for entry in guide("$1,000-" * 100).split("; ")) < 10
+
+
+@pytest.mark.parametrize("source", ["no amounts here", "", "$5, $0.35 and ¥999", "HK$5 billion, 22.6 billion, in 2026 won more orders"])
+def test_korean_amounts_are_not_read_without_original_amount(monkeypatch, source):
+    """원문에 걸 근거(1,000 이상의 확실한 금액)가 없으면 번역의 금액을 읽지 않는다. 읽는 함수가 긴 글에서 느리거나 예외를 낼 수 있다"""
+    monkeypatch.setattr(en.tweet_amount_check, "_read_korean", lambda value: pytest.fail("번역의 금액을 읽었다"))
+    for value in ("400억 달러", "1억 " * 5_000, "1" * 5_000 + " 달러"):
+        assert en.find_wrong_amounts(value, source) == []
+        assert en.amount_guide(value, source) == ""
+
+
+@pytest.mark.parametrize("source", ["$1,000", "$5, later ₩5 trillion", "$500–1,500"])
+def test_korean_amounts_are_read_with_original_amount(monkeypatch, source):
+    values = []
+    monkeypatch.setattr(en.tweet_amount_check, "_read_korean", lambda value: values.append(value) or [])
+    assert en.find_wrong_amounts("400억 달러", source) == []
+    assert en.amount_guide("300억 달러", source) == guide(source) != ""
+    assert values == ["400억 달러", "300억 달러", ""]
 
 
 # ------------------------------------------------------------------ 순수 모듈, 시간

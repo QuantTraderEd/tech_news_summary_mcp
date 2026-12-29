@@ -10,7 +10,8 @@
 
 원칙은 tweet_amount_check 와 같이 "확실하지 않으면 걸지 않는다" 이다. 읽을 수 없는 표기는 틀렸다고 보지 않는다. 원문의 금액은 셋으로 나눈다.
   - 확실한 값: 걸 근거가 된다 ($400 Billion, $4–11B 의 40억과 110억)
-  - 느슨한 값: 번역의 금액이 맞다고 볼 근거로만 쓴다 (통화 없는 22.6 billion, $4–11B 의 앞 수를 단위 없이 읽은 4)
+  - 느슨한 값: 번역의 금액이 맞다고 볼 근거로만 쓴다 (통화 없는 22.6 billion, $4–11B 의 앞 수를 단위 없이 읽은 4,
+    won 이 동사일 수 있는 2026 won)
   - 읽지 못한 표기: 그 통화의 금액은 걸지 않는다 (about a dollar, billions of won). 숫자 뒤의 한글·한자 단위(3억)는 네 통화 모두 걸지 않는다
 
 잡지 않는 것: 숫자가 바뀐 값($909.1M -> 9억 9,100만 달러), 통화가 바뀐 값(NT$10 billion -> 100억 달러), 원문에 없는 환산값(약 1,200억 원),
@@ -95,6 +96,7 @@ class _Number(NamedTuple):
     currency: str            # 수에 붙은 통화. 없으면 "", 대상이 아닌 통화면 _OTHER
     sign: str                # 수 앞의 통화 표기 (빈칸을 뺀 것. "$", "NT$"). 없으면 ""
     has_after: bool          # 수 뒤의 통화 표기까지 이 수의 것인지
+    is_doubtful: bool        # 통화가 단위도 쉼표도 없는 수 뒤의 낱말 won 뿐인지. 동사일 수 있다 (in 2026 won more orders)
 
 
 class _Original(NamedTuple):
@@ -129,16 +131,18 @@ def _parse_number(sign: str, digits: str, word: str, letter: str, after: str) ->
     # 뒤의 표기는 앞에 통화가 없거나, 같거나, $·¥ 가 어느 나라 것인지 알려 줄 때만 쓴다 ($5 billion TWD. "$5 billion won by" 는 아니다)
     has_after = bool(after) and (not sign or after_currency == currency
                                  or (sign in ("$", "¥") and after_currency in ("TWD", _OTHER)))
+    is_doubtful = not sign and (after or "").lower() == "won" and not unit_name and "," not in digits
     return _Number(value, unit, value * unit, bool(word) and unit_name != "mm", after_currency if has_after else currency, sign,
-                   has_after)
+                   has_after, is_doubtful)
 
 
 def _is_one_notation(first: _Number, left: _Number, right: _Number, link: str) -> bool:
     """
     left 에 이어진 right 가 같은 범위·나열의 수인지 (first 는 그 표기의 첫 수). 통화와 단위를 함께 쓴 것이 확실할 때만 그렇게 본다.
     통화 표기 없이 빗금 뒤에 온 수는 "~당" 일 수 있고($3/1M tokens), 앞 수가 더 큰 범위는 단위를 함께 쓴 것이 아니다($500 to $1 million).
+    단위가 있는 수 뒤의 to 는 범위가 아니라 "~만큼 올려 ~로" 일 수 있다(raised by $30 million to $875M).
     """
-    if link == "unsure" or left.unit > right.unit == 1:
+    if link == "unsure" or left.unit > right.unit == 1 or (link == "to" and left.unit > 1):
         return False
     if right.sign:
         # 뒤 수의 $ 는 앞 수의 통화를 따른다 (NT$150,000–$250,000)
@@ -194,6 +198,9 @@ def _read_source(source: str) -> _Source:
             # 이어졌지만 한 표기인지 확실하지 않은 수는 서로의 단위를 함께 쓴 값도 느슨한 값으로 둔다 (between $1 and $10 billion)
             if numbers[-1].unit == 1 < number.unit:
                 loose.update(_values(numbers, number.unit))
+            elif (link.lastgroup == "to" and numbers[-1].unit > 1 and not numbers[0].currency
+                    and number.currency not in ("", _OTHER)):
+                loose.add(numbers[-1].amount)       # 뒤 수의 통화로 쓴 것일 수 있다 (10B to 100B dollars)
             if not number.currency or number.unit == 1 < numbers[-1].unit:
                 loose.update(_values([number], numbers[-1].unit))
         notations.append([[number], None, start, end])
@@ -206,8 +213,9 @@ def _read_source(source: str) -> _Source:
             loose.update(number.amount for number in numbers if not currency and number.is_worded)
             continue
         values = _values(numbers)
-        if has_yuan and numbers[0].sign == "¥":
-            loose.update(values)            # 엔인지 위안인지 알 수 없다
+        # 엔인지 위안인지 알 수 없는 ¥ 와 통화인지 동사인지 알 수 없는 won
+        if (has_yuan and numbers[0].sign == "¥") or all(number.is_doubtful for number in numbers if number.currency):
+            loose.update(values)
             continue
         if numbers[-1].unit > 1:
             loose.update(number.value for number in numbers if number.unit == 1)
@@ -248,6 +256,9 @@ def _find_original(value: Fraction, exact: dict, known: list):
 
 def _find_shifted(value: str, read: _Source) -> list:
     """자릿수만 어긋난 번역의 금액과 그 기준이 된 원문 금액 [(_Amount, [_Original])]"""
+    # 걸 근거가 없으면 번역을 읽지 않는다. _read_korean 은 금액이 길게 이어지면 느리고 4,300자리를 넘는 수에서 예외를 낸다
+    if not any(number >= _MIN_AMOUNT for original in read.originals for number in original.values):
+        return []
     amounts = tweet_amount_check._read_korean(value)
     # 통화 -> {값: 그 값을 처음 쓴 원문 금액}. 읽지 못한 표기가 있는 통화는 넣지 않는다
     exact = {amount.currency: {} for amount in amounts if amount.currency not in read.unread}
