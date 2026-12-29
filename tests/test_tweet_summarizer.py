@@ -5126,6 +5126,212 @@ def test_first_requests_have_no_identifier_instruction(gate_env):
         assert tweet_quality_check.RETRY_KEEP_IDENTIFIERS not in request["prompt"] and "one more exception" not in request["prompt"]
 
 
+# --- 일본어가 아닌 원문의 금액 자릿수 검사 (QualityGate.english_amounts, TWEET_EN_AMOUNT_CHECK. 계획서 I3-8 3.4 ~ 3.6) ---
+
+# 원문과 틀린 값은 실제로 저장된 글이다. 짧은 글(번역만)
+FAB = ("Samsung and TSMC alone committing more than $400 Billion to build chips in the USA. \n"
+       "AI is the catalyst to re-industrialize America. ")
+FAB_BAD = "삼성과 TSMC 두 회사만 해도 미국 내 반도체 생산에 400억 달러 이상을 투자하기로 한 가운데, AI는 미국의 재산업화를 이끌고 있습니다."
+FAB_GOOD = FAB_BAD.replace("400억", "4,000억")
+FAB_FINDING = "'400억 달러' (400억 달러): 원문의 $400 Billion 과 자릿수가 다른 금액"
+# 긴 글. 번역에서 금액 셋 중 하나만 틀림
+ANDURIL = ("Anduril has grown from a $1 billion startup in 2019 to one of America's most valuable defense companies.\n\n"
+           "At $90 billion, it's worth more than Northrop Grumman, maker of the B-21 stealth bomber.\n\n"
+           "It's now in talks at $105 billion, and it expects to IPO in the next few years.")
+ANDURIL_BAD = ("앤두릴은 2019년 10억 달러 가치의 스타트업에서 미국의 가장 가치 있는 방위산업체 중 하나로 성장했습니다.\n\n"
+               "900억 달러의 가치로, 이 기업은 노스롭 그루만보다 더 가치가 높습니다.\n\n현재 105억 달러 규모의 투자를 논의 중입니다.")
+ANDURIL_GOOD = ANDURIL_BAD.replace("105억", "1,050억")
+ANDURIL_GUIDE = "$105 billion = 1,050억 달러; $1 billion = 10억 달러; $90 billion = 900억 달러"
+# 긴 글. 제목의 금액이 틀림
+SHALUN = ("Taiwan President Lai Ching-te (賴清德) said public-private investments will top US$100 billion over the next decade to build at least "
+          "2GW of advanced computing infrastructure and a sovereign AI model platform in Taiwan, during the groundbreaking ceremony for the "
+          "Shalun Smart Innovation Computing Center, media report.")
+SHALUN_BAD, SHALUN_GOOD = (f"대만, {amount} 달러 규모 AI 인프라 투자 발표" for amount in ("100억", "1,000억"))
+# 긴 글. 요약에서 금액 셋 중 둘이 틀림
+KALSHI = ("Kalshi now has pre-IPO perpetual futures on \n@liquidtrading\n, trading 24/7 at about a $47 billion valuation\n\n"
+          "Kalshi's valuation is up 20x in 16 months:\n\n"
+          "Jun‘25: $2 billion\nOct‘25: $5 billion\nDec‘25: $11 billion\nMay‘26: $22 billion\nOct‘26: $40 billion")
+KALSHI_BAD_2 = "* 2025년 6월 20억 달러였던 가치는 2026년 10월 기준 40억 달러를 거쳐 현재 47억 달러 규모로 커졌습니다."
+KALSHI_BAD_1 = KALSHI_BAD_2.replace("40억", "400억")
+KALSHI_GOOD = KALSHI_BAD_1.replace("47억", "470억")
+KALSHI_GUIDE = ("$40 billion = 400억 달러; $47 billion = 470억 달러; $2 billion = 20억 달러; $5 billion = 50억 달러; "
+                "$11 billion = 110억 달러; $22 billion = 220억 달러")
+
+
+def _english_gate(mode="on"):
+    return tweet_summarizer.QualityGate(mode, tweet_term_fix.load_terms(), english_amounts=True)
+
+
+@pytest.mark.parametrize("source, name, bad, good, guide", [
+    (ANDURIL, T, ANDURIL_BAD, ANDURIL_GOOD, ANDURIL_GUIDE),
+    (SHALUN, TITLE, SHALUN_BAD, SHALUN_GOOD, "US$100 billion = 1,000억 달러"),
+    (KALSHI, SUMMARY, KALSHI_BAD_2, KALSHI_GOOD, KALSHI_GUIDE),
+], ids=["translation", "title", "summary"])
+def test_english_amount_retries_only_the_flagged_field(gate_env, source, name, bad, good, guide):
+    """
+    자릿수가 틀린 필드만 상위 모델로 다시 요청하고 통과한 답을 저장한다. 재요청 프롬프트의 끝은 자릿수 지시와 원문 금액의 한국어 표기다.
+    기본 모델 첫 요청의 프롬프트는 게이트가 없을 때와 같다.
+    """
+    env, gate = gate_env, _english_gate()
+    prompts = _base_prompts(env, source)
+    env.gemini.base[(source, name)] = bad
+    env.gemini.upper[(source, name)] = [good]
+
+    [post] = env.process(gate, _make_post("1", source))
+
+    assert post == {**_make_post("1", source), **PASSING, name: good}
+    firsts, retry = env.gemini.requests[:-1], env.gemini.requests[-1]
+    assert [(first["model"], first["prompt"]) for first in firsts] == [(BASE_MODEL, prompt) for prompt in prompts.values()]
+    assert (retry["model"], retry["field"]) == (UPPER_MODEL, name)
+    assert retry["prompt"] == "\n".join([
+        prompts[(source, name)], tweet_quality_check.first_request_instructions(source)[name], tweet_quality_check.RETRY_KEEP_IDENTIFIERS,
+        f"{tweet_quality_check.RETRY_WRONG_AMOUNT_DIGITS} In Korean, some of the amounts in the text are: {guide}"])
+    assert gate.stats == Counter(checked=3, flagged=1, retry_passed=1)
+    assert gate.retry_calls == 1 and gate.retry_usage == Counter(calls=1, requests=1, succeeded=1)
+
+
+def test_gate_without_english_amounts_does_not_flag_them(gate_env):
+    """english_amounts 의 기본값(False)에서는 같은 글이 걸리지 않고 상위 모델을 부르지 않는다."""
+    env, gate = gate_env, _gate()
+    assert gate.english_amounts is False
+    env.gemini.base = {(FAB, T): FAB_BAD, (ANDURIL, T): ANDURIL_BAD, (SHALUN, TITLE): SHALUN_BAD, (KALSHI, SUMMARY): KALSHI_BAD_2}
+
+    fab, anduril, shalun, kalshi = env.process(
+        gate, *[_make_post(str(i), source) for i, source in enumerate((FAB, ANDURIL, SHALUN, KALSHI))])
+
+    assert (fab[T], anduril[T], shalun[TITLE], kalshi[SUMMARY]) == (FAB_BAD, ANDURIL_BAD, SHALUN_BAD, KALSHI_BAD_2)
+    assert env.gemini.sent(UPPER_MODEL) == [] and gate.stats == Counter(checked=10)
+    assert env.logs("품질 검사") == []
+
+
+def test_english_amounts_does_not_change_japanese_posts(gate_env):
+    """일본어 원문 글은 english_amounts 와 관계없이 요청(모델·프롬프트)·저장 값·로그가 같다."""
+    env, runs = gate_env, []
+    for gate in (_gate(), _english_gate()):
+        env.gemini.requests.clear()
+        env.caplog.clear()
+        env.reuse.clear()
+        env.gemini.upper = {(SIA, TITLE): ["10월 세계 반도체 판매액 500억 달러", "10월 세계 반도체 판매액 29조 원"],
+                            (SIA, SUMMARY): [SIA_SUMMARY_YEN] * 3, (IIT, T): [IIT_BAD, IIT_GOOD]}
+        posts = env.process(gate, _make_post("1", SIA), _make_post("2", IIT))
+        runs.append((posts, [(request["model"], request["prompt"]) for request in env.gemini.requests], _logs(env.caplog), gate.stats))
+
+    assert runs[0] == runs[1]
+    posts, requests, _, stats = runs[0]
+    assert posts[0][TITLE] == "10월 세계 반도체 판매액 29조 엔" and posts[1][T] == IIT_GOOD
+    assert len(requests) == 8 and stats == Counter(checked=4, fixed=1, flagged=3, retry_passed=2, unresolved=1)
+
+
+def test_english_amount_unresolved_saves_least_flagged_answer(gate_env):
+    """끝까지 걸리면 가장 적게 걸린 값을 저장하고 WARNING 을 남긴다. 두 번째 재요청의 지시는 직전 답이 틀린 금액을 먼저 적는다."""
+    env, gate = gate_env, _english_gate()
+    env.gemini.base[(KALSHI, SUMMARY)] = KALSHI_BAD_2
+    env.gemini.upper[(KALSHI, SUMMARY)] = [KALSHI_BAD_1, KALSHI_BAD_2, KALSHI_GOOD]
+    post = _make_post("1", KALSHI)
+
+    [result] = env.process(gate, post)
+
+    assert result[SUMMARY] == KALSHI_BAD_1
+    assert env.gemini.sent(UPPER_MODEL) == [(KALSHI, SUMMARY)] * 2
+    assert env.gemini.requests[-1]["prompt"].endswith(
+        " In Korean, some of the amounts in the text are: $47 billion = 470억 달러; $2 billion = 20억 달러; $5 billion = 50억 달러; "
+        "$11 billion = 110억 달러; $22 billion = 220억 달러; $40 billion = 400억 달러")
+    forty, forty_seven = (f"'{amount} 달러' ({word}): 원문의 {original} billion 과 자릿수가 다른 금액" for amount, word, original in (
+        ("40억", "40억 달러를", "$40"), ("47억", "47억 달러", "$47")))
+    assert env.logs("[품질 검사") == [
+        _flagged_log(post["url"], SUMMARY, f"{forty}; {forty_seven}", 1, 1),
+        _flagged_log(post["url"], SUMMARY, forty_seven, 2, 2),
+        ("WARNING", f"[품질 검사 미해결] {post['url']} {SUMMARY} amount_mismatch: {forty_seven}")]
+    assert gate.stats == Counter(checked=3, flagged=1, unresolved=1)
+
+
+@pytest.mark.parametrize("used, limit", [({"retry_calls": 39}, "횟수 40회"), ({"retry_seconds": 175.0}, "시간 180초")], ids=["calls", "seconds"])
+def test_english_amount_retries_share_the_run_limit(gate_env, used, limit):
+    """금액의 재요청도 실행당 횟수·시간 한도에 들어가고, 한도를 다 쓰면 멈춰 첫 값을 저장한다."""
+    env, gate = gate_env, _english_gate()
+    for name, value in used.items():
+        setattr(gate, name, value)
+    env.gemini.seconds[UPPER_MODEL] = 5
+    env.gemini.base[(FAB, T)] = FAB_BAD
+    env.gemini.upper[(FAB, T)] = [FAB_GOOD] * 2
+
+    results = env.process(gate, _make_post("1", FAB), _make_post("2", FAB))
+
+    assert [post[T] for post in results] == [FAB_GOOD, FAB_BAD]
+    assert env.gemini.sent(UPPER_MODEL) == [(FAB, T)]
+    assert env.logs("상위 모델 한도") == [_limit_log(limit)] and len(env.logs("미해결")) == 1
+    assert gate.stats == Counter(checked=2, flagged=2, retry_passed=1, unresolved=1, retry_blocked=1)
+
+
+def test_english_amount_in_check_mode_is_only_logged(gate_env, monkeypatch):
+    """TWEET_QUALITY_GATE=check 에서는 금액이 걸려도 로그와 집계만 남고, 값은 그대로이며 다시 요청하지 않는다."""
+    env = gate_env
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "check")
+    monkeypatch.delenv("TWEET_EN_AMOUNT_CHECK", raising=False)
+    env.gemini.base[(FAB, T)] = FAB_BAD
+    post = _make_post("1", FAB)
+    env.write_user("u1", post)
+
+    assert env.main("u1", gcs_mode=False)[0][T] == FAB_BAD
+
+    assert env.gemini.sent(UPPER_MODEL) == []
+    assert env.logs("품질 검사") == [("INFO", f"[품질 검사] 걸림 ({T}: {FAB_FINDING}) → 관찰만 함: {post['url']}"),
+                                 *_summary_logs(checked=1, flagged=1)]
+
+
+@pytest.mark.parametrize("mode", ["on", "check"])
+@pytest.mark.parametrize("value, checked, shown", [
+    (None, True, None), ("", True, None), ("  ", True, None), ("on", True, None), (" ON ", True, None),
+    ("off", False, None), (" OFF\n", False, None),
+    ("offf", False, "offf"), (" No ", False, "no"), ("0", False, "0"), ("check", False, "check"),
+])
+def test_build_quality_gate_reads_english_amount_check(monkeypatch, caplog, mode, value, checked, shown):
+    """변수가 없거나 비어 있으면 켜고, 모르는 값이면 끄고 WARNING. 앞뒤 공백과 대소문자는 무시한다. 게이트의 나머지는 그대로 돈다."""
+    monkeypatch.setenv("TWEET_QUALITY_GATE", mode)
+    if value is None:
+        monkeypatch.delenv("TWEET_EN_AMOUNT_CHECK", raising=False)
+    else:
+        monkeypatch.setenv("TWEET_EN_AMOUNT_CHECK", value)
+
+    gate = tweet_summarizer.build_quality_gate()
+
+    assert (gate.mode, gate.english_amounts) == (mode, checked)
+    assert _logs(caplog) == ([] if shown is None else [
+        ("WARNING", f"[품질 검사] TWEET_EN_AMOUNT_CHECK 의 값을 알 수 없어 영어 원문의 금액 검사를 끕니다: '{shown}' (on·off 중 하나)")])
+
+
+@pytest.mark.parametrize("mode, levels", [("off", []), ("offf", ["WARNING"])])
+def test_english_amount_check_is_not_read_when_gate_is_off(monkeypatch, caplog, mode, levels):
+    """게이트가 꺼지면 금액 검사 변수의 값이 이상해도 그 WARNING 은 남기지 않는다. (용어 목록을 읽지 못한 때도 같다)"""
+    monkeypatch.setenv("TWEET_QUALITY_GATE", mode)
+    monkeypatch.setenv("TWEET_EN_AMOUNT_CHECK", "offf")
+
+    assert tweet_summarizer.build_quality_gate() is None
+    assert [record.levelname for record in caplog.records] == levels
+
+    caplog.clear()
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+    monkeypatch.setattr(tweet_term_fix, "load_terms", MagicMock(side_effect=ValueError("형식 오류")))
+    assert tweet_summarizer.build_quality_gate() is None
+    assert "TWEET_EN_AMOUNT_CHECK" not in caplog.text and [record.levelname for record in caplog.records] == ["ERROR"]
+
+
+def test_main_checks_english_amounts_by_default_and_reads_environment_on_each_call(gate_env, monkeypatch):
+    """두 환경 변수가 없는 운영 기본값에서 금액을 검사한다. main 을 부를 때마다 읽으며, off 면 이 검사만 꺼지고 나머지 검사는 돈다."""
+    env = gate_env
+    monkeypatch.delenv("TWEET_QUALITY_GATE")
+    env.gemini.base = {(FAB, T): FAB_BAD, (GOLD, T): GOLD_BAD}
+    env.write_user("u1", _make_post("1", FAB), _make_post("2", GOLD))
+    for value, expected in ((None, FAB_GOOD), ("off", FAB_BAD), ("on", FAB_GOOD), ("0", FAB_BAD)):
+        env.gemini.upper = {(FAB, T): [FAB_GOOD], (GOLD, T): [GOLD_GOOD]}
+        if value is None:
+            monkeypatch.delenv("TWEET_EN_AMOUNT_CHECK", raising=False)
+        else:
+            monkeypatch.setenv("TWEET_EN_AMOUNT_CHECK", value)
+
+        assert [post[T] for post in env.main("u1", gcs_mode=False)] == [expected, GOLD_GOOD], value
+
+
 # ---------------------------------------------------------------------------
 # 첨부 사진 읽기 (call_gemini_api 의 max_output_tokens, read_image_text, process_posts 의 이어받기, main 의 사진 단계)
 #   - 테스트 이름의 c1·s1 은 개발 계획서(F2-3) 5.1 의 항목 번호 C-1·S-1 이다. (위 절들의 C-1·G-1 은 다른 계획서의 번호)

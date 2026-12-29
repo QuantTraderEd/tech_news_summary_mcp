@@ -11,6 +11,7 @@ pjt_home_path = os.path.abspath(os.path.join(src_path, os.pardir))
 site.addsitedir(pjt_home_path)
 
 from src.services import tweet_amount_check
+from src.services import tweet_amount_check_en
 from src.services import tweet_quality_check as qc
 from src.services import tweet_summarizer
 from src.services import tweet_summary_backfill as sb
@@ -38,7 +39,7 @@ MOVED_NAMES = [
     "RETRY_BROKEN_WORDS", "RETRY_WRONG_AMOUNTS", "RETRY_CHANGED_LINKS", "retry_instruction",
 ]
 # 외부에 접속하지 않는 모듈. 서로와 표준 라이브러리만 import 한다
-PURE_MODULES = [qc, tweet_term_fix, tweet_amount_check, tweet_verbatim_check]
+PURE_MODULES = [qc, tweet_term_fix, tweet_amount_check, tweet_amount_check_en, tweet_verbatim_check]
 
 
 def parse_module(module):
@@ -300,3 +301,107 @@ def test_values_with_identifiers_kept_as_in_source_pass(source, value):
     for name in qc.SUMMARY_FIELDS:
         assert qc.fix_summary_value(value, source, terms, name) == (value, [])
         assert qc.find_value_problem(value, source, name) is None
+
+
+# ------------------------------------------------------------------ 일본어가 아닌 원문의 금액 자릿수 (english_amounts)
+
+# 원문과 틀린 값은 실제로 저장된 글이다
+FAB = ("Samsung and TSMC alone committing more than $400 Billion to build chips in the USA. \n"
+       "AI is the catalyst to re-industrialize America. ")
+FAB_WRONG = "삼성과 TSMC 두 회사만 해도 미국 내 반도체 생산에 400억 달러 이상을 투자하기로 한 가운데, AI는 미국의 재산업화를 이끌고 있습니다."
+FAB_RIGHT = FAB_WRONG.replace("400억", "4,000억")
+FAB_FINDING = "'400억 달러' (400억 달러): 원문의 $400 Billion 과 자릿수가 다른 금액"
+FAB_DIGITS = f"{qc.RETRY_WRONG_AMOUNT_DIGITS} In Korean, some of the amounts in the text are: $400 Billion = 4,000억 달러"
+JA_AMOUNT = "韓国の9月の輸出は1209億ドル（約18兆円）だった。"
+JA_DOLLAR = "東芝は$5 billionを投資すると発表した。"          # 일본어 금액 대조가 읽지 못하는 표기라 걸지 않는다
+
+
+def both_ways(value, source, name):
+    """인자 없이 부른 판정·지시와 english_amounts=True 로 부른 것"""
+    results = []
+    for options in ({}, {"english_amounts": True}):
+        problem = qc.find_value_problem(value, source, name, **options)
+        results.append((problem, problem and qc.retry_instruction(value, source, problem, name, **options)))
+    return results
+
+
+@pytest.mark.parametrize("name", qc.SUMMARY_FIELDS)
+def test_english_amount_is_checked_only_when_asked(name):
+    """자릿수가 틀린 금액은 english_amounts 를 줄 때만 걸린다. 맞는 금액은 주어도 통과한다"""
+    before, after = both_ways(FAB_WRONG, FAB, name)
+    assert before == (None, None)
+    assert after == ({"reason": "amount_mismatch", "findings": [FAB_FINDING]}, FAB_DIGITS)
+    assert both_ways(FAB_RIGHT, FAB, name) == [(None, None)] * 2
+
+
+@pytest.mark.parametrize("value, source, reason", [
+    ("수출은 1209억 달러(약 18조 엔)였다", JA_AMOUNT, None),
+    ("수출은 120억 달러(약 18조 엔)였다", JA_AMOUNT, "amount_mismatch"),
+    ("블룸버グ에 따르면 수출은 120억 달러", JA_AMOUNT, "mixed_script"),
+    ("韓国 수출은 120억 달러였다", JA_AMOUNT, "japanese_leftover"),
+    ("韓国の輸出は1209億ドル", JA_AMOUNT, "non_korean"),
+    ("도시바는 5억 달러를 투자한다고 발표했다", JA_DOLLAR, None),
+    ("블룸버グ에 따르면 도시바는 5억 달러를 투자한다", JA_DOLLAR, "mixed_script"),
+])
+def test_english_amounts_does_not_change_japanese_source(value, source, reason):
+    """원문이 일본어이면 english_amounts 를 줘도 판정과 재요청 지시가 주지 않은 것과 같다"""
+    for name in qc.SUMMARY_FIELDS:
+        before, after = both_ways(value, source, name)
+        assert before == after and (before[0] and before[0]["reason"]) == reason
+        assert qc.RETRY_WRONG_AMOUNT_DIGITS not in (after[1] or "")
+
+
+def test_japanese_source_case_would_be_flagged_as_english():
+    """위의 JA_DOLLAR 는 일본어 원문이라서 걸리지 않는 것이다. 영어 원문의 검사로는 걸린다"""
+    assert tweet_amount_check_en.find_wrong_amounts("도시바는 5억 달러를 투자한다고 발표했다", JA_DOLLAR) != []
+
+
+@pytest.mark.parametrize("value, reason, findings", [
+    # 사유는 앞의 것, 걸린 곳은 모두
+    (f"블룸버グ에 따르면 {FAB_WRONG}", "mixed_script", ["'グ' (블룸버グ에): 한글 바로 뒤의 가나", FAB_FINDING]),
+    # 두 검사가 잡은 같은 낱말은 한 번만 센다
+    ("삼성과 TSMC가 400억 달러グ를 투자합니다.", "mixed_script", ["'グ' (달러グ를): 한글 바로 뒤의 가나"]),
+    # 한국어가 아닌 값에서는 금액을 보지 않는다
+    ("三星電子 台積電 米国 半導体 工場 投資 400억 달러", "non_korean", ["한국어가 아닌 값: 三星電子 台積電 米国 半導体 工場 投資 400억 달러"]),
+])
+def test_english_amount_with_other_problems(value, reason, findings):
+    problem = qc.find_value_problem(value, FAB, "title", english_amounts=True)
+    assert problem == {"reason": reason, "findings": findings}
+
+
+def test_retry_instruction_for_english_amount():
+    """자릿수 지시와 원문 금액의 한국어 표기를 준다. 금액만 걸렸으면 낱말이 깨졌다는 지시는 넣지 않고, 일본어 쪽 지시도 쓰지 않는다"""
+    both = f"블룸버グ에 따르면 {FAB_WRONG}"
+    link = f"{FAB}\nMore: trendforce.com/news/ for details"
+    cases = [
+        (FAB_WRONG, FAB, "amount_mismatch", FAB_DIGITS),
+        (both, FAB, "mixed_script", f"{qc.RETRY_BROKEN_WORDS}\n{FAB_DIGITS}"),
+        (FAB_WRONG, link, "amount_mismatch", f"{FAB_DIGITS}\n{qc.RETRY_CHANGED_LINKS}\ntrendforce.com/news/"),
+        (f"블룸버グ에 따르면 {FAB_RIGHT}", FAB, "mixed_script", qc.RETRY_BROKEN_WORDS),
+        ("Samsung and TSMC", FAB, "non_korean", qc.RETRY_NON_KOREAN_ANSWER),
+    ]
+    for value, source, reason, expected in cases:
+        problem = qc.find_value_problem(value, source, "translated_text", english_amounts=True)
+        assert problem["reason"] == reason
+        assert qc.retry_instruction(value, source, problem, "translated_text", english_amounts=True) == expected
+    # 인자를 주지 않으면 지시도 전과 같다
+    problem = qc.find_value_problem(both, FAB, "translated_text")
+    assert qc.retry_instruction(both, FAB, problem, "translated_text") == qc.RETRY_BROKEN_WORDS
+
+
+def test_retry_instruction_for_english_amount_without_guide(monkeypatch):
+    monkeypatch.setattr(tweet_amount_check_en, "amount_guide", lambda value, source: "")
+    problem = qc.find_value_problem(FAB_WRONG, FAB, "title", english_amounts=True)
+    assert qc.retry_instruction(FAB_WRONG, FAB, problem, "title", english_amounts=True) == qc.RETRY_WRONG_AMOUNT_DIGITS
+
+
+def test_amount_instruction_texts():
+    """일본어 쪽 지시는 유료 재시험으로 확인한 글자 그대로다. 영어 쪽 지시는 환산값을 빼라고 하지 않고, 과거 글 보완 도구는 쓰지 않는다"""
+    assert qc.RETRY_WRONG_AMOUNTS == (
+        "Your previous answer had an amount of money that does not match the text. Use only the amounts in the text, "
+        "keep their currencies, and do not add converted amounts.")
+    assert qc.RETRY_WRONG_AMOUNT_DIGITS == (
+        "Your previous answer wrote an amount of money with the wrong number of digits. Korean counts in 만 (10 thousand), "
+        "억 (100 million), and 조 (1 trillion), so 1 million = 100만, 1 billion = 10억, and 100 billion = 1,000억. "
+        "Write every amount with the same value and currency as in the text.")
+    assert "RETRY_WRONG_AMOUNT_DIGITS" not in vars(sb)

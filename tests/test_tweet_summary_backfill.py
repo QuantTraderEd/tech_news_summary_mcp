@@ -5078,6 +5078,37 @@ def test_amount_check_and_retry_instruction_are_not_used_by_other_commands(tmp_p
     assert summary.rejected_attempts == [] and summary.auto_fixes == []
 
 
+# 일본어가 아닌 원문의 금액 자릿수 검사(english_amounts)는 일일 게이트만 쓴다. 원문과 틀린 값은 실제로 저장된 글
+EN_AMOUNT = ("Samsung and TSMC alone committing more than $400 Billion to build chips in the USA. \n"
+             "AI is the catalyst to re-industrialize America. ")
+EN_AMOUNT_WRONG = "삼성과 TSMC 두 회사만 해도 미국 내 반도체 생산에 400억 달러 이상을 투자하기로 했습니다."
+
+
+def test_english_amount_is_not_checked_by_backfill(gemini, monkeypatch):
+    for name in ("TWEET_QUALITY_GATE", "TWEET_EN_AMOUNT_CHECK"):                        # 일일 배치의 환경 변수와 관계없다
+        monkeypatch.setenv(name, "on")
+    problem = sb.find_value_problem(EN_AMOUNT_WRONG, EN_AMOUNT, "translated_text", english_amounts=True)
+    assert problem["reason"] == "amount_mismatch"                                       # 일일 게이트에서는 걸리는 값
+
+    answers(gemini, EN_AMOUNT_WRONG)
+    checked = sb.summarize_with_checks(raw_post(1, EN_AMOUNT), Counter(), sb.tweet_term_fix.load_terms())
+    assert gemini.count == 1 and checked.post["translated_text"] == EN_AMOUNT_WRONG
+    assert (checked.reason, checked.problems, checked.rejections) == (None, {}, [])
+
+    original = [agg_post(1, EN_AMOUNT, translated_text="번역")]
+    assert sb.check_only_fields_resummarized(original, [dict(original[0], translated_text=EN_AMOUNT_WRONG)], {0}) == (True, None)
+
+
+def test_backfill_retry_prompt_does_not_mention_english_amount(gemini):
+    # 다른 사유로 걸린 값의 금액이 함께 틀려도 걸린 곳과 재요청 지시에 금액이 없다
+    answers(gemini, f"블룸버グ에 따르면 {EN_AMOUNT_WRONG}", EN_AMOUNT_WRONG)
+    checked = sb.summarize_with_checks(raw_post(1, EN_AMOUNT), Counter(), sb.tweet_term_fix.load_terms())
+    assert gemini.prompts == [gemini.prompts[0], f"{gemini.prompts[0]}\n{sb.RETRY_BROKEN_WORDS}"]
+    assert checked.rejections == [{"attempt": 1, "fields": {
+        "translated_text": {"reason": "mixed_script", "findings": ["'グ' (블룸버グ에): 한글 바로 뒤의 가나"]}}}]
+    assert checked.post["translated_text"] == EN_AMOUNT_WRONG and checked.problems == {}
+
+
 # ------------------------------------------------------------------ 모델, 첫 요청의 지시, 링크와 약어 (summarize, resummarize)
 
 LINK = "nikkei.com/article/DGXZQO"
