@@ -622,6 +622,47 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
   - 일일 배치 대상 밖 계정(일회성 외부 계정)은 일일 배치가 건드리지 않으며, 추후 `tech_news_search` 동기화 시 `extra` 그룹으로 자동 색인됩니다(12개월 롤링 하한일 이전 과거 글은 검색 DB 동기화 시 롤링 정책 대상일 수 있음).
 - **테스트**: `.venv/bin/python -m pytest tests/test_tweet_url_summarizer.py -q` (FxTwitter·Gemini·GCS 에 실제로 접속하지 않으며 `config.json` 이 없어도 실행됩니다)
 
+## 긴 글 시간 초과 로그 모니터링 (수동 실행)
+쿠키 경로 수집기(`tweet_scrapper_post.py`)가 긴 글("더 보기" 글)의 상세 화면을 제때 읽지 못하면 본문이 `ft timeout` 으로 저장됩니다. 이 도구는 Cloud Run 로그를 읽어 시간 초과가 얼마나, 어느 배치·계정·순서에서 났는지와 어떤 글이 해당하는지를 리포트로 냅니다. 외부 접근은 `gcloud logging read`(읽기 전용) 하나뿐이고 GCS·X·FxTwitter·Gemini 에는 접근하지 않습니다. 개발 계획서: `doc/plans/DEV_PLAN_I3-5_FT_TIMEOUT_20261229.md`
+
+```bash
+# 1) 최근 30일 (오늘(UTC) 포함). 받은 적이 있는 지난 일자는 캐시를 쓴다
+./scripts/run_tweet_long_post_log_monitor.sh
+
+# 2) 최근 7일 / 기간 지정 (UTC 일자, 양 끝 포함)
+./scripts/run_tweet_long_post_log_monitor.sh --days 7
+./scripts/run_tweet_long_post_log_monitor.sh --since 20261201 --until 20261215
+
+# 3) gcloud 를 부르지 않고 받아 둔 캐시만으로 JSON 출력 (진행 로그는 stderr 로 분리)
+./scripts/run_tweet_long_post_log_monitor.sh --offline --format json | jq .summary
+```
+
+| 옵션 | 기본값 | 내용 |
+|---|---|---|
+| `--days` | `30` | 오늘(UTC)을 포함한 최근 N일(최대 3650, 기간 지정도 같음). `--since`/`--until` 과 함께 쓰면 종료 코드 2 입니다. |
+| `--since` / `--until` | 없음 | 기간 지정(`YYYYMMDD`, **UTC 일자**, 양 끝 포함). 둘을 함께 줘야 하고 `--until` 은 오늘(UTC)까지입니다. |
+| `--refetch` | 꺼짐 | 캐시가 있어도 다시 받아 기존 줄과 합칩니다. `--offline` 과 함께 쓸 수 없습니다. |
+| `--offline` | 꺼짐 | gcloud 를 부르지 않고 캐시만으로 리포트합니다. |
+| `--format` | `text` | 표준 출력 형식(`text` 또는 `json`). |
+| `--work-dir` | `data/tweet_long_post_log_monitor` | 캐시(`logs/`)와 리포트(`reports/`)를 두는 폴더. 실행 스크립트는 프로젝트 루트로 이동한 뒤 실행하므로 **상대 경로는 프로젝트 루트 기준**입니다. 다른 서비스나 프로젝트의 로그를 볼 때는 따로 지정합니다. |
+| `--service` / `--project` | `tech-news-summarize` / gcloud 설정값 | Cloud Run 서비스와 GCP 프로젝트. |
+| `--limit-per-day` | `100000` | 하루에 받을 최대 줄 수. 여기에 닿으면 경고하고 그 일자를 미완료로 저장합니다. |
+| `--timeout` | `300` | gcloud 호출 한 번(일자 하나)의 시간 제한(초). |
+
+- **실행 조건**: 로그 읽기 권한(`roles/logging.viewer` 등)이 있는 계정으로 gcloud 에 로그인돼 있어야 합니다. 실행 스크립트는 `PATH` 에 `/snap/bin` 을 더합니다.
+- **일자별 캐시**: 받은 줄에서 필요한 값만 추려 `logs/{yyyymmdd}.json.gz` 에 남깁니다(프로젝트 ID 는 저장하지 않음). 일자(UTC)가 끝나고 10분이 지난 뒤에 받은 일자는 완료로 보고 다시 받지 않으며, 오늘처럼 미완료인 일자만 다음 실행 때 다시 받습니다. 다시 받은 줄은 **기존 줄과 합치므로**(중복은 `insertId` 로 제거) 받아 둔 줄은 줄지 않습니다. 새로 받은 줄이 기존보다 적으면 경고합니다.
+- **0줄 일자**: 받은 줄이 없는 일자는 완료로 치지 않고 보존 기간 안이면 다음 실행 때 다시 받습니다. gcloud 의 프로젝트나 `--service` 가 틀려도 오류 없이 0줄이 오므로, 0줄이 이어지면 이 두 설정을 확인합니다.
+- **작업 폴더는 프로젝트·서비스마다 따로**: 캐시에는 프로젝트가 기록되지 않습니다. 서비스 이름이 같은 다른 프로젝트의 로그를 같은 작업 폴더로 받으면 줄이 합쳐져 **가려내거나 되돌릴 수 없으므로**, 프로젝트나 서비스가 다르면 `--work-dir` 를 따로 씁니다.
+- **로그 보존 30일**: Cloud Logging 은 로그를 30일만 보존합니다. 보존 기간이 지난 일자는 요청하지 않고 캐시를 쓰며, 캐시도 없으면 리포트에 "자료 없음"으로 적습니다. 끊김 없이 보려면 **적어도 4주에 한 번** 실행합니다.
+- **알려진 한계**: 보존 기간에 일부만 걸친 일자를 처음 받으면 앞부분이 빠진 채 저장되는데, 리포트 본문에는 표시되지 않고 받을 때 `stderr` 경고만 나옵니다.
+- **리포트**: 표준 출력과 `reports/{UTC 시각}_report.txt` 에 같은 내용이 남습니다(실패하면 파일을 남기지 않음). 표시 시각은 KST 입니다.
+  - 분포 표(`[2]` ~ `[6]`, `[8]` 의 수집 단계 시간·긴 글 수)는 정기 배치(`tweet`, `tweet_2nd`)만 대상으로 합니다. `[1]` 요약의 합계, `[7]` 경고까지의 초, `[9]` 계정 단위 실패, `[10]` 시간 초과 목록, `[11]` 복구 대상 후보는 `tweet_single_user` 등 모든 배치를, `[8]` 의 `[배치 종료]`·`[배치 실패]` 줄은 `news` 까지 포함합니다.
+  - `[2]` 의 "최근 7일"은 받은 로그의 마지막 줄이 속한 KST 일자까지의 7일입니다(받은 로그가 더 짧으면 첫 로그의 일자부터).
+  - `[10]` 의 분류는 로그만으로 정하므로 저장된 글의 실제 상태와 다를 수 있습니다. 방금 난 시간 초과는 뒤 배치가 아직 돌지 않아 "앞 배치만 읽음"이나 "이 배치에서만 봄(읽지 못함)"으로 나올 수 있습니다. `[11]` 은 복구 대상 후보이며 누적 파일을 확인한 결과가 아닙니다.
+- **수집기의 로그 문구를 바꿀 때**: `src/services/tweet_long_post_log_monitor.py` 의 `LINE_RULES`(표지와 정규식)를 함께 고칩니다. 옛 문구도 캐시에 남아 있으므로 지우지 말고 새 문구를 더합니다. 예전 표지로 받은 일자가 있으면 경고가 나오고, 보존 기간 안이면 `--refetch` 로 다시 받습니다.
+- **종료 코드**: 정상 0(시간 초과가 있어도 0), 로그를 받지 못하거나(그때까지 받은 일자의 캐시는 남음) 작업 폴더에 다른 서비스의 로그가 있거나 같은 작업 폴더로 이미 실행 중이면(실행 스크립트) 1, 인자 오류 2.
+- **테스트**: `.venv/bin/python -m pytest tests/test_tweet_long_post_log_monitor.py -q` (gcloud 를 실행하지 않습니다)
+
 ## 배치 실행 (POST /execute-batch)
 요청 본문: `{"batch_type": "<type>", "params": {...}}` — 실행 방식은 `batch_type` 에 따라 다릅니다. **끝난 뒤 응답**은 배치를 끝까지 돌린 뒤 결과를 돌려주고, **응답 뒤 백그라운드**는 바로 200(빈 본문)을 돌려준 뒤 배치를 실행합니다.
 
@@ -701,6 +742,7 @@ tech_news_summary_mcp/
 │   ├── run_tweet_scrapper_history.sh    # (수동 실행용) 트위터 유저별 과거 일자 범위 수집 배치 실행 스크립트
 │   ├── run_tweet_source_fetch.sh        # (수동 실행용) X 글 원문을 로그인 없이 받기 실행 스크립트
 │   ├── run_tweet_url_summarizer.sh      # (수동 실행용) 트위터 단건 URL 일회성 수집·번역·요약·GCS 반영 실행 스크립트
+│   ├── run_tweet_long_post_log_monitor.sh  # (수동 실행용) 긴 글 시간 초과 Cloud Run 로그 모니터링 실행 스크립트
 │   ├── send_summary.sh            # news 요약 메일 발송 스크립트
 │   └── start_batch.sh             # news 수집+GCS 업로드+요약 배치 스크립트
 ├── src
@@ -720,6 +762,7 @@ tech_news_summary_mcp/
 │       ├── tweet_history_import.py    # (수동 실행용) 다른 장비의 과거 수집 결과를 작업 폴더에 합치기
 │       ├── tweet_image_text.py        # Tweet 첨부 사진의 내용을 글로 옮기기 (Gemini, 일일 배치의 image_texts)
 │       ├── tweet_image_url_backfill.py # (1회성) 과거 트윗 누적 파일 image_urls 보완 (공개 임베드 응답)
+│       ├── tweet_long_post_log_monitor.py # (수동 실행용) 긴 글 시간 초과(ft timeout) Cloud Run 로그 모니터링 (Cloud Logging 읽기 전용)
 │       ├── tweet_scrap_one_post.py    # (수동 실행용) URL 목록으로 개별 게시글 수집
 │       ├── tweet_scrapper_history.py  # (수동 실행용) 유저별 과거 일자 범위 게시글 수집 (X 검색 화면)
 │       ├── tweet_scrapper_post.py     # Tweet 스크래퍼 (Selenium)
