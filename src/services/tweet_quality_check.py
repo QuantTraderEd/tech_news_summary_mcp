@@ -18,6 +18,7 @@ import re
 import unicodedata
 
 from src.services import tweet_amount_check
+from src.services import tweet_amount_check_en
 from src.services import tweet_term_fix
 from src.services import tweet_verbatim_check
 
@@ -402,12 +403,14 @@ def _finding_word(finding: str) -> str:
 _MISSING_LINK_FINDING = ": 번역에 없는 원문의 링크"      # 빠진 링크 설명의 끝. _problem_score 가 이것으로 링크를 가려 센다
 
 
-def find_value_problem(value: str, source: str, name: str = None):
+def find_value_problem(value: str, source: str, name: str = None, *, english_amounts: bool = False):
     """
     (일일 게이트, summarize, resummarize) 요약 필드 값의 품질 검사. 사유는 앞에 있는 것을 쓴다:
-    한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음 -> (원문이 일본어일 때만) 일본어가 남음, 원문과 맞지 않는 금액
+    한국어가 아님 -> 다른 문자가 섞임 -> 인용·머리글 안에 일본어가 남음 -> (원문이 일본어일 때만) 일본어가 남음 -> 원문과 맞지 않는 금액
     -> (번역일 때만) 원문의 링크가 빠지거나 바뀜
+    금액은 원문이 일본어일 때 보고(tweet_amount_check), 그 밖의 원문은 english_amounts 를 줄 때만 자릿수가 어긋난 것을 본다.
     :param name: 필드 이름 (링크는 translated_text 에서만 본다)
+    :param english_amounts: 일본어가 아닌 원문의 금액도 볼지 (tweet_amount_check_en). 일일 게이트만 준다. 원문이 일본어이면 관계없다
     :return: {"reason": 사유, "findings": 걸린 곳 목록}. 걸린 곳이 없으면 None
     """
     # 원문이 링크뿐인 글은 링크만 그대로 옮긴 것이 맞는 번역이다
@@ -418,6 +421,8 @@ def find_value_problem(value: str, source: str, name: str = None):
     leftover, amounts = [], []
     if has_kana(source):
         leftover, amounts = find_japanese_leftover(value), tweet_amount_check.find_wrong_amounts(value, source)
+    elif english_amounts:
+        amounts = tweet_amount_check_en.find_wrong_amounts(value, source)
     # 두 검사가 잡은 같은 낱말은 한 번만 센다. 두 번 세면 가장 적게 걸린 값을 고르는 점수가 어긋난다
     found_words = {_finding_word(finding) for finding in mixed}
     leftover = [finding for finding in leftover if _finding_word(finding) not in found_words]
@@ -534,18 +539,26 @@ RETRY_BROKEN_WORDS = ("Your previous answer left some words, or parts of words, 
                       "in Japanese, Chinese characters, or Latin letters.")
 RETRY_WRONG_AMOUNTS = ("Your previous answer had an amount of money that does not match the text. Use only the amounts in the text, "
                        "keep their currencies, and do not add converted amounts.")
+# (일일 게이트) 일본어가 아닌 원문의 금액에 위의 지시 대신 쓴다. billion 을 "억"으로 옮겨 자릿수만 틀린 것이므로 단위를 알려 준다.
+# 위의 "do not add converted amounts" 는 넣지 않는다. 넣으면 걸린 필드에서만 원화 환산값("약 1,200억 원")이 함께 사라진다
+RETRY_WRONG_AMOUNT_DIGITS = (
+    "Your previous answer wrote an amount of money with the wrong number of digits. Korean counts in 만 (10 thousand), "
+    "억 (100 million), and 조 (1 trillion), so 1 million = 100만, 1 billion = 10억, and 100 billion = 1,000억. "
+    "Write every amount with the same value and currency as in the text.")
 RETRY_CHANGED_LINKS = ("Your previous answer left out or changed web addresses in the text. Copy these exactly as they are, "
                        "in the same place as in the text:")
 
 
-def retry_instruction(value: str, source: str, problem: dict, name: str = None) -> str:
+def retry_instruction(value: str, source: str, problem: dict, name: str = None, *, english_amounts: bool = False) -> str:
     """
     (일일 게이트, summarize, resummarize) 품질 검사에 걸린 필드를 다시 요청할 때 덧붙일 지시. 직전 답과 원문은 다시 넣지 않는다.
     금액이 틀렸으면 원문의 금액과 그 한국어 표기를 함께 준다. (1209億ドル = 1,209억 달러. 어림수와 나라 이름 없는 元 은 빠지므로 전체 목록이라고 하지 않는다)
+    일본어가 아닌 원문이면 지시가 다르고(RETRY_WRONG_AMOUNT_DIGITS), 틀린 금액의 표기를 먼저 적는다. ($400 Billion = 4,000억 달러)
     번역에서 링크가 빠지거나 바뀌었으면 그 링크를 적어 준다.
     :param value: 걸린 값
     :param problem: 그 값의 find_value_problem 결과
     :param name: 필드 이름 (링크는 translated_text 에서만 본다)
+    :param english_amounts: find_value_problem 에 준 것과 같은 값
     """
     if problem["reason"] == REASON_NON_KOREAN:
         japanese = has_kana(source) and _KANA_KANJI_PATTERN.search(value)
@@ -556,6 +569,9 @@ def retry_instruction(value: str, source: str, problem: dict, name: str = None) 
     if has_kana(source) and tweet_amount_check.find_wrong_amounts(value, source):
         guide = tweet_amount_check.amount_guide(source)
         instructions.append(RETRY_WRONG_AMOUNTS + (f" In Korean, some of the amounts in the text are: {guide}" if guide else ""))
+    if english_amounts and not has_kana(source) and tweet_amount_check_en.find_wrong_amounts(value, source):
+        guide = tweet_amount_check_en.amount_guide(value, source)
+        instructions.append(RETRY_WRONG_AMOUNT_DIGITS + (f" In Korean, some of the amounts in the text are: {guide}" if guide else ""))
     missing = tweet_verbatim_check.find_missing_links(value, source) if name == "translated_text" else []
     if missing:
         instructions.append("\n".join([RETRY_CHANGED_LINKS, *missing]))

@@ -500,6 +500,7 @@ def _wrap_original_text(original_text: str, reminder: str = KOREAN_ONLY_REMINDER
 #
 # main 이 새로 만든 번역·제목·요약을 저장하기 전에 교정·검사하고(tweet_quality_check), 걸린 필드만 상위 모델로 다시 요청한다.
 # 일본어 원문 글은 검사가 잡지 못하는 오류(이름 표기, 뜻)가 많아 첫 요청부터 상위 모델로 한다.
+# 일본어가 아닌 원문 글은 기본 모델이 금액의 자릿수를 틀리는 일이 있어($400 Billion -> 400억 달러) 그 검사를 더한다.
 # 과거 글 보완 도구(tweet_summary_backfill)와 단건 URL CLI 는 게이트를 주지 않으므로 해당하지 않는다.
 
 # 게이트를 켜고 끄는 환경 변수. main 이 불릴 때 읽는다 (build_quality_gate)
@@ -507,6 +508,11 @@ QUALITY_GATE_ENV = "TWEET_QUALITY_GATE"
 QUALITY_GATE_ON = "on"          # 교정·검사·다시 요청 (변수가 없거나 비어 있을 때의 기본값)
 QUALITY_GATE_CHECK = "check"    # 검사하고 로그·집계만 남긴다. 값은 Gemini 가 돌려준 그대로 두고 다시 요청하지 않는다
 QUALITY_GATE_OFF = "off"
+
+# 게이트의 검사 가운데 일본어가 아닌 원문의 금액 자릿수 검사만 켜고 끄는 환경 변수. 게이트가 켜져 있을 때(on·check)만 읽는다 (build_quality_gate)
+EN_AMOUNT_CHECK_ENV = "TWEET_EN_AMOUNT_CHECK"
+EN_AMOUNT_CHECK_ON = "on"       # 변수가 없거나 비어 있을 때의 기본값
+EN_AMOUNT_CHECK_OFF = "off"
 
 # 상위 모델: 걸린 필드의 재요청과 일본어 원문 글의 첫 요청에 쓴다.
 # 과거 글 보완의 SUMMARIZE_MODEL·SUMMARIZE_THINKING_LEVEL 과 같은 값이어야 한다
@@ -533,6 +539,7 @@ class QualityGate:
     """
     mode: str                              # QUALITY_GATE_ON 또는 QUALITY_GATE_CHECK
     terms: tweet_term_fix.TermList         # 깨진 용어를 고칠 때 쓰는 용어 목록
+    english_amounts: bool = False          # 일본어가 아닌 원문의 금액 자릿수도 검사할지 (TWEET_EN_AMOUNT_CHECK)
     retry_calls: int = 0                   # 다시 요청한 횟수
     first_request_calls: int = 0           # 일본어 원문 글의 첫 요청을 상위 모델로 한 횟수 (횟수 한도에는 넣지 않는다)
     retry_seconds: float = 0.0             # 상위 모델에 쓴 시간(재요청 + 일본어 원문 글의 첫 요청)의 합계(초)
@@ -629,7 +636,8 @@ class QualityGate:
             before, after = (tweet_quality_check._show_text(fix[key]) for key in ("before", "after"))
             observed = "" if self.mode == QUALITY_GATE_ON else " (관찰만 함)"
             logger.info(f"[품질 검사] 자동 교정{observed} ({name}: {before} → {after}): {post.get('url')}")
-        return value, tweet_quality_check.find_value_problem(value, source, name), value != answer
+        problem = tweet_quality_check.find_value_problem(value, source, name, english_amounts=self.english_amounts)
+        return value, problem, value != answer
 
     def _retry_field(self, post: dict, name: str, prompt_text: str, value: str, problem: dict, client) -> tuple:
         """
@@ -649,7 +657,8 @@ class QualityGate:
             self.retry_calls += 1
             logger.info(f"[품질 검사] 걸림 ({tweet_quality_check.describe_problems({name: problem})}) → 상위 모델로 다시 요청 "
                         f"({attempt}/{QUALITY_RETRY_MAX_PER_FIELD}, 이번 실행 {self.retry_calls}건째): {post.get('url')}")
-            retry_instruction = tweet_quality_check.retry_instruction(value, source, problem, name)
+            retry_instruction = tweet_quality_check.retry_instruction(value, source, problem, name,
+                                                                      english_amounts=self.english_amounts)
             retry_prompt = "\n".join([prompt_text, first_instruction, tweet_quality_check.RETRY_KEEP_IDENTIFIERS, retry_instruction])
             answer = self._call_retry_model(retry_prompt, self.retry_usage, client)
             if not _is_usable_answer(answer):
@@ -705,6 +714,7 @@ def build_quality_gate():
     """
     환경 변수 TWEET_QUALITY_GATE 를 읽어 이번 실행에 쓸 QualityGate 를 만듭니다. (앞뒤 공백과 대소문자는 무시)
     없거나 비어 있으면 on 입니다. 모르는 값은 끄려다 오타를 낸 것일 수 있어 끄고 WARNING 을 남깁니다.
+    게이트를 켜면 TWEET_EN_AMOUNT_CHECK 를 같은 규칙으로 읽어 일본어가 아닌 원문의 금액 자릿수 검사를 켜거나 끕니다.
     용어 목록을 읽지 못하면 ERROR 를 남기고 이번 실행은 게이트 없이 돕니다.
     :return: QualityGate. 끄면 None
     """
@@ -720,7 +730,11 @@ def build_quality_gate():
     except Exception as e:
         logger.error(f"[품질 검사] 용어 목록을 읽지 못해 이번 실행은 품질 검사 없이 진행합니다. => {type(e).__name__}: {e}")
         return None
-    return QualityGate(mode, terms)
+    amount_check = os.environ.get(EN_AMOUNT_CHECK_ENV, "").strip().lower() or EN_AMOUNT_CHECK_ON
+    if amount_check not in (EN_AMOUNT_CHECK_ON, EN_AMOUNT_CHECK_OFF):
+        logger.warning(f"[품질 검사] {EN_AMOUNT_CHECK_ENV} 의 값을 알 수 없어 영어 원문의 금액 검사를 끕니다: {amount_check!r} "
+                       f"({EN_AMOUNT_CHECK_ON}·{EN_AMOUNT_CHECK_OFF} 중 하나)")
+    return QualityGate(mode, terms, english_amounts=amount_check == EN_AMOUNT_CHECK_ON)
 
 # --- 첨부 사진 읽기 ---
 #
@@ -1038,6 +1052,7 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
     새로 만든 번역·제목·요약은 저장하기 전에 품질 검사를 하고 걸린 필드만 상위 모델로 다시 요청합니다. (QualityGate)
     일본어 원문 글은 첫 요청부터 상위 모델로 합니다.
     환경 변수 TWEET_QUALITY_GATE 로 끄거나(off) 관찰만(check) 할 수 있고, 이 함수가 불릴 때마다 읽습니다.
+    일본어가 아닌 원문의 금액 자릿수 검사만 끄려면 환경 변수 TWEET_EN_AMOUNT_CHECK 를 off 로 합니다. (읽는 때는 같다)
 
     모든 사용자의 번역·요약을 저장한 뒤, 이번 실행에서 처리한 게시물의 첨부 사진을 여러 장씩 동시에 읽어 게시물의 image_texts 에
     넣습니다. (tweet_image_text.ImageTextReader) 이미 읽은 사진은 process_posts 가 이어받으므로 다시 읽지 않습니다.

@@ -1,5 +1,6 @@
 import os
 import site
+import time
 
 import pytest
 
@@ -171,3 +172,180 @@ def test_find_wrong_amounts_describes_place_once():
 ])
 def test_amount_guide(source, expected):
     assert ac.amount_guide(source) == expected
+
+
+# ------------------------------------------------------------------ 원문의 로마자 단위 (30M米ドル)
+
+def test_letter_unit_of_saved_post():
+    """2026-12-19 글. 맞는 번역이 걸려 다시 요청한 답이 "30M 미국 달러" 가 됐다"""
+    source = "先端パッケージング分野等への投資は30M米ドルにもなり、大半が成功者からの寄付らしい。"
+    assert wrong("투자는 3,000만 달러에 달하며, 3000만 달러에", source) == []
+    assert wrong("투자는 3억 달러에 달하며", source) == ["3억 달러"]
+    assert ac.amount_guide(source) == "30M米ドル = 3,000만 달러"
+    assert ac.fix_currency("3,000만 엔으로", source) == ("3,000만 달러로", [{"before": "3,000만 엔으로", "after": "3,000만 달러로"}])
+
+
+@pytest.mark.parametrize("source, expected", [
+    # 단위, 소수, 쉼표
+    ("500K円、30M円、1.5B円、2.5T円", "500K円 = 50만 엔; 30M円 = 3,000만 엔; 1.5B円 = 15억 엔; 2.5T円 = 2조 5,000억 엔"),
+    ("1,200M円、0.5Bドル、12.34Mドル", "1,200M円 = 12억 엔; 0.5Bドル = 5억 달러; 12.34Mドル = 1,234만 달러"),
+    # 통화
+    ("3Mドル、3M米ドル、3M USドル、3M ドル", "3Mドル = 300만 달러; 3M米ドル = 300만 달러; 3M USドル = 300만 달러; 3M ドル = 300만 달러"),
+    ("4B台湾ドル、4BNTドル、4B香港ドル", "4B台湾ドル = 40억 대만달러; 4BNTドル = 40억 대만달러; 4B香港ドル = 40억 홍콩달러"),
+    ("5B日本円、5Tウォン、5T韓国ウォン", "5B日本円 = 50억 엔; 5Tウォン = 5조 원; 5T韓国ウォン = 5조 원"),
+    ("6B人民元、6B中国元、6B台湾元", "6B人民元 = 60억 위안; 6B中国元 = 60억 위안; 6B台湾元 = 60억 대만달러"),
+    ("7Mユーロ、7Mポンド、7Mルピー", "7Mユーロ = 700만 유로; 7Mポンド = 700만 파운드; 7Mルピー = 700만 루피"),
+    ("6B元", ""),                                                               # 나라 이름 없는 元 은 안내하지 않는다
+    # 전각, 폭 없는 문자, 뒤에 붙는 말
+    ("３０Ｍ米ドル、30M\u2060円、1.5B円規模、30Mドル建て", "30M米ドル = 3,000만 달러; 30M円 = 3,000만 엔; 1.5B円 = 15억 엔; 30Mドル = 3,000만 달러"),
+    # 범위. 앞 수에 단위가 없으면 뒤의 단위를 함께 쓴 것이고, 앞이 더 작지 않으면 뒤의 값만 읽는다
+    ("30M〜50M米ドル、30〜50M円", "30M〜50M米ドル = 3,000만~5,000만 달러; 30〜50M円 = 3,000만~5,000만 엔"),
+    ("30M-50Mドル、30Mから50M円、500K～1Mウォン", "30M-50Mドル = 3,000만~5,000만 달러; 30Mから50M円 = 3,000만~5,000만 엔; 500K~1Mウォン = 50만~100만 원"),
+    ("50M〜30Mドル、2026-30M円", "50M〜30Mドル = 3,000만 달러; 2026-30M円 = 3,000만 엔"),
+    # 한자 단위의 금액과 섞여 있어도 원문에 나온 차례대로 적는다
+    ("100億円、30Mドル、2兆円", "100億円 = 100억 엔; 30Mドル = 3,000만 달러; 2兆円 = 2조 엔"),
+])
+def test_letter_unit_amount_guide(source, expected):
+    assert ac.amount_guide(source) == expected
+    for korean in filter(None, (part.partition(" = ")[2] for part in expected.split("; "))):
+        assert wrong(korean, source) == []
+
+
+@pytest.mark.parametrize("value, source, expected", [
+    ("15억 엔, 1.5억 엔, 150억 엔", "1.5B円", ["1.5억 엔", "150억 엔"]),
+    ("3,000만~5,000만 달러, 4,000만 달러", "30M〜50Mドル", ["4,000만 달러"]),
+    ("3,000만 달러, 30 달러", "30〜50Mドル", ["30 달러"]),
+    ("5,000만 달러, 3,000만 달러", "50M〜30Mドル", ["5,000만 달러"]),
+    ("3,000만 엔, 3,000만 달러", "30Mドル", ["3,000만 엔"]),
+    ("1억 5천만 달러", "149.42Mドル", []),                                       # 줄여 쓴 값
+    ("60억 위안, 60억 대만달러, 60억 홍콩달러, 6억 위안, 60억 엔", "6B元", ["6억 위안", "60억 엔"]),
+    ("30M 미국 달러", "30M米ドル", []),                                          # 번역의 로마자 단위는 읽지 않는다
+    # 통화를 뒤의 금액에만 쓴 것. 앞의 수는 어느 통화와도 맞는 것으로 본다
+    ("3,000만 달러에서 5,000만 달러로, 4,000만 달러", "30M→50Mドル", ["4,000만 달러"]),
+    ("1천만 엔, 3천만 엔, 5천만 엔, 7천만 엔", "10M、30M、50M円", ["7천만 엔"]),
+    ("3,000만 달러~1억 달러, 3,000만~1억 달러, 2억 달러", "30M〜1億ドル", ["2억 달러"]),
+    ("5,000만 달러~1억 달러, 2억 달러", "5000万〜100Mドル", ["2억 달러"]),
+    ("3,000만 달러, 50달러, 60달러", "30M〜50ドル", ["60달러"]),
+    # 통화 표기의 로마자(NT·US)를 단위로 보지 않는다
+    ("5억 대만달러, 5억 달러", "三万NTドル、30mNTドル", ["5억 달러"]), ("5억 대만달러, 5억 달러", "三万USドル、30mUSドル", ["5억 대만달러"]),
+])
+def test_letter_unit_find_wrong_amounts(value, source, expected):
+    assert wrong(value, source) == expected
+
+
+@pytest.mark.parametrize("value, source, expected", [
+    ("15억 원을 투자", "1.5B円を投資", "15억 엔을 투자"),
+    ("3,000만~5,000만 엔으로", "30〜50M米ドル", "3,000만~5,000만 달러로"),
+    ("40억 달러를", "4B台湾ドル", "40억 대만달러를"),
+    ("60억 원을", "6B人民元", "60억 위안을"),
+    # 값이 다르거나 어느 통화인지 알 수 없으면 고치지 않는다
+    ("3억 엔으로", "30M米ドル", "3억 엔으로"), ("60억 원을", "6B元", "60억 원을"), ("3,000만 원", "30Mドル、30M円", "3,000만 원"),
+    ("3,000만 엔", "30M→50Mドル", "3,000만 엔"), ("3,000만 엔", "30bnドル、30mドル", "3,000만 엔"),
+])
+def test_letter_unit_fix_currency(value, source, expected):
+    assert fix(value, source) == expected
+
+
+@pytest.mark.parametrize("source", [
+    "30mドル", "30bドル", "30bnドル", "30mnドル", "30Bnドル", "30MMドル", "30 Mドル", "30 million ドル", "5billionドル", "30Gドル",      # 읽지 않는 단위
+    "30bn〜50Mドル", "30M-50M-70Mドル",
+    "30M億ドル", "30億Mドル", "1兆500Bドル", "3千Kドル", "数Mドル", "数十Mドル", "十Mドル",                                             # 한자 단위·어림수와 섞인 것
+    "1,5Bドル", "1.2.3Bドル",                                                                                                           # 수의 중간
+    "H200Kドル", "GPT-4Tドル", "HBM4E ドル",                                                                                            # 제품 이름일 수 있는 것
+    "$30M", "$30Mドル", "$ 30Mドル", "US$30Mドル", "$30M〜50Mドル",                                                                     # 통화 기호가 붙은 것
+    "1Kドル高", "4K ドル安",                                                                                                            # 시세
+])
+def test_letter_unit_unread(source):
+    """확실히 읽을 수 없으면 값을 짐작하지 않고 그 통화의 금액을 걸지 않는다. 다른 통화는 그대로 본다"""
+    assert wrong("3,000만 달러, 300억 달러, 7달러", source) == []
+    assert wrong("7억 엔", source) == ["7억 엔"]
+    assert ac.amount_guide(source) == ""
+
+
+@pytest.mark.parametrize("source", [
+    "4Kテレビ", "4K、8K対応", "5G", "8T SRAM", "3MのNovec", "1.6Tデータセンター", "300mmウエハー", "0603Mサイズ", "news/20260508T ...",
+    "300mm円形ウェハ", "3D円筒", "5G元年", "4K元年", "4K ドルビービジョン", "4Kドルビー", "4M元系", "8K元素",
+])
+def test_letter_after_number_is_not_amount(source):
+    """통화가 없거나 통화 글자로 시작하는 다른 말이면 금액으로도, 읽지 못한 금액으로도 보지 않는다"""
+    amounts = ["4,000엔", "300만 달러", "4,000위안", "1조 6,000억 원"]
+    assert wrong(", ".join(amounts), source) == amounts
+    assert wrong("100억 엔, 4,000엔", source + "、100億円") == ["4,000엔"]
+    assert ac.amount_guide(source) == ""
+
+
+@pytest.mark.parametrize("unit, tail", [
+    ("30M", ""), ("30M", "円"), ("30M〜", ""), ("30M、", ""), ("30M→", "50Mドル"), ("30M-", ""), ("30Mから", "50Mドル"), ("30M ", "ドル"), ("30〜", "50Mドル"),
+    ("1K〜1兆", ""), ("1.5B", "円"), ("1,234", "Mドル"), ("1a", "ドル"), ("a", "ドル"), ("数M", "ドル"), ("30M円", ""), ("30M円安", ""), ("30M円形", ""),
+])
+def test_letter_unit_long_source_is_fast(unit, tail):
+    """되짚기가 늘지 않는지. 다른 프로세스의 부하에 흔들리지 않게 CPU 시간으로 잰다"""
+    source = "1" + unit * (50_000 // len(unit)) + tail
+    started = time.process_time()
+    ac.find_wrong_amounts("3,000만 달러, 7억 엔", source)
+    assert time.process_time() - started < 5
+
+
+# ------------------------------------------------------------------ 로마자 단위의 독립 검증
+
+@pytest.mark.parametrize("source, korean", [
+    # 뒤에 말·괄호·빗금이 붙은 것
+    ("30Mドル規模", "3,000만 달러"), ("30Mドル超", "3,000만 달러"), ("30Mドル/年", "3,000만 달러"), ("30Mドル（約45億円）", "3,000만 달러, 45억 엔"),
+    ("85,343Bウォン", "85조 3,430억 원"), ("0.05Mユーロ", "5만 유로"), ("767BUSドル", "7,670억 달러"), ("5TNTドル", "5조 대만달러"), ("2.5M新台湾ドル", "250만 대만달러"),
+    # 같은 수가 다른 통화로 함께 있는 것, 한자 단위와 섞인 것, 단위가 다른 범위
+    ("30Mドルと30M円", "3,000만 달러, 3,000만 엔"), ("1.5兆円（約10Bドル）", "1조 5,000억 엔, 100억 달러"), ("900M〜1.2Bドル", "9억~12억 달러"), ("0〜30M円", "0~3,000만 엔"),
+    # 수에 이어진 말이 있어도 그 수부터 읽는다
+    ("HBM4E向けに8Mドル", "800만 달러"), ("FY26-30M円", "3,000만 엔"), ("売上10/30M円", "3,000만 엔"),
+    # 줄어드는 금액. 통화를 두 번 쓰거나 화살표로 이으면 앞의 값도 맞는 것으로 본다
+    ("50Mドルから30Mドルに減少", "5,000만 달러에서 3,000만 달러로"), ("50M→30Mドル", "5,000만 달러에서 3,000만 달러로"),
+])
+def test_letter_unit_correct_translation_passes(source, korean):
+    assert wrong(korean, source) == []
+    assert fix(korean, source) == korean
+
+
+@pytest.mark.parametrize("link", ["→", "⇒", "、", ",", ", ", "/", "・", "&", "と", " と ", "から"])
+def test_letter_unit_currency_only_at_end(link):
+    source = f"10M{link}30M{link}50Mドル"
+    assert wrong("1,000만 달러, 3,000만 달러, 5,000만 달러, 7,000만 달러", source) == ["7,000만 달러"]
+
+
+def test_letter_unit_after_vague_word_is_unread():
+    """数30Mドル 의 앞 글자는 수의 일부다. 30M 으로 읽지 않는다"""
+    assert ac.amount_guide("数30Mドル、何30Mドル") == ""
+    assert wrong("7억 달러, 7억 엔", "数30Mドル") == ["7억 엔"]
+
+
+def test_letter_after_number_before_round_shape():
+    for char in "形筒盤板周柱状錐環弧卓":
+        for source in (f"4K円{char}", f"300mm 円{char}"):
+            assert ac.amount_guide(source) == ""
+            assert wrong("4,000엔", source) == ["4,000엔"]
+
+
+@pytest.mark.parametrize("word", ["円高", "円相場", "円建て", "円滑化", "元社長", "元々", "元請け", "ドル箱", "ドル建て", "中国元首相", "ウォン安", "ユーロ圏"])
+def test_product_name_before_currency_word_keeps_correct_amounts(word):
+    """금액이 아닌 것을 금액이나 읽지 못한 표기로 보더라도, 원문에 있는 금액은 걸거나 고치지 않는다"""
+    correct = "4,000엔, 100억 엔, 2조 달러, 300만 원, 16억 위안"
+    for name in ("4K", "2T", "64M", "3M", "H20K", "3nm", "HBM4E", "5G", "DDR5-6400M", "iPhone 16"):
+        for source in (f"{name}{word}について。4,000円、100億円、2兆ドル、300万ウォン、16億元", f"4,000円、100億円、2兆ドル、300万ウォン、16億元。{name} {word}"):
+            assert wrong(correct, source) == []
+            assert ac.fix_currency(correct, source) == (correct, [])
+
+
+@pytest.mark.parametrize("unit, currency", [("K", "달러"), ("M", "원"), ("B", "엔"), ("T", "위안"), ("Ｍ", "달러")])
+def test_letter_unit_in_korean_is_not_read(unit, currency):
+    """로마자 단위는 원문에서만 읽는다. 번역(영어 원문 검사도 같은 함수로 읽는다)의 30M 달러는 금액으로 읽지 않는다"""
+    for value in (f"30{unit} {currency}", f"1.5{unit}{currency}를", f"RTX 5090{unit} {currency}", f"2~30{unit} {currency}"):
+        assert ac._read_korean(value) == []
+    amount, = ac._read_korean(f"5{unit}, 30억 {currency}")
+    assert (amount.values, amount.span) == ((3_000_000_000,), (4, 8 + len(currency)))
+
+
+@pytest.mark.parametrize("unit", ["1M、1M、1M、1M、1M、1億", "1M-1億-", "1M→1,234", "1ABCDEFGH ", "1 A 円", "1M新台湾 ", "$1M", "1億M"])
+def test_letter_unit_mixed_long_source_is_fast(unit):
+    source = unit * (50_000 // len(unit)) + "50Mドル"
+    started = time.process_time()
+    ac.find_wrong_amounts("3,000만 달러, 7억 엔", source)
+    ac.amount_guide(source)
+    assert time.process_time() - started < 5
