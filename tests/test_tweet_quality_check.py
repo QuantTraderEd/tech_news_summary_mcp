@@ -1,4 +1,5 @@
 import ast
+import inspect
 import os
 import signal
 import site
@@ -393,6 +394,40 @@ def test_retry_instruction_for_english_amount_without_guide(monkeypatch):
     monkeypatch.setattr(tweet_amount_check_en, "amount_guide", lambda value, source: "")
     problem = qc.find_value_problem(FAB_WRONG, FAB, "title", english_amounts=True)
     assert qc.retry_instruction(FAB_WRONG, FAB, problem, "title", english_amounts=True) == qc.RETRY_WRONG_AMOUNT_DIGITS
+
+
+@pytest.mark.parametrize("function", [qc.find_value_problem, qc.retry_instruction], ids=["find", "instruction"])
+def test_english_amounts_is_keyword_only_and_off_by_default(function):
+    """과거 글 보완 도구처럼 인자를 차례로만 넘기는 호출에서 금액 검사가 켜지지 않는다."""
+    parameter = inspect.signature(function).parameters["english_amounts"]
+    assert (parameter.default, parameter.kind) == (False, inspect.Parameter.KEYWORD_ONLY)
+
+
+def test_english_amount_with_mixed_script_and_missing_link():
+    """셋이 함께 걸리면 사유는 맨 앞의 것, 걸린 곳은 문자·금액·링크 순서이고 지시도 그 순서다. 링크만 점수에서 따로 센다."""
+    source = f"{FAB}\nMore: trendforce.com/news/ for details"
+    value = f"블룸버グ에 따르면 {FAB_WRONG}"
+    problem = qc.find_value_problem(value, source, "translated_text", english_amounts=True)
+    assert problem == {"reason": "mixed_script", "findings": [
+        "'グ' (블룸버グ에): 한글 바로 뒤의 가나", FAB_FINDING, "'trendforce.com/news/': 번역에 없는 원문의 링크"]}
+    assert qc._problem_score(problem) == (False, 2, 1)
+    assert qc.retry_instruction(value, source, problem, "translated_text", english_amounts=True) == (
+        f"{qc.RETRY_BROKEN_WORDS}\n{FAB_DIGITS}\n{qc.RETRY_CHANGED_LINKS}\ntrendforce.com/news/")
+    # 제목·요약은 링크를 보지 않으므로 금액까지만 걸린다
+    title = qc.find_value_problem(value, source, "title", english_amounts=True)
+    assert title["findings"] == problem["findings"][:2]
+
+
+def test_english_amount_check_is_skipped_for_non_korean_value(monkeypatch):
+    """한국어가 아닌 값은 금액을 대조하지 않고, 지시도 한국어로 쓰라는 것 하나다."""
+    def fail(value, source):
+        raise AssertionError("금액 검사를 불렀습니다")
+
+    monkeypatch.setattr(tweet_amount_check_en, "find_wrong_amounts", fail)
+    value = "三星電子 台積電 米国 半導体 工場 投資 400억 달러"
+    problem = qc.find_value_problem(value, FAB, "title", english_amounts=True)
+    assert problem["reason"] == "non_korean"
+    assert qc.retry_instruction(value, FAB, problem, "title", english_amounts=True) == qc.RETRY_NON_KOREAN_ANSWER
 
 
 def test_amount_instruction_texts():

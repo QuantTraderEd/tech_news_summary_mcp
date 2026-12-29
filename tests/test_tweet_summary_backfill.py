@@ -5109,6 +5109,27 @@ def test_backfill_retry_prompt_does_not_mention_english_amount(gemini):
     assert checked.post["translated_text"] == EN_AMOUNT_WRONG and checked.problems == {}
 
 
+@pytest.mark.parametrize("gate, amount_check", [("on", "on"), ("check", " ON "), ("off", "off"), ("offf", "offf")])
+def test_english_amount_in_long_post_is_not_retried_by_backfill_with_any_environment(gemini, monkeypatch, gate, amount_check):
+    """긴 글의 번역·제목·요약이 모두 자릿수가 틀려도 필드마다 한 번만 요청하고, 환경 변수의 값과 관계없이 쓰기 검증을 통과한다."""
+    monkeypatch.setenv("TWEET_QUALITY_GATE", gate)
+    monkeypatch.setenv("TWEET_EN_AMOUNT_CHECK", amount_check)
+    source = EN_AMOUNT * 2                                                              # 250자 이상 (번역·제목·요약)
+    values = {"translated_text": EN_AMOUNT_WRONG, "title": "삼성·TSMC, 미국에 400억 달러 투자",
+              "summary": "* 삼성과 TSMC가 400억 달러 이상을 투자합니다."}
+    for name, value in values.items():
+        assert sb.find_value_problem(value, source, name, english_amounts=True)["reason"] == "amount_mismatch"
+
+    answers(gemini, *values.values())
+    checked = sb.summarize_with_checks(raw_post(1, source), Counter(), sb.tweet_term_fix.load_terms())
+
+    assert gemini.count == 3 and {name: checked.post[name] for name in values} == values
+    assert (checked.attempts, checked.reason, checked.problems, checked.rejections) == (1, None, {}, [])
+    assert not any(sb.tweet_summarizer.tweet_quality_check.RETRY_WRONG_AMOUNT_DIGITS in prompt for prompt in gemini.prompts)
+    original = [agg_post(1, source, translated_text="번역", title="제목", summary="요약")]
+    assert sb.check_only_fields_resummarized(original, [dict(original[0], **values)], {0}) == (True, None)
+
+
 # ------------------------------------------------------------------ 모델, 첫 요청의 지시, 링크와 약어 (summarize, resummarize)
 
 LINK = "nikkei.com/article/DGXZQO"

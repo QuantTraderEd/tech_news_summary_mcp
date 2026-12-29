@@ -24,6 +24,7 @@ pjt_home_path = os.path.join(src_path, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
+from src.services import tweet_amount_check_en
 from src.services import tweet_image_text
 from src.services import tweet_quality_check
 from src.services import tweet_summarizer
@@ -5284,6 +5285,7 @@ def test_english_amount_in_check_mode_is_only_logged(gate_env, monkeypatch):
     (None, True, None), ("", True, None), ("  ", True, None), ("on", True, None), (" ON ", True, None),
     ("off", False, None), (" OFF\n", False, None),
     ("offf", False, "offf"), (" No ", False, "no"), ("0", False, "0"), ("check", False, "check"),
+    ("On", True, None), ("\t\n", True, None), (" OFF ", False, None), ("false", False, "false"), ("true", False, "true"),
 ])
 def test_build_quality_gate_reads_english_amount_check(monkeypatch, caplog, mode, value, checked, shown):
     """변수가 없거나 비어 있으면 켜고, 모르는 값이면 끄고 WARNING. 앞뒤 공백과 대소문자는 무시한다. 게이트의 나머지는 그대로 돈다."""
@@ -5330,6 +5332,203 @@ def test_main_checks_english_amounts_by_default_and_reads_environment_on_each_ca
             monkeypatch.setenv("TWEET_EN_AMOUNT_CHECK", value)
 
         assert [post[T] for post in env.main("u1", gcs_mode=False)] == [expected, GOLD_GOOD], value
+
+
+# 영어 원문 금액 검사의 연결부: 사유가 바뀌는 재요청, 다른 사유와 함께 걸린 경우, 예외, 실행 한도·쿨다운의 공유, 배치 로그
+
+# 줄 가운데의 링크는 자동 교정으로 되살아나지 않는다
+FAB_LINKED = f"{FAB}\nMore: trendforce.com/news/ for details"
+FAB_LINKED_GOOD = f"{FAB_GOOD} trendforce.com/news/ 참고"
+FAB_NON_KOREAN = "三星電子 台積電 米国 半導体 工場 投資 400억 달러"
+FAB_GUIDE = "$400 Billion = 4,000억 달러"
+MIXED_PREFIX = "블룸버グ에 따르면 "
+MIXED_FINDING = "'グ' (블룸버グ에): 한글 바로 뒤의 가나"
+# 일본어 원문인데 금액을 $ 로 쓴 글. 영어 원문의 검사였다면 "5억 달러" 가 걸린다
+JA_DOLLAR = "東芝は$5 billionを投資すると発表した。"
+JA_DOLLAR_BAD = "도시바는 5억 달러를 투자한다고 발표했다."
+
+
+def _digits(guide=FAB_GUIDE):
+    return f"{tweet_quality_check.RETRY_WRONG_AMOUNT_DIGITS} In Korean, some of the amounts in the text are: {guide}"
+
+
+def _retry_tails(env, source, name):
+    """그 필드의 재요청 프롬프트에서 RETRY_KEEP_IDENTIFIERS 뒤에 붙은 지시 (요청 순서대로)"""
+    marker = f"\n{tweet_quality_check.RETRY_KEEP_IDENTIFIERS}\n"
+    return [request["prompt"].partition(marker)[2] for request in env.gemini.requests
+            if (request["source"], request["field"], request["model"]) == (source, name, UPPER_MODEL)]
+
+
+def test_english_amount_retry_instruction_follows_the_new_reason(gate_env):
+    """재요청 답에서 금액이 고쳐졌지만 다른 사유로 걸리면, 다음 지시는 그 사유의 것이고 금액 지시는 빠진다."""
+    env, gate = gate_env, _english_gate()
+    env.gemini.base[(FAB, T)] = FAB_BAD
+    env.gemini.upper[(FAB, T)] = [MIXED_PREFIX + FAB_GOOD, FAB_GOOD]
+    post = _make_post("1", FAB)
+
+    [result] = env.process(gate, post)
+
+    assert result[T] == FAB_GOOD
+    assert _retry_tails(env, FAB, T) == [_digits(), tweet_quality_check.RETRY_BROKEN_WORDS]
+    assert env.logs("다시 요청") == [_flagged_log(post["url"], T, FAB_FINDING, 1, 1),
+                                 _flagged_log(post["url"], T, MIXED_FINDING, 2, 2)]
+    assert gate.stats == Counter(checked=1, flagged=1, retry_passed=1)
+
+
+def test_english_amount_with_mixed_script_through_gate(gate_env):
+    """
+    다른 문자 섞임과 금액이 함께 걸리면 로그에 둘 다 실리고, 재요청에 낱말 지시와 금액 지시를 차례로 넣는다.
+    끝까지 걸리면 가장 적게 걸린 값(금액만 틀린 값)을 저장하고 사유는 amount_mismatch 다.
+    """
+    env, gate = gate_env, _english_gate()
+    both = MIXED_PREFIX + FAB_BAD
+    env.gemini.base[(FAB, T)] = both
+    env.gemini.upper[(FAB, T)] = [FAB_BAD, both]
+    post = _make_post("1", FAB)
+
+    [result] = env.process(gate, post)
+
+    assert result[T] == FAB_BAD
+    assert _retry_tails(env, FAB, T) == [f"{tweet_quality_check.RETRY_BROKEN_WORDS}\n{_digits()}", _digits()]
+    assert env.logs("[품질 검사") == [
+        _flagged_log(post["url"], T, f"{MIXED_FINDING}; {FAB_FINDING}", 1, 1),
+        _flagged_log(post["url"], T, FAB_FINDING, 2, 2),
+        ("WARNING", f"[품질 검사 미해결] {post['url']} {T} amount_mismatch: {FAB_FINDING}")]
+
+
+def test_english_amount_with_missing_link_through_gate(gate_env):
+    """금액과 링크가 함께 걸리면 금액 지시 다음에 링크 지시를 넣는다. 금액만 고치고 링크를 뺀 답은 다시 요청한다."""
+    env, gate = gate_env, _english_gate()
+    env.gemini.base[(FAB_LINKED, T)] = FAB_BAD
+    env.gemini.upper[(FAB_LINKED, T)] = [FAB_GOOD, FAB_LINKED_GOOD]
+
+    [post] = env.process(gate, _make_post("1", FAB_LINKED))
+
+    links = f"{tweet_quality_check.RETRY_CHANGED_LINKS}\ntrendforce.com/news/"
+    assert post[T] == FAB_LINKED_GOOD
+    assert _retry_tails(env, FAB_LINKED, T) == [f"{_digits()}\n{links}", links]
+    assert gate.stats == Counter(checked=1, flagged=1, retry_passed=1)
+
+
+def test_english_amount_is_not_checked_on_non_korean_answer(gate_env, mocker):
+    """한국어가 아닌 답은 금액을 대조하지 않는다. 한국어로 다시 받은 답의 금액이 틀리면 그때 금액 지시를 넣는다."""
+    env, gate = gate_env, _english_gate()
+    spy = mocker.spy(tweet_amount_check_en, "find_wrong_amounts")
+    env.gemini.base[(FAB, T)] = FAB_NON_KOREAN
+    env.gemini.upper[(FAB, T)] = [FAB_BAD, FAB_GOOD]
+
+    [post] = env.process(gate, _make_post("1", FAB))
+
+    assert post[T] == FAB_GOOD
+    assert _retry_tails(env, FAB, T) == [tweet_quality_check.RETRY_NON_KOREAN_ANSWER, _digits()]
+    assert FAB_NON_KOREAN not in [call.args[0] for call in spy.call_args_list]
+    assert "자릿수" not in env.logs("다시 요청")[0][1]
+
+
+def test_english_amounts_keeps_japanese_dollar_amount_out_of_gate(gate_env):
+    """일본어 원문 글의 $ 금액은 english_amounts 인 게이트에서도 영어 원문의 검사를 하지 않는다."""
+    env, gate = gate_env, _english_gate()
+    env.gemini.upper[(JA_DOLLAR, T)] = [JA_DOLLAR_BAD]
+
+    [post] = env.process(gate, _make_post("1", JA_DOLLAR))
+
+    assert post[T] == JA_DOLLAR_BAD
+    assert env.gemini.sent(UPPER_MODEL) == [(JA_DOLLAR, T)] and env.gemini.sent(BASE_MODEL) == []
+    assert gate.stats == Counter(checked=1) and gate.retry_calls == 0
+
+
+@pytest.mark.parametrize("broken, value_index", [("find_wrong_amounts", 0), ("amount_guide", 0), ("find_wrong_amounts", 1)],
+                         ids=["first_check", "guide", "retry_answer_check"])
+def test_english_amount_check_error_keeps_first_answer_and_batch_goes_on(gate_env, monkeypatch, broken, value_index):
+    """
+    영어 금액 검사·안내에서 예외가 나면(첫 검사, 재요청 지시, 재요청 답의 검사) 그 필드는 Gemini 가 처음 돌려준 값 그대로 두고
+    ERROR 를 남긴 뒤 다음 글을 처리한다.
+    """
+    env, gate = gate_env, _english_gate()
+    first = f"다음은 번역본입니다:\n\n---\n{FAB_BAD}"         # 교정되는 값. 예외가 나면 교정 전의 값이 남아야 한다
+    retried = f"{FAB_GOOD} 다시 받은 답"
+    env.gemini.base = {(FAB, T): first, (SHALUN, TITLE): SHALUN_BAD}
+    env.gemini.upper = {(FAB, T): [retried], (SHALUN, TITLE): [SHALUN_GOOD]}
+    original, seen = getattr(tweet_amount_check_en, broken), []
+    target = (FAB_BAD, retried)[value_index]
+
+    def fail_on_target(value, source):
+        if source == FAB and value == target:
+            seen.append(value)
+            raise RuntimeError("금액 검사 고장")
+        return original(value, source)
+
+    monkeypatch.setattr(tweet_amount_check_en, broken, fail_on_target)
+    fab_post = _make_post("1", FAB)
+
+    fab, shalun = env.process(gate, fab_post, _make_post("2", SHALUN))
+
+    assert seen == [target]
+    assert fab == {**fab_post, T: first}
+    assert shalun[TITLE] == SHALUN_GOOD
+    [record] = [record for record in env.caplog.records if record.levelname == "ERROR"]
+    assert record.getMessage() == (f"[품질 검사] 오류가 나 Gemini 가 처음 돌려준 값을 그대로 둡니다 ({T}): {fab_post['url']} "
+                                   f"=> RuntimeError: 금액 검사 고장")
+
+
+@pytest.mark.parametrize("used, seconds, limit", [({"retry_calls": 39}, 0, "횟수 40회"), ({"retry_seconds": 175.0}, 5, "시간 180초")],
+                         ids=["calls", "seconds"])
+def test_english_amount_retry_uses_up_limit_of_japanese_first_request(gate_env, used, seconds, limit):
+    """금액의 재요청이 한도를 다 쓰면 뒤의 일본어 원문 글은 첫 요청을 기본 모델로 한다."""
+    env, gate = gate_env, _english_gate()
+    for name, value in used.items():
+        setattr(gate, name, value)
+    env.gemini.seconds[UPPER_MODEL] = seconds
+    env.gemini.base[(FAB, T)] = FAB_BAD
+    env.gemini.upper[(FAB, T)] = [FAB_GOOD]
+
+    env.process(gate, _make_post("1", FAB), _make_post("2", IIT))
+
+    assert env.gemini.sent(UPPER_MODEL) == [(FAB, T)]
+    assert env.gemini.sent(BASE_MODEL) == [(FAB, T), (IIT, T)]
+    assert gate.first_request_calls == 0
+    assert env.logs("상위 모델 한도") == [_limit_log(limit)]
+
+
+def test_english_amount_retry_timeout_cools_down_upper_model_only(gate_env):
+    """금액의 재요청이 시간을 넘기면 상위 모델만 쿨다운에 들어간다. 뒤의 금액 필드는 다시 요청하지 않고 첫 값을 저장한다."""
+    env, gate = gate_env, _english_gate()
+    env.gemini.base[(FAB, T)] = FAB_BAD
+    env.gemini.upper[(FAB, T)] = [httpx2.ReadTimeout("timed out"), FAB_GOOD]
+
+    results = env.process(gate, _make_post("1", FAB), _make_post("2", FAB), _make_post("3", IIT))
+
+    assert [post[T] for post in results[:2]] == [FAB_BAD, FAB_BAD]
+    assert env.gemini.sent(UPPER_MODEL) == [(FAB, T)]
+    assert env.gemini.sent(BASE_MODEL) == [(FAB, T), (FAB, T), (IIT, T)]
+    assert tweet_summarizer._gemini_blocked_until == 0.0
+    assert gate.stats == Counter(checked=3, flagged=2, unresolved=2, retry_blocked=1)
+    assert env.logs("상위 모델 한도") == []
+
+
+def test_main_logs_english_amount_retry_in_the_usual_form(gate_env, monkeypatch):
+    """main 의 걸림 로그에 "자릿수가 다른 금액" 이 실리고, 집계 여섯 줄과 상위 모델 사용 한 줄의 형식은 그대로다."""
+    env = gate_env
+    monkeypatch.delenv("TWEET_QUALITY_GATE")
+    env.gemini.base[(FAB, T)] = FAB_BAD
+    env.gemini.upper[(FAB, T)] = [FAB_GOOD]
+    post = _make_post("1", FAB)
+    env.write_user("u1", post)
+
+    env.main("u1", gcs_mode=False)
+
+    assert env.logs("품질 검사") == [_flagged_log(post["url"], T, FAB_FINDING, 1, 1),
+                                 *_summary_logs(checked=1, flagged=1, retry_passed=1)]
+    assert env.logs("상위 모델 사용") == [
+        ("INFO", f"{MODEL_USAGE_LOG}1건 (재요청 1건, 일본어 원문 첫 요청 0건) · 성공 1건 · 실패 0건 · API 요청 1회")]
+
+
+def test_english_amount_check_variable_of_the_shell_does_not_leak_into_tests(monkeypatch):
+    """tests/conftest.py 가 TWEET_EN_AMOUNT_CHECK 를 지우므로, 게이트만 켠 테스트는 셸의 값과 관계없이 운영 기본값(검사함)이다."""
+    assert "TWEET_EN_AMOUNT_CHECK" not in os.environ
+    monkeypatch.setenv("TWEET_QUALITY_GATE", "on")
+
+    assert tweet_summarizer.build_quality_gate().english_amounts is True
 
 
 # ---------------------------------------------------------------------------
