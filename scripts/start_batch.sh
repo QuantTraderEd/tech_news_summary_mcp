@@ -9,8 +9,8 @@ python3 $PWD/src/services/news_crawler_zdnet.py 배터리 &&
 python3 $PWD/src/services/news_crawler_zdnet.py 컴퓨팅 &&
 
 python3 $PWD/src/services/news_crawler_thelec.py 반도체 &&
-python3 $PWD/src/services/news_crawler_thelec.py 자동차 &&
 python3 $PWD/src/services/news_crawler_thelec.py 배터리 &&
+python3 $PWD/src/services/news_crawler_thelec.py 방산에너지 &&
 
 python3 $PWD/src/services/news_crawler_etnews.py 전자 &&
 python3 $PWD/src/services/news_crawler_etnews.py SW &&
