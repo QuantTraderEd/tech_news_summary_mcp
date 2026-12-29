@@ -1,8 +1,10 @@
 import os
+import re
 import sys
 import site
 import gzip
 import json
+import fcntl
 import shutil
 import logging
 import subprocess
@@ -1034,3 +1036,236 @@ def test_wrapper_passes_the_exit_code_and_leaves_no_empty_report(tmp_path):
 
 def test_wrapper_is_executable():
     assert os.access(WRAPPER, os.X_OK)
+
+
+# ============================================================
+# 독립 검증 보강: 캐시 덮어쓰기·gcloud 호출 인자·실패 경로
+# ============================================================
+
+ONE_DAY = ["--since", "20261210", "--until", "20261210"]
+
+
+def test_same_line_count_replaces_an_incomplete_cache_and_completes_it(tmp_path):
+    """줄 수가 같으면 덮어써야 한다. 그러지 않으면 낮에 받은 미완료 일자가 완료가 되지 못한다"""
+    logs = two_instance_logs()
+    path = write_cache(tmp_path, "20261210", logs.rows, complete=False, fetched_at="2026-12-10T23:00:00Z")
+    assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud(logs.rows)) == 0
+    cache = mon.load_cache(path)
+    assert (cache["complete"], cache["fetched_at"], len(cache["lines"])) == (True, "2026-12-12T03:00:00Z", len(logs.rows))
+
+
+@pytest.mark.parametrize("mode", ["offline", "all_complete"])
+def test_gcloud_is_not_even_looked_up_when_nothing_is_fetched(tmp_path, monkeypatch, mode):
+    def missing():
+        raise AssertionError("받을 일자가 없는데 gcloud 를 찾았습니다")
+    monkeypatch.setattr(mon, "find_gcloud", missing)
+    write_cache(tmp_path, "20261210", two_instance_logs().rows)
+    assert run_main(tmp_path, *ONE_DAY, *(["--offline"] if mode == "offline" else [])) == 0
+
+
+def test_main_passes_options_to_gcloud(tmp_path):
+    gcloud = FakeGcloud()
+    assert run_main(tmp_path, *ONE_DAY, "--service", "other-service", "--project", SECRET_PROJECT,
+                    "--limit-per-day", "7", "--timeout", "12.5", gcloud=gcloud) == 0
+    command, kwargs = gcloud.commands[0], gcloud.kwargs[0]
+    assert command[:3] == ["/fake/gcloud", "logging", "read"]
+    assert 'resource.labels.service_name="other-service"' in command[3]
+    assert command[4:] == ["--order=asc", "--limit=7", "--format=json", "--project", SECRET_PROJECT]
+    assert kwargs == {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True, "timeout": 12.5}
+
+
+def test_main_without_project_option_does_not_pass_project(tmp_path):
+    gcloud = FakeGcloud()
+    assert run_main(tmp_path, *ONE_DAY, gcloud=gcloud) == 0
+    assert not any("--project" in arg for arg in gcloud.commands[0])
+
+
+@pytest.mark.parametrize("failure", ["timeout", "not_json"])
+def test_failure_on_a_later_day_keeps_the_earlier_cache(tmp_path, capsys, failure):
+    good = FakeGcloud(two_instance_logs().rows)
+
+    def second_call_fails(command, **kwargs):
+        if not good.commands:
+            return good(command, **kwargs)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout="[{", stderr="")
+
+    assert run_main(tmp_path, "--since", "20261210", "--until", "20261212", gcloud=second_call_fails) == 1
+    assert os.listdir(tmp_path / "logs") == ["20261210.json.gz"]
+    assert capsys.readouterr().out == ""
+
+
+def test_cache_write_failure_exits_1(tmp_path, monkeypatch, caplog):
+    def fail(src, dst):
+        raise OSError("디스크 오류")
+    monkeypatch.setattr(mon.os, "replace", fail)
+    assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud(two_instance_logs().rows)) == 1
+    assert "디스크 오류" in caplog.text
+    assert os.listdir(tmp_path / "logs") == []
+
+
+def _gzipped(value) -> bytes:
+    return gzip.compress(value if isinstance(value, bytes) else json.dumps(value).encode("utf-8"))
+
+
+@pytest.mark.parametrize("content", [
+    _gzipped({"lines": [{"text": "x" * 500}]})[:-12],                        # 잘린 gzip
+    _gzipped({"lines": []})[:10] + b"\xff" * 20,                             # 압축 데이터 손상
+    _gzipped(b"{not json"),
+    _gzipped(b"\xff\xfe\x00"),
+    _gzipped([1, 2]),
+    _gzipped({"lines": "abc"}),
+    _gzipped({"lines": [1]}),
+    b"",
+], ids=["truncated", "deflate", "bad_json", "bad_utf8", "json_list", "lines_str", "lines_int", "empty_file"])
+def test_damaged_cache_is_reported_as_missing_and_left_alone(tmp_path, capsys, content):
+    path = mon.cache_path(str(tmp_path), day("20261210"))
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(content)
+    assert run_main(tmp_path, *ONE_DAY, "--offline", "--format", "json") == 0
+    assert json.loads(capsys.readouterr().out)["period"]["days_without_data"] == ["20261210"]
+    assert read_bytes(path) == content
+
+
+def test_partly_expired_day_is_fetched_with_a_warning(tmp_path, caplog):
+    """NOW 가 12-12 03:00Z 면 11-12 는 앞 3시간이 보존 기간 밖이고 11-13 은 온전하다"""
+    with caplog.at_level(logging.WARNING):
+        assert run_main(tmp_path, "--since", "20261112", "--until", "20261113", gcloud=FakeGcloud()) == 0
+    warned = [record.getMessage() for record in caplog.records if "앞부분" in record.getMessage()]
+    assert len(warned) == 1 and warned[0].startswith("[20261112]")
+
+
+@pytest.mark.parametrize("args", [
+    ["--limit-per-day", "-1"],
+    ["--timeout", "-1"],
+    ["--timeout", "inf"],
+    ["--timeout", "nan"],
+    ["--since", "20261301", "--until", "20261302"],
+    ["--days", "3.5"],
+    ["--work", "x"],                                             # 줄여 쓰기 금지 (실행 스크립트가 --work-dir 를 그대로 읽음)
+    ["--off"],
+])
+def test_more_bad_arguments_exit_2(tmp_path, args):
+    with pytest.raises(SystemExit) as raised:
+        run_main(tmp_path, *args)
+    assert raised.value.code == 2
+    assert os.listdir(tmp_path) == []
+
+
+# ============================================================
+# 독립 검증 보강: 배치 재구성·분류의 경계
+# ============================================================
+
+@pytest.mark.parametrize("between, paired", [(0, True), (2, True), (3, False)])
+def test_checkup_is_looked_for_in_the_next_three_lines_only(between, paired):
+    post = url("beta", 2)
+    logs = Logs().batch(at("2026-12-10 22:40:00"), "tweet", [("beta", 5, [(10, post, None)])], result=None)
+    logs.warn_timeout(at("2026-12-10 22:40:26"))
+    for index in range(between):
+        logs.profile(at("2026-12-10 22:40:26") + dt.timedelta(microseconds=index + 1), f"next{index}")
+    logs.checkup(at("2026-12-10 22:40:27"), post)
+    summary = mon.analyze(logs.rows)["summary"]
+    expected = (1, 0, 0) if paired else (0, 1, 1)
+    assert (summary["timeouts"], summary["unattached_timeouts"], summary["find_element_lines"]) == expected
+
+
+def test_two_timeout_lines_in_a_row_do_not_share_one_checkup():
+    post = url("beta", 2)
+    logs = Logs().batch(at("2026-12-10 22:40:00"), "tweet", [("beta", 5, [(10, post, None)])], result=None)
+    logs.warn_timeout(at("2026-12-10 22:40:26"))
+    logs.warn_timeout(at("2026-12-10 22:40:26.000001"))
+    logs.checkup(at("2026-12-10 22:40:26.000002"), post)
+    report = mon.analyze(logs.rows)
+    assert (report["summary"]["timeouts"], report["summary"]["unattached_timeouts"]) == (1, 1)
+    assert [item["url"] for item in report["unattached_timeouts"]] == [None]
+
+
+def test_timeout_before_the_attempt_is_not_attached():
+    post = url("beta", 2)
+    logs = Logs().batch(at("2026-12-10 22:40:00"), "tweet", [("beta", 5, [(30, post, None)])], result=None)
+    logs.timeout(at("2026-12-10 22:40:20"), post)
+    summary = mon.analyze(logs.rows)["summary"]
+    assert (summary["timeouts"], summary["unattached_timeouts"]) == (0, 1)
+
+
+def test_one_attempt_takes_only_one_timeout():
+    post = url("beta", 2)
+    logs = Logs().batch(at("2026-12-10 22:40:00"), "tweet", [("beta", 5, [(10, post, 16.0)])], result=None)
+    logs.timeout(at("2026-12-10 22:40:27"), post)
+    report = mon.analyze(logs.rows)
+    assert (report["summary"]["timeouts"], report["summary"]["unattached_timeouts"]) == (1, 1)
+    assert report["timeouts"][0]["wait_seconds"] == 16.0
+
+
+def test_read_both_before_and_after_counts_as_reread():
+    post = url("a", 1)
+    logs = Logs()
+    for index, wait in enumerate((None, 16.0, None)):
+        logs.batch(at(f"2026-12-1{index} 22:40:00"), "tweet", [("a", 5, [(10, post, wait)])], instance=f"i{index}")
+    report = mon.analyze(logs.rows)
+    assert [item["classification"] for item in report["timeouts"]] == [mon.CLASS_REREAD]
+    assert report["not_reread_urls"] == []
+
+
+def test_collect_time_ends_at_the_first_result_line():
+    logs = Logs().batch(at("2026-12-10 22:40:00"), "tweet", [("a", 5, [])], result=300)
+    logs.result(at("2026-12-10 22:55:00"))
+    collect = find(mon.analyze(logs.rows)["batch_time"]["collect"], batch_type="tweet")
+    assert (collect["batches"], collect["max"]) == (1, 300.0)
+
+
+def test_p90_of_ten_batches():
+    logs = Logs()
+    for index in range(10):
+        posts = [(10 + i, url("a", index * 100 + i), None) for i in range(index + 1)]
+        logs.batch(at("2026-12-01 22:40:00") + dt.timedelta(days=index), "tweet", [("a", 5, posts)],
+                   instance=f"i{index}", result=100 * (index + 1))
+    times = mon.analyze(logs.rows)["batch_time"]
+    assert find(times["collect"], batch_type="tweet")["p90"] == 1000.0
+    assert find(times["long_posts"], batch_type="tweet")["p90"] == 10
+
+
+def test_text_report_shows_the_same_values_as_the_report_dict():
+    """값이 서로 달라지도록 만든 자료로, text 의 자리마다 같은 값이 나오는지 본다"""
+    logs = Logs()
+    logs.batch(at("2026-12-01 22:40:00"), "tweet", [("a", 5, [(10, url("a", 9), None), (20, url("a", 8), None)])],
+               instance="old")                                                       # 그 앞 기간: 0/2
+    for index, waits in enumerate(((16.0, None), (16.0, None), (16.0, None), (None, 16.0))):
+        posts = [(10, url("a", index * 2), waits[0]), (40, url("a", index * 2 + 1), waits[1])]
+        logs.batch(at("2026-12-10 22:40:00") + dt.timedelta(hours=index), "tweet", [("a", 5, posts)], instance=f"i{index}")
+    report = mon.analyze(logs.rows)
+    text = mon.format_text(report)
+    assert report["next_after_timeout"] == {"success": 3, "timeout": 0, "last_in_batch": 1}
+    assert "성공 3, 시간 초과 0, 배치의 마지막 긴 글 1" in text
+    assert "최근 7일(12-05 ~ 12-11) 4/8 = 50.00%  |  그 앞 기간(12-02 ~ 12-04) 0/2 = 0.00%" in text
+    assert "배치당 시간 초과 수: 0건 1개, 1건 4개" in text
+    assert "분류: 이 배치에서만 봄(읽지 못함) 4건" in text
+    assert "분류: 뒤 배치가 다시 읽음 0건" in text
+    ordinal = text.split("긴 글 순번별")[1].split("배치 시작 뒤")[0]
+    assert re.search(r"1~5번째\s+시도\s+10\s+시간 초과\s+4\s+40\.00%", ordinal)
+
+
+# ============================================================
+# 독립 검증 보강: 실행 래퍼 (--offline 으로만)
+# ============================================================
+
+@needs_venv
+def test_wrapper_refuses_to_run_twice_on_one_work_dir(tmp_path):
+    write_cache(tmp_path, "20261210", classification_logs().rows)
+    with open(tmp_path / "run.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = run_wrapper(*offline_args(), "--work-dir", str(tmp_path))
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert "이미 실행 중" in done.stderr
+    assert os.listdir(tmp_path / "reports") == []
+    assert run_wrapper(*offline_args(), "--work-dir", str(tmp_path)).returncode == 0
+
+
+@needs_venv
+def test_wrapper_help_does_not_create_a_work_dir(tmp_path):
+    done = run_wrapper("--help", "--work-dir", str(tmp_path / "work"))
+    assert done.returncode == 0 and "--offline" in done.stdout
+    assert not (tmp_path / "work").exists()
