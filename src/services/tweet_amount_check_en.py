@@ -9,9 +9,9 @@
   amount_guide        : 다시 요청할 때 알려 줄 원문 금액의 한국어 표기 ($400 Billion = 4,000억 달러)
 
 원칙은 tweet_amount_check 와 같이 "확실하지 않으면 걸지 않는다" 이다. 읽을 수 없는 표기는 틀렸다고 보지 않는다. 원문의 금액은 셋으로 나눈다.
-  - 확실한 값: 걸 근거가 된다 ($400 Billion, $4–11B 의 40억과 110억)
-  - 느슨한 값: 번역의 금액이 맞다고 볼 근거로만 쓴다 (통화 없는 22.6 billion, $4–11B 의 앞 수를 단위 없이 읽은 4,
-    won 이 동사일 수 있는 2026 won)
+  - 확실한 값: 걸 근거가 되고 금액 안내에 싣는다 ($400 Billion, $4–11B 의 40억과 110억)
+  - 느슨한 값: 번역의 금액이 맞다고 볼 근거로만 쓴다. 원문의 수를 그럴듯하게 읽은 값은 모두 남긴다 (통화 없는 10B·50,000, 다른 나라의
+    A$5 billion, 낱말로 쓴 half a million, 뒤의 단위를 함께 쓴 "$5, $10, and $50 billion" 의 50억, 연도일 수 있는 2025 dollars)
   - 읽지 못한 표기: 그 통화의 금액은 걸지 않는다 (about a dollar, billions of won). 숫자 뒤의 한글·한자 단위(3억)는 네 통화 모두 걸지 않는다
 
 잡지 않는 것: 숫자가 바뀐 값($909.1M -> 9억 9,100만 달러), 통화가 바뀐 값(NT$10 billion -> 100억 달러), 원문에 없는 환산값(약 1,200억 원),
@@ -33,7 +33,8 @@ _GUIDE_LIMIT = 20                       # 금액 안내에 넣을 원문 표기 
 _VALUE_LIMIT = 10                       # 범위·나열 하나로 읽을 값의 수. 이보다 길게 이어지면 나눠 읽는다
 
 _OTHER = "OTHER"        # 대상이 아닌 통화. $·¥ 로 잘못 읽지 않으려고 가려내기만 한다
-_OTHER_CODES = "CNY|RMB|HKD|AUD|CAD|SGD|EUR|GBP|INR"
+# 대소문자를 가리지 않으므로 영어 낱말과 겹치는 코드(TRY·COP·PEN·RUB·SAR 등)는 넣지 않는다
+_OTHER_CODES = "CNY|RMB|HKD|AUD|CAD|SGD|NZD|MXN|CHF|BRL|EUR|GBP|INR"
 # 수 앞에 붙는 통화 표기. 통화를 더하려면 이 표와 _WORDS 에 넣는다 (한국어 이름은 tweet_amount_check._KO_NAMES)
 _SIGNS = {
     "USD": r"US ?\$|USD ?\$?|\$",
@@ -48,7 +49,8 @@ _WORDS = {
     "TWD": r"(?:NT|(?:New )?Taiwan) ?dollars?|(?:NTD|TWD)(?! ?[\d$])",
     "JPY": r"yen|JPY(?! ?[\d¥])",
     "KRW": r"won(?!['’]| (?:an?|the|its|their|his|her|our|my)\b)|KRW(?! ?[\d₩])",
-    _OTHER: rf"yuan|renminbi|euros?|pounds?|rupees?|(?:{_OTHER_CODES})(?! ?[\d$¥€£₹])",
+    _OTHER: r"(?:Canadian|Australian|Hong Kong|Singapore|New Zealand) dollars?|yuan|renminbi|euros?|pounds?|rupees?"
+            rf"|(?:{_OTHER_CODES})(?! ?[\d$¥€£₹])",
 }
 _UNITS = {"trillion": 10**12, "trn": 10**12, "tn": 10**12, "t": 10**12, "billion": 10**9, "bn": 10**9, "b": 10**9,
           "million": 10**6, "mln": 10**6, "mn": 10**6, "mm": 10**6, "m": 10**6, "thousand": 10**3, "k": 10**3}
@@ -56,17 +58,51 @@ _UNITS = {"trillion": 10**12, "trn": 10**12, "tn": 10**12, "t": 10**12, "billion
 # 자릿수를 30개로 묶는다. 4,300자리를 넘는 수는 int 로 바꿀 수 없다(ValueError)
 _NUMBER = r"(?:\d{1,3}(?:,\d{3}){1,9}+(?!\d)|\d{1,30}+)(?:\.\d{1,30}+)?|\.\d{1,30}+"
 # 수 하나와 그 통화·단위. 범위와 나열은 되짚기가 늘지 않게 정규식으로 잇지 않고 _read_source 가 잇는다.
-# 글자 단위(K·M·B·T)는 수에 바로 붙고 뒤에 글자·숫자가 이어지지 않을 때만 단위다. 띄어 쓴 것($5 B)과 드문 줄임($5 mil)은 단위로 읽지 않고
-# unsure 로 적어 두었다가 느슨한 값에만 쓴다. broken 은 수를 끝까지 읽지 못했다는 표시다 ($1,5 billion)
+# 소수점 뒤의 숫자부터 읽지 않되 줄임표 뒤의 수($2B…20B)는 읽는다.
+# 글자 단위(K·M·B·T)는 수에 바로 붙고 뒤에 글자·숫자가 이어지지 않을 때만 단위다. 띄어 쓴 것($5 B)과 드문 줄임($5 mil)은 _NEAR_UNIT_PATTERN 으로
+# 느슨한 값에만 쓴다. broken 은 수를 끝까지 읽지 못했다는 표시다 ($1,5 billion)
 _NUMBER_PATTERN = re.compile(
-    rf"(?:(?<![A-Za-z\d])(?P<sign>{'|'.join(_SIGNS.values())}) ?|(?<![\d.$¥₩€£₹])(?<!\d,))"
+    rf"(?:(?<![A-Za-z\d])(?P<sign>{'|'.join(_SIGNS.values())}) ?|(?:(?<![\d.$¥₩€£₹])|(?<=\.\.)(?=\d))(?<!\d,))"
     rf"(?P<number>{_NUMBER})(?:(?=[.,]?\d)(?P<broken>))?\+?"
     r"(?:[ \-‐]?(?P<word>(?:trillion|billion|million|thousand)s?|trn|tn|bn|mln|mn|mm)(?![A-Za-z\d])"
-    r"|(?P<letter>[KMBT])(?![A-Za-z\d])|(?= ?(?P<unsure>[KMBT]|mil|bil|bln|tril|trln)(?![A-Za-z\d])))?\+?(?P<end>)"
+    r"|(?P<letter>[KMBT])(?![A-Za-z\d]))?\+?(?P<end>)"
     rf"(?:[ \-‐]?(?=[A-Z])(?P<after>{'|'.join(_WORDS.values())})(?![A-Za-z\d]))?", re.I)
 # 두 수를 잇는 말. unsure 는 범위인지 알 수 없으므로(between $1 and $10 billion, "$5B -$2B" 의 음수) 느슨한 값에만 쓴다
 _LINK_PATTERN = re.compile(r"(?P<dash>[-‐–—~〜∼−])|(?P<spaced_dash> [-‐–—~〜∼−] )|(?P<to> to ~?)|(?P<slash> ?/ ?)"
                            r"|(?P<unsure> (?:and|or) ~?| [-‐–—~〜∼−]|[-‐–—~〜∼−] )", re.I)
+
+# ---- 느슨한 값에만 쓰는 읽기
+_LOOSE_UNITS = {**_UNITS, "tril": 10**12, "trln": 10**12, "bil": 10**9, "bln": 10**9, "mil": 10**6, "grand": 10**3}
+# 단위 없는 수 바로 뒤의 단위: $5-plus billion, $5ish billion, 빈칸이 둘이거나 줄이 바뀐 것, "$(5.0) million", $5 B, 5$B, $5-B, $5BUSD.
+# glued(글자 단위 + 글자)는 앞에 통화 기호가 있는 수에만 쓴다. 500MW·10TB 를 5억·10조로 읽으면 그 값으로 잘못 옮긴 금액을 놓친다
+_NEAR_UNIT_PATTERN = re.compile(
+    r"(?:[\s\-‐–—$)]{0,3}(?:(?:plus|ish|odd|something|or so)[\s\-‐–—]{0,2})?"
+    r"(?P<word>trillion|billion|million|thousand|grand|trln|tril|trn|bln|bil|bn|mln|mil)"
+    r"|[ $)\-]?(?P<letter>[KMBT]))(?![A-Za-z\d])|(?P<glued>[KMBT])(?=[A-Za-z\d])", re.I)
+# re.I 는 터키어의 İ·ı 도 i 로 보지만 lower() 는 i 로 바꾸지 않아 단위표에서 찾지 못한다 ($5 BİLLİON)
+_DOTTED_I = str.maketrans("İı", "Ii")
+_FRACTIONS = {"½": Fraction(1, 2), "¼": Fraction(1, 4), "¾": Fraction(3, 4)}    # _normalize 가 공백으로 바꾼다 ($5½ billion)
+# 단위 없는 수($5)와 단위 있는 수($50 billion) 사이에 이것만 있으면 앞 수도 그 단위를 쓴 것일 수 있다: "$5, $10, and $50 billion", $5 → $50B,
+# "$5 to about $50 billion". 저장된 글 3,045건에서 6낱말 안에 두 수가 온 63곳을 보면 단위를 함께 쓴 것은 줄표·빗금·to 뿐이고, 다른 말이 낀 것은
+# 모두 따로 쓴 수였다($3.08 per 1M, $16: $32.7B, "$63,000 a year per GPU, or $16.2B"). 그래서 잇는 말과 부호만 받고 길이도 짧게 둔다
+_GAP_PATTERN = re.compile(
+    r"(?:[ \t,&+*~<>=≈→⇒➜➔()/\-‐–—―−∼〜]|\.\.\.?|(?:and|or|to|vs|versus|then|up|from|as|much|high|about|around|roughly|nearly|almost"
+    r"|approximately|over|even|maybe|perhaps)\b\.?)*", re.I)
+_GAP_LIMIT = 25
+# 쉼표 말고 다른 것으로 천 단위를 나눈 수: $50.000, $50 000, $5'000'000'000
+_THOUSANDS_PATTERN = re.compile(r"\d{1,3}(?:[. '’_]\d{3}){1,5}(?!\d|[.,]\d)")
+# 숫자 없이 낱말로 쓴 수: half a million, five billion. 세는 말이 없으면 1 × 단위로 본다(the trillion club). "per million tokens" 는 금액이 아니다
+_COUNTS = {"half": Fraction(1, 2), "a": 1, "an": 1, **{word: count for count, word in enumerate(
+    ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"), 1)}}
+_WORD_AMOUNT_PATTERN = re.compile(
+    rf"(?<![A-Za-z])(?P<per>per |/ ?)?(?:(?P<count>{'|'.join(_COUNTS)})(?:[ \-]an?)?[ \-])?"
+    r"(?P<unit>trillion|billion|million|thousand)(?P<plural>s)?(?![A-Za-z])", re.I)
+# 사람이나 일자리 수는 금액으로 읽힐 수 없다. 느슨한 값으로도 두지 않아야 "80,000+ employees" 가 $0.8M 을 잘못 옮긴 "8만 달러" 를
+# 가리지 않는다 (저장된 글에 있는 예)
+_PEOPLE_PATTERN = re.compile(r" (?:people|employees|workers|staff|users|customers|subscribers|members|followers|developers|engineers|jobs)"
+                             r"(?![A-Za-z])", re.I)
+# 단위에 이어진 또 하나의 단위: $5 thousand million
+_SECOND_UNIT_PATTERN = re.compile(r"[ \-]?(?P<unit>trillion|billion|million|thousand)s?(?![A-Za-z])", re.I)
 
 # 읽지 못한 표기: 숫자 없이 쓴 통화 이름, 읽고 남은 통화 기호, 숫자 뒤의 한글·한자 단위(통화와 무관)
 _UNREAD_PATTERN = re.compile(
@@ -92,11 +128,12 @@ class _Number(NamedTuple):
     value: Fraction          # 단위를 곱하지 않은 수
     unit: int                # 수에 붙은 단위. 없으면 1
     amount: Fraction         # value 에 unit 을 곱한 값
-    is_worded: bool          # 단위가 낱말인지. 통화가 없어도 큰 수로 본다 (22.6 billion). 길이일 수 있는 mm 는 아니다
+    is_quantity: bool        # 통화 없이 쓴, 금액이 아닌 수인지: 길이일 수 있는 소문자 mm (300 mm fabs), 사람 수 (80,000 employees)
     currency: str            # 수에 붙은 통화. 없으면 "", 대상이 아닌 통화면 _OTHER
     sign: str                # 수 앞의 통화 표기 (빈칸을 뺀 것. "$", "NT$"). 없으면 ""
     has_after: bool          # 수 뒤의 통화 표기까지 이 수의 것인지
-    is_doubtful: bool        # 통화가 단위도 쉼표도 없는 수 뒤의 낱말 won 뿐인지. 동사일 수 있다 (in 2026 won more orders)
+    is_year: bool            # 통화 기호도 단위·쉼표·소수점도 없는 1900 ~ 2099 인지. 연도일 수 있다 (in 2025 dollars, USD 2026 outlook)
+    is_doubtful: bool        # 금액인지 확실하지 않은지. is_year 이거나, 단위도 쉼표도 없는 수 뒤의 won 이 동사일 수 있다 (in 2026 won more orders)
 
 
 class _Original(NamedTuple):
@@ -131,30 +168,50 @@ def _parse_number(sign: str, digits: str, word: str, letter: str, after: str) ->
     # 뒤의 표기는 앞에 통화가 없거나, 같거나, $·¥ 가 어느 나라 것인지 알려 줄 때만 쓴다 ($5 billion TWD. "$5 billion won by" 는 아니다)
     has_after = bool(after) and (not sign or after_currency == currency
                                  or (sign in ("$", "¥") and after_currency in ("TWD", _OTHER)))
-    is_doubtful = not sign and (after or "").lower() == "won" and not unit_name and "," not in digits
-    return _Number(value, unit, value * unit, bool(word) and unit_name != "mm", after_currency if has_after else currency, sign,
-                   has_after, is_doubtful)
+    is_plain = not unit_name and "," not in digits
+    is_year = is_plain and "." not in digits and 1900 <= value <= 2099 and not sign.endswith(tuple("$¥₩€£₹"))
+    is_doubtful = is_year or (is_plain and not sign and (after or "").lower() == "won")
+    currency = after_currency if has_after else currency
+    return _Number(value, unit, value * unit, word == "mm" and not currency, currency, sign, has_after, is_year, is_doubtful)
 
 
 def _is_one_notation(first: _Number, left: _Number, right: _Number, link: str) -> bool:
     """
     left 에 이어진 right 가 같은 범위·나열의 수인지 (first 는 그 표기의 첫 수). 통화와 단위를 함께 쓴 것이 확실할 때만 그렇게 본다.
-    통화 표기 없이 빗금 뒤에 온 수는 "~당" 일 수 있고($3/1M tokens), 앞 수가 더 큰 범위는 단위를 함께 쓴 것이 아니다($500 to $1 million).
-    단위가 있는 수 뒤의 to 는 범위가 아니라 "~만큼 올려 ~로" 일 수 있다(raised by $30 million to $875M).
+    통화 표기 없이 빗금 뒤에 온 수는 "~당" 일 수 있고($3/1M tokens), 커지지 않는 두 수는 범위가 아니다($5B-$4B, $500 to $1 million).
+    to 는 "~에서 ~로"(from $1,500 to $800)나 "~만큼 올려 ~로"(raised by $30 million to $875M) 일 수 있으므로, 뒤 수가 앞 수와 단위나 통화를
+    함께 쓸 때만 범위로 본다 ($10 to $12 billion, $1,500 to 2,500).
     """
-    if link == "unsure" or left.unit > right.unit == 1 or (link == "to" and left.unit > 1):
+    if link == "unsure" or left.unit > right.unit == 1 or (link == "to" and left.unit > 1) or right.is_year:
         return False
     if right.sign:
         # 뒤 수의 $ 는 앞 수의 통화를 따른다 (NT$150,000–$250,000)
         if right.currency != first.currency and not (first.sign and first.sign.endswith(right.sign)):
             return False
-        if link == "slash" or left.unit > 1 or right.unit == 1:
+        if link == "slash":
             return True
+        if link == "to" and right.unit == 1:
+            return False
     else:
-        currencies = {first.currency, right.currency} - {""}
-        if link == "slash" or len(currencies) != 1 or (right.unit == 1 and link != "dash"):
+        if link == "slash" or len({first.currency, right.currency} - {""}) != 1:
+            return False
+        if right.unit == 1 and link != "dash" and not (link == "to" and first.sign and not right.is_quantity):
             return False
     return (left.amount if left.unit > 1 else left.value * right.unit) < right.amount
+
+
+def _is_unit_shared(numbers: list) -> bool:
+    """
+    빗금 나열의 단위 없는 수가 뒤 수의 단위를 함께 쓴 것이 확실한지 ($10.2/$10/$8.8/$6.7/$4.5B). 함께 쓸 단위가 없는 나열도 True.
+    단위 없는 수가 1,000 이상이거나($50,000/$1M) 수의 크기가 10배 이상 다르면($20/$200/$2K) 따로 쓴 금액일 수 있다. K 는 $20/$3K 처럼 크기가
+    비슷해도 따로 쓴 것일 수 있어 함께 쓴 것으로 보지 않는다.
+    """
+    bare = [number.value for number in numbers if number.unit == 1]
+    if not bare or len(bare) == len(numbers):
+        return True
+    shared = numbers[len(bare)]         # 단위가 있는 수 뒤에는 단위 없는 수가 이어지지 않는다 (_is_one_notation)
+    values = [*bare, shared.value]
+    return shared.unit >= 10**6 and max(bare) < 1000 and max(values) < min(values) * 10
 
 
 def _values(numbers: list, unit: int = 1) -> list:
@@ -169,58 +226,112 @@ def _values(numbers: list, unit: int = 1) -> list:
     return values[::-1]
 
 
+def _read_word_amounts(text: str, unit_starts: set) -> set:
+    """숫자 없이 낱말로 쓴 수의 값. unit_starts 는 숫자에 붙은 단위의 위치"""
+    values = set()
+    for match in _WORD_AMOUNT_PATTERN.finditer(text):
+        count = match.group("count")
+        if (match.group("per") or match.start("unit") in unit_starts or (match.group("plural") and not count)
+                or _PEOPLE_PATTERN.match(text, match.end())):
+            continue
+        values.add(Fraction(_COUNTS[count.lower()] if count else 1) * _UNITS[match.group("unit").lower()])
+    return values
+
+
 def _read_source(source: str) -> _Source:
     text, positions = tweet_amount_check._normalize(source)
+    text = text.translate(_DOTTED_I)
     originals, loose, unread = [], set(), set()
     rest, rest_start = [], 0                    # 금액으로 읽지 않은 글
-    notations = []                              # 표기마다 [수 목록, 잇는 말, 시작 위치, 끝 위치]
+    notations = []                              # 표기마다 [수 목록, 잇는 말, 수마다 (시작 위치, 끝 위치)]
+    unit_starts = set()                         # 숫자에 붙은 단위 낱말의 위치
+    waiting, waiting_end = [], 0                # 뒤 수의 단위를 함께 쓸 수 있는 앞 수와 그 끝 위치
     for match in _NUMBER_PATTERN.finditer(text):
-        sign, digits, broken, word, letter, unsure, after = match.group(
-            "sign", "number", "broken", "word", "letter", "unsure", "after")
+        sign, digits, broken, word, letter, after = match.group("sign", "number", "broken", "word", "letter", "after")
         number = _parse_number(sign, digits, word, letter, after)
-        start, end = match.start(), match.end() if number.has_after else match.start("end")
+        start, unit_end = match.start(), match.start("end")
+        end = match.end() if number.has_after else unit_end
         if number.currency:
             rest.append(text[rest_start:start])
             rest_start = end
-        if broken is not None:
+        elif _PEOPLE_PATTERN.match(text, unit_end):
+            number = number._replace(is_quantity=True)
+        if word:
+            unit_starts.add(match.start("word"))
+        second = _SECOND_UNIT_PATTERN.match(text, unit_end) if number.unit > 1 else None
+        if second:
+            unit_starts.add(second.start("unit"))
+            loose.add(number.amount * _UNITS[second.group("unit").lower()])
+        if broken is not None or second:
             unread.add(number.currency)
+            waiting = []
             continue
-        if unsure:
-            loose.add(number.value * _UNITS[unsure[0].lower()])
-        link = _LINK_PATTERN.fullmatch(text, notations[-1][3], start) if notations else None
+
+        # 느슨한 값: 수 바로 뒤의 단위를 쓴 값, 이어지는 수의 단위를 함께 쓴 값, 천 단위를 다르게 나눈 값
+        unit = 1 if number.is_quantity else number.unit
+        if number.unit == 1:
+            near = _NEAR_UNIT_PATTERN.match(text, unit_end)
+            if near and (number.sign or not near.group("glued")):
+                unit = _LOOSE_UNITS[near.group(near.lastgroup).lower()]
+                unit_starts.add(near.start(near.lastgroup))
+                fraction = _FRACTIONS.get(source[positions[unit_end]], 0)
+                loose.update((number.value * unit, (number.value + fraction) * unit))
+            thousands = _THOUSANDS_PATTERN.match(text, match.start("number"))
+            if thousands:
+                loose.add(Fraction(re.sub(r"\D", "", thousands.group(0))))
+        if start - waiting_end > _GAP_LIMIT or not _GAP_PATTERN.fullmatch(text, waiting_end, start):
+            waiting = []
+        if unit > 1:
+            loose.update(value * unit for value in waiting)
+            waiting = []
+        elif waiting or number.sign:
+            waiting.append(number.value)
+        waiting_end = end
+
+        link = _LINK_PATTERN.fullmatch(text, notations[-1][2][-1][1], start) if notations else None
         if link:
-            numbers, kind, *_ = notations[-1]
-            if (kind in (None, link.lastgroup) and len(numbers) < _VALUE_LIMIT
-                    and _is_one_notation(numbers[0], numbers[-1], number, link.lastgroup)):
+            kind = link.lastgroup
+            numbers, notation_kind, spans = notations[-1]
+            first, left = numbers[0], numbers[-1]
+            if notation_kind in (None, kind) and len(numbers) < _VALUE_LIMIT and _is_one_notation(first, left, number, kind):
                 numbers.append(number)
-                notations[-1][1], notations[-1][3] = link.lastgroup, end
+                notations[-1][1] = kind
+                spans.append((start, end))
                 continue
             # 이어졌지만 한 표기인지 확실하지 않은 수는 서로의 단위를 함께 쓴 값도 느슨한 값으로 둔다 (between $1 and $10 billion)
-            if numbers[-1].unit == 1 < number.unit:
-                loose.update(_values(numbers, number.unit))
-            elif (link.lastgroup == "to" and numbers[-1].unit > 1 and not numbers[0].currency
-                    and number.currency not in ("", _OTHER)):
-                loose.add(numbers[-1].amount)       # 뒤 수의 통화로 쓴 것일 수 있다 (10B to 100B dollars)
-            if not number.currency or number.unit == 1 < numbers[-1].unit:
-                loose.update(_values([number], numbers[-1].unit))
-        notations.append([[number], None, start, end])
+            if left.unit == 1 < unit:
+                loose.update(_values(numbers, unit))
+            elif number.unit == 1 < left.unit:
+                loose.add(number.value * left.unit)
+            if kind == "slash" and not number.sign and number.value:
+                loose.add(left.value / number.value * number.unit)      # 분수일 수 있다 ($1/2 billion)
+            # from NT$150,000 to $250,000 의 $ 는 앞의 통화를 이어 쓴 것인지 알 수 없다
+            if kind != "unsure" and number.currency != first.currency and number.sign and first.sign.endswith(number.sign):
+                number = number._replace(currency=_OTHER)
+        notations.append([[number], None, [(start, end)]])
+    loose.update(_read_word_amounts(text, unit_starts))
 
     has_yuan = bool(_YUAN_PATTERN.search(text))
-    for numbers, kind, start, end in notations:
+    for numbers, kind, spans in notations:
         currency = numbers[0].currency or numbers[-1].currency
-        if currency in ("", _OTHER):
-            # 통화 없이 쓴 금액 (22.6 billion). 글자 단위(22K)는 금액으로 보지 않는다
-            loose.update(number.amount for number in numbers if not currency and number.is_worded)
+        if not currency and numbers[0].is_quantity:
             continue
         values = _values(numbers)
-        # 엔인지 위안인지 알 수 없는 ¥ 와 통화인지 동사인지 알 수 없는 won
-        if (has_yuan and numbers[0].sign == "¥") or all(number.is_doubtful for number in numbers if number.currency):
-            loose.update(values)
-            continue
         if numbers[-1].unit > 1:
             loose.update(number.value for number in numbers if number.unit == 1)
-        originals.append(_Original(source[positions[start]:positions[end - 1] + 1], currency, tuple(values),
-                                   "/" if kind == "slash" else "~"))
+        # 통화가 없거나 대상이 아닌 수, 엔인지 위안인지 알 수 없는 ¥, 연도나 동사일 수 있는 표기.
+        # 단위를 함께 쓴 USD 2000-2050 million 은 금액이다
+        if (currency in ("", _OTHER) or (has_yuan and numbers[0].sign == "¥")
+                or (numbers[-1].unit == 1 and all(number.is_doubtful for number in numbers if number.currency))):
+            loose.update(values)
+            continue
+        if kind == "slash" and not _is_unit_shared(numbers):
+            loose.update(values)
+            parts = [([number.amount], [span]) for number, span in zip(numbers, spans)]
+        else:
+            parts = [(values, spans)]
+        originals += [_Original(source[positions[spans[0][0]]:positions[spans[-1][1] - 1] + 1], currency, tuple(values),
+                                "/" if kind == "slash" else "~") for values, spans in parts]
 
     rest = " ".join([*rest, text[rest_start:]])
     unread.update(match.lastgroup for match in _UNREAD_PATTERN.finditer(rest))
