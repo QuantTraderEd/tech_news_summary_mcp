@@ -48,6 +48,7 @@ logger.addHandler(stream_log)
 DEFAULT_WORK_DIR = os.path.join(pjt_home_path, "data", "tweet_long_post_log_monitor")
 DEFAULT_SERVICE = "tech-news-summarize"
 DEFAULT_DAYS = 30
+MAX_DAYS = 3650                                     # 한 번에 볼 수 있는 최대 일수 (잘못 친 값을 거르는 상한)
 DEFAULT_LIMIT_PER_DAY = 100000
 DEFAULT_TIMEOUT_SECONDS = 300
 CALL_INTERVAL_SECONDS = 1
@@ -192,6 +193,40 @@ def write_cache(path: str, cache: dict) -> None:
         raise
 
 
+def _parse_timestamp(value) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def _line_key(line: dict):
+    """같은 로그 줄인지 가리는 값. insert_id 가 없으면 시각·인스턴스·내용으로 본다"""
+    insert_id = line.get("insert_id")
+    if isinstance(insert_id, str) and insert_id:
+        return insert_id
+    return "content", repr((line.get("timestamp"), line.get("instance"), line.get("text")))
+
+
+def merge_lines(old: list, new: list) -> list:
+    """
+    받아 둔 줄과 새로 받은 줄의 합집합을 시각순으로 돌려줍니다. 받아 둔 줄은 어떤 경우에도 줄지 않습니다
+    (보존 기간이 지난 일자를 다시 받으면 앞부분이 빠진 채로 온다).
+    시각이 같은 줄은 원래 순서를 지키고, 시각을 읽을 수 없는 줄은 끝에 둡니다.
+    """
+    merged = {}
+    for line in [*old, *new]:
+        merged.setdefault(_line_key(line), line)
+
+    def sort_key(line):
+        when = _parse_timestamp(line.get("timestamp"))
+        return (1, 0.0) if when is None else (0, when)
+    return sorted(merged.values(), key=sort_key)
+
+
 @dataclass(frozen=True)
 class DayPlan:
     day: dt.date
@@ -287,12 +322,25 @@ def read_day_logs(command: list, timeout: float, run_command) -> list:
     return [slim_entry(entry) for entry in entries]
 
 
-def _check_service(caches: dict, service: str) -> None:
-    """캐시가 다른 서비스의 것이면 멈춥니다 (섞어서 세거나 덮어쓰지 않게)."""
-    others = sorted(format_ymd(day) for day, cache in caches.items() if cache.get("service", service) != service)
+def _load_caches(days: list, work_dir: str, service: str) -> dict:
+    """
+    기간의 일자별 캐시를 읽습니다. 다른 서비스의 0줄 캐시(--service 를 잘못 준 흔적)는 없는 것으로 봅니다.
+    :return: 일자(date) -> 캐시
+    :raise CacheMismatchError: 줄이 있는 캐시가 다른 서비스의 것일 때 (섞어서 세거나 합치지 않게 멈춘다)
+    """
+    caches, others = {}, []
+    for day in days:
+        cache = load_cache(cache_path(work_dir, day))
+        if cache is None:
+            continue
+        if cache.get("service", service) == service:
+            caches[day] = cache
+        elif cache["lines"]:
+            others.append(format_ymd(day))
     if others:
         raise CacheMismatchError(f"작업 폴더의 캐시가 다른 서비스의 로그입니다 (일자 {', '.join(others)}). "
                                  f"서비스마다 --work-dir 를 따로 지정하세요.")
+    return caches
 
 
 def _warn_changed_markers(days: list, caches: dict) -> None:
@@ -304,21 +352,27 @@ def _warn_changed_markers(days: list, caches: dict) -> None:
 
 
 def _fetch_day(day: dt.date, old_cache: dict | None, gcloud: str, args, run_command, now: dt.datetime) -> dict:
-    """하루치를 받아 캐시에 쓰고, 이번 리포트에 쓸 캐시를 돌려줍니다 (새로 받은 줄이 적으면 기존 캐시)."""
+    """하루치를 받아 기존 캐시의 줄과 합쳐 저장하고, 그 캐시를 돌려줍니다."""
     ymd = format_ymd(day)
     command = build_command(gcloud, args.service, day, args.limit_per_day, args.project)
-    lines = read_day_logs(command, args.timeout, run_command)
-    truncated = len(lines) >= args.limit_per_day
+    received = read_day_logs(command, args.timeout, run_command)
+    old_lines = old_cache["lines"] if old_cache else []
+    lines = merge_lines(old_lines, received)
+
+    truncated = len(received) >= args.limit_per_day
     if truncated:
         logger.warning(f"[{ymd}] 받은 줄 수가 상한({args.limit_per_day})에 닿아 잘렸을 수 있습니다. 미완료로 저장합니다. "
                        f"--limit-per-day 를 늘려 다시 실행하세요.")
     if not lines:
-        logger.warning(f"[{ymd}] 받은 줄이 없습니다. 배치가 돌았던 일자라면 gcloud 의 프로젝트 설정과 --service 를 확인하고 "
-                       f"--refetch 로 다시 받으세요.")
+        logger.warning(f"[{ymd}] 받은 줄이 없습니다. 미완료로 저장하고 보존 기간 안이면 다음 실행 때 다시 받습니다. 배치가 돌았던 "
+                       f"일자인데 0줄이 이어지면 gcloud 의 프로젝트 설정과 --service 를 확인하세요.")
     if day_start(day) < now - dt.timedelta(days=LOG_RETENTION_DAYS):
         logger.warning(f"[{ymd}] 일자의 앞부분이 로그 보존 기간({LOG_RETENTION_DAYS}일)을 지나 빠졌을 수 있습니다.")
-    if old_cache is not None and len(lines) < len(old_cache["lines"]):
-        logger.warning(f"[{ymd}] 새로 받은 줄({len(lines)})이 기존 캐시({len(old_cache['lines'])})보다 적어 덮어쓰지 않습니다.")
+    if len(received) < len(old_lines):
+        logger.warning(f"[{ymd}] 새로 받은 줄({len(received)})이 기존 캐시({len(old_lines)})보다 적습니다. 기존 줄을 그대로 두고 "
+                       f"합칩니다. 로그 보존 기간이 지났거나 프로젝트 설정이 다를 수 있습니다.")
+    if old_lines and not received:
+        # 합칠 것이 없다. gcloud 설정이 틀려 0줄이 온 것일 수 있으므로 미완료였던 일자를 완료로 바꾸지 않는다
         return old_cache
 
     cache = {
@@ -327,11 +381,12 @@ def _fetch_day(day: dt.date, old_cache: dict | None, gcloud: str, args, run_comm
         "service": args.service,
         "markers": list(LOG_MARKERS),
         "fetched_at": now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "complete": is_day_complete(day, now) and not truncated,
+        "complete": is_day_complete(day, now) and not truncated and bool(lines),
         "lines": lines,
     }
     write_cache(cache_path(args.work_dir, day), cache)
-    logger.info(f"[{ymd}] {len(lines)}줄 저장{'' if cache['complete'] else ' (미완료: 다음 실행 때 다시 받음)'}")
+    logger.info(f"[{ymd}] {len(received)}줄 받음, {len(lines)}줄 저장"
+                f"{'' if cache['complete'] else ' (미완료: 다음 실행 때 다시 받음)'}")
     return cache
 
 
@@ -340,14 +395,9 @@ def collect_days(days: list, args, run_command, now_fn, sleep) -> dict:
     기간의 일자별 캐시를 준비합니다 (필요한 일자만 받음).
     :return: 일자(date) -> 캐시. 자료가 없는 일자는 들어 있지 않음
     :raise GcloudError: 로그를 받지 못했을 때 (그때까지 받은 일자의 캐시는 남는다)
+    :raise CacheMismatchError: 작업 폴더에 다른 서비스의 로그가 있을 때
     """
-    caches = {}
-    for day in days:
-        cache = load_cache(cache_path(args.work_dir, day))
-        if cache is not None:
-            caches[day] = cache
-    _check_service(caches, args.service)
-
+    caches = _load_caches(days, args.work_dir, args.service)
     plans = plan_days(days, caches, now_fn(), refetch=args.refetch, offline=args.offline)
     targets = [plan.day for plan in plans if plan.action == ACTION_FETCH]
     logger.info(f"일자 {len(days)}개: 받기 {len(targets)}, 캐시 {sum(plan.action == ACTION_CACHE for plan in plans)}, "
@@ -416,16 +466,6 @@ class Attempt:
         return self.wait is not None
 
 
-def _parse_timestamp(value) -> dt.datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = dt.datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
-
-
 def parse_events(rows: list) -> tuple:
     """
     로그 줄을 종류별 사건으로 바꿔 시각순으로 돌려줍니다 (insert_id 가 같은 줄은 하나만).
@@ -433,19 +473,21 @@ def parse_events(rows: list) -> tuple:
     """
     events, seen, skipped = [], set(), 0
     for row in rows:
-        insert_id = row.get("insert_id")
+        insert_id, instance, text = row.get("insert_id"), row.get("instance") or "", row.get("text")
+        if not isinstance(text, str) or not isinstance(instance, str) or isinstance(insert_id, (list, dict)):
+            skipped += 1    # 손으로 고친 캐시처럼 도구가 만들지 않는 모양의 줄
+            continue
         if insert_id:
             if insert_id in seen:
                 continue
             seen.add(insert_id)
         when = _parse_timestamp(row.get("timestamp"))
-        text = row.get("text") or ""
         rule = next(((kind, pattern) for kind, marker, pattern in LINE_RULES if marker in text), None)
         match = rule[1].search(text) if rule else None
         if when is None or match is None:
             skipped += 1
             continue
-        events.append(Event(when, row.get("instance") or "", row.get("revision"), rule[0], match.groups()))
+        events.append(Event(when, instance, row.get("revision"), rule[0], match.groups()))
     # 시각이 같은 줄은 받은 순서를 지킨다. 표기 자릿수가 섞여 있어 문자열로는 정렬할 수 없다
     events.sort(key=lambda event: event.when)
     return events, skipped
@@ -596,7 +638,7 @@ def _trend(regular: list, attempts: list, events: list) -> dict:
     has_before = first < recent_from
     return {
         "by_date": rows,
-        "recent": {"from": recent_from.isoformat(), "to": last.isoformat(),
+        "recent": {"from": max(first, recent_from).isoformat(), "to": last.isoformat(),
                    **_tally(a for day, items in by_date.items() if day >= recent_from for a in items)},
         "before": {"from": first.isoformat() if has_before else None,
                    "to": (recent_from - dt.timedelta(days=1)).isoformat() if has_before else None,
@@ -841,7 +883,7 @@ def _text_summary(report: dict) -> list:
     lines = ["[1] 요약"]
     if period:
         lines.append(f"  요청 기간(UTC 일자): {period['since']} ~ {period['until']} ({period['days']}일), 자료 있음 {period['days_with_data']}일")
-        for key, label in (("days_without_data", "자료 없음"), ("days_incomplete", "미완료(다음 실행 때 다시 받음)"),
+        for key, label in (("days_without_data", "자료 없음"), ("days_incomplete", "미완료(보존 기간 안이면 다음 실행 때 다시 받음)"),
                            ("days_with_no_lines", "받았지만 0줄")):
             if period[key]:
                 lines.append(f"  {label}: {len(period[key])}일 ({', '.join(period[key])})")
@@ -972,7 +1014,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--until", type=_parse_ymd, default=None, help="끝 일자 YYYYMMDD (UTC, 포함). --since 와 함께 지정")
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument("--refetch", action="store_true",
-                              help="캐시가 있어도 다시 받기 (새로 받은 줄이 더 적으면 기존 캐시를 지킴)")
+                              help="캐시가 있어도 다시 받아 기존 줄과 합치기")
     source_group.add_argument("--offline", action="store_true", help="gcloud 를 부르지 않고 받아 둔 캐시만으로 리포트")
     parser.add_argument("--format", choices=(FORMAT_TEXT, FORMAT_JSON), default=FORMAT_TEXT, help="표준 출력 형식 (기본: text)")
     parser.add_argument("--work-dir", default=DEFAULT_WORK_DIR, help=f"캐시를 둘 작업 폴더 (기본: {DEFAULT_WORK_DIR})")
@@ -992,6 +1034,8 @@ def resolve_days(parser: argparse.ArgumentParser, args, now: dt.datetime) -> lis
         count = DEFAULT_DAYS if args.days is None else args.days
         if count < 1:
             parser.error("--days 는 1 이상의 정수여야 합니다.")
+        if count > MAX_DAYS:
+            parser.error(f"--days 는 {MAX_DAYS} 이하여야 합니다.")
         since, until = today - dt.timedelta(days=count - 1), today
     else:
         if args.days is not None:
@@ -1001,6 +1045,8 @@ def resolve_days(parser: argparse.ArgumentParser, args, now: dt.datetime) -> lis
         since, until = args.since, args.until
         if since > until:
             parser.error("--since 가 --until 보다 뒤입니다.")
+        if (until - since).days >= MAX_DAYS:
+            parser.error(f"--since ~ --until 기간은 {MAX_DAYS}일 이하여야 합니다.")
         if until > today:
             parser.error(f"--until 이 오늘(UTC {format_ymd(today)})보다 뒤입니다. 일자는 UTC 기준입니다.")
     return [since + dt.timedelta(days=offset) for offset in range((until - since).days + 1)]

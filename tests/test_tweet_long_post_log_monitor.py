@@ -190,6 +190,11 @@ def read_bytes(path) -> bytes:
         return f.read()
 
 
+def by_time(rows) -> list:
+    """캐시에 저장되는 순서 (시각순, 같은 시각은 원래 순서)"""
+    return sorted(rows, key=lambda row: dt.datetime.fromisoformat(row["timestamp"]))
+
+
 def run_main(work_dir, *args, gcloud=None, now=NOW, sleeps=None):
     return mon.main([*args, "--work-dir", str(work_dir)], run_command=gcloud, now_fn=lambda: now,
                     sleep=(sleeps.append if sleeps is not None else lambda seconds: None))
@@ -457,6 +462,7 @@ def test_trend_by_kst_date_and_recent_seven_days():
     trend = mon.analyze(logs.rows)["trend"]
     assert [(row["date"], row["batches"], *counts(row)) for row in trend["by_date"]] == [
         ("2026-12-13", 2, 5, 1, 20.0), ("2026-12-14", 1, 2, 1, 50.0), ("2026-12-20", 1, 2, 1, 50.0)]
+    # 첫 로그(12-13)가 최근 7일보다 앞이므로 날짜를 맞추지 않는다
     assert (trend["recent"]["from"], trend["recent"]["to"], *counts(trend["recent"])) == ("2026-12-14", "2026-12-20", 4, 2, 50.0)
     assert (trend["before"]["from"], trend["before"]["to"], *counts(trend["before"])) == ("2026-12-13", "2026-12-13", 5, 1, 20.0)
 
@@ -748,7 +754,7 @@ def test_fetch_caches_each_day_and_reuses_complete_ones(tmp_path, capsys):
 
     again = FakeGcloud(logs.rows)
     assert run_main(tmp_path, "--since", "20261210", "--until", "20261212", gcloud=again) == 0
-    assert again.days == ["20261212"]                            # 오늘(미완료)만 다시 받는다
+    assert again.days == ["20261211", "20261212"]                # 0줄로 받은 일자와 오늘(미완료)만 다시 받는다
 
 
 def test_cache_contents_have_no_project_id(tmp_path):
@@ -762,7 +768,7 @@ def test_cache_contents_have_no_project_id(tmp_path):
     cache = json.loads(text)
     assert cache["fetched_at"] == "2026-12-12T03:00:00Z"
     assert cache["complete"] is True
-    assert cache["lines"] == logs.rows
+    assert cache["lines"] == by_time(logs.rows)
     assert set(cache["lines"][0]) == {"timestamp", "text", "instance", "revision", "insert_id"}
     leftovers = [name for name in os.listdir(tmp_path / "logs") if not name.endswith(".json.gz")]
     assert leftovers == []
@@ -807,28 +813,28 @@ def test_expired_days_are_not_requested(tmp_path):
     assert gcloud.commands == []
 
 
-def test_refetch_replaces_cache_with_more_lines(tmp_path):
+def test_refetch_adds_the_missing_lines(tmp_path):
     logs = two_instance_logs()
     path = write_cache(tmp_path, "20261210", logs.rows[:3])
     gcloud = FakeGcloud(logs.rows)
     assert run_main(tmp_path, "--since", "20261210", "--until", "20261210", "--refetch", gcloud=gcloud) == 0
     assert gcloud.days == ["20261210"]
-    assert len(mon.load_cache(path)["lines"]) == len(logs.rows)
+    assert mon.load_cache(path)["lines"] == by_time(logs.rows)
 
 
 @pytest.mark.parametrize("args, complete", [(["--refetch"], True), ([], False)])
-def test_fewer_lines_never_replace_the_cache(tmp_path, capsys, caplog, args, complete):
-    """--refetch 뿐 아니라 미완료 캐시를 다시 받을 때도 줄이 줄면 덮지 않는다"""
+def test_fewer_lines_are_merged_into_the_cache_with_a_warning(tmp_path, capsys, caplog, args, complete):
+    """--refetch 든 미완료 캐시를 다시 받을 때든, 새로 받은 줄이 적어도 받아 둔 줄은 줄지 않는다"""
     logs = two_instance_logs()
     path = write_cache(tmp_path, "20261210", logs.rows, complete=complete)
-    before = read_bytes(path)
     with caplog.at_level(logging.WARNING):
         code = run_main(tmp_path, "--since", "20261210", "--until", "20261210", "--format", "json", *args,
                         gcloud=FakeGcloud(logs.rows[:5]))
     assert code == 0
-    assert read_bytes(path) == before
-    assert "덮어쓰지 않" in caplog.text
-    assert json.loads(capsys.readouterr().out)["summary"]["attempts"] == 5   # 기존 캐시로 리포트한다
+    cache = mon.load_cache(path)
+    assert (cache["lines"], cache["complete"]) == (by_time(logs.rows), True)
+    assert "기존 줄을 그대로 두고" in caplog.text and "덮어쓰지 않" not in caplog.text
+    assert json.loads(capsys.readouterr().out)["summary"]["attempts"] == 5   # 합친 줄로 리포트한다
 
 
 def test_reaching_the_limit_marks_the_day_incomplete(tmp_path, caplog):
@@ -926,9 +932,10 @@ def test_cache_with_other_markers_is_warned(tmp_path, caplog):
 
 
 def test_day_without_any_line_is_warned(tmp_path, caplog):
-    """프로젝트·서비스 설정이 틀리면 gcloud 는 오류 없이 0줄을 돌려준다"""
+    """프로젝트·서비스 설정이 틀리면 gcloud 는 오류 없이 0줄을 돌려준다. 완료로 치지 않으므로 --refetch 는 필요 없다"""
     assert run_main(tmp_path, "--since", "20261210", "--until", "20261210", gcloud=FakeGcloud()) == 0
-    assert "받은 줄이 없습니다" in caplog.text and "--refetch" in caplog.text
+    assert "받은 줄이 없습니다" in caplog.text and "다음 실행 때 다시 받습니다" in caplog.text
+    assert "--service" in caplog.text and "--refetch" not in caplog.text
 
 
 # ============================================================
@@ -1045,13 +1052,13 @@ def test_wrapper_is_executable():
 ONE_DAY = ["--since", "20261210", "--until", "20261210"]
 
 
-def test_same_line_count_replaces_an_incomplete_cache_and_completes_it(tmp_path):
-    """줄 수가 같으면 덮어써야 한다. 그러지 않으면 낮에 받은 미완료 일자가 완료가 되지 못한다"""
+def test_same_lines_again_complete_an_incomplete_cache_without_duplicates(tmp_path):
+    """새 줄이 없어도 캐시를 다시 써야 한다. 그러지 않으면 낮에 받은 미완료 일자가 완료가 되지 못한다"""
     logs = two_instance_logs()
     path = write_cache(tmp_path, "20261210", logs.rows, complete=False, fetched_at="2026-12-10T23:00:00Z")
     assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud(logs.rows)) == 0
     cache = mon.load_cache(path)
-    assert (cache["complete"], cache["fetched_at"], len(cache["lines"])) == (True, "2026-12-12T03:00:00Z", len(logs.rows))
+    assert (cache["complete"], cache["fetched_at"], cache["lines"]) == (True, "2026-12-12T03:00:00Z", by_time(logs.rows))
 
 
 @pytest.mark.parametrize("mode", ["offline", "all_complete"])
@@ -1269,3 +1276,176 @@ def test_wrapper_help_does_not_create_a_work_dir(tmp_path):
     done = run_wrapper("--help", "--work-dir", str(tmp_path / "work"))
     assert done.returncode == 0 and "--offline" in done.stdout
     assert not (tmp_path / "work").exists()
+
+
+# ============================================================
+# 캐시 합치기, 0줄 일자, 다른 서비스의 캐시
+# ============================================================
+
+def hourly_logs(ymd_text, hours) -> list:
+    """시각마다 한 줄씩 (insert_id 는 시각으로 정해 여러 번 만들어도 같다)"""
+    rows = []
+    for hour in hours:
+        row = Logs().done(at(f"{ymd_text} {hour:02d}:00:00"), "tweet", 300.0).rows[0]
+        rows.append(dict(row, insert_id=f"h{hour:02d}"))
+    return rows
+
+
+def test_refetching_a_partly_expired_day_keeps_the_lines_received_earlier(tmp_path):
+    """11-10 06시에 01~03시 3줄을 받아 둔 일자를 12-10 08시에 다시 받으면 앞부분이 사라져 13~20시 8줄만 온다"""
+    early, late = hourly_logs("2026-11-10", range(1, 4)), hourly_logs("2026-11-10", range(13, 21))
+    day_args = ["--since", "20261110", "--until", "20261110"]
+    assert run_main(tmp_path, *day_args, gcloud=FakeGcloud(early), now=at("2026-11-10 06:00:00")) == 0
+    path = mon.cache_path(str(tmp_path), day("20261110"))
+    assert (len(mon.load_cache(path)["lines"]), mon.load_cache(path)["complete"]) == (3, False)
+
+    assert run_main(tmp_path, *day_args, gcloud=FakeGcloud(late), now=at("2026-12-10 08:00:00")) == 0
+    cache = mon.load_cache(path)
+    assert [line["insert_id"] for line in cache["lines"]] == [f"h{hour:02d}" for hour in (1, 2, 3, *range(13, 21))]
+    assert cache["complete"] is True
+
+
+def test_merge_lines_sorts_by_parsed_time_and_keeps_order_of_equal_times():
+    def line(timestamp, insert_id):
+        return {"timestamp": timestamp, "text": "x", "instance": "i1", "revision": None, "insert_id": insert_id}
+    old = [line("2026-12-10T01:00:00.867243Z", "c"), line("2026-12-10T02:00:00Z", "d")]
+    new = [line("2026-12-10T01:00:00.867Z", "b"), line("2026-12-10T02:00:00Z", "e"), line("2026-12-10T00:00:00Z", "a")]
+    assert [item["insert_id"] for item in mon.merge_lines(old, new)] == ["a", "b", "c", "d", "e"]
+
+
+def test_merge_lines_removes_duplicates():
+    def line(insert_id, text="x", instance="i1", timestamp="2026-12-10T01:00:00Z"):
+        return {"timestamp": timestamp, "text": text, "instance": instance, "revision": None, "insert_id": insert_id}
+    same_id = [line("a"), line("b")]                              # 내용이 같아도 insert_id 가 다르면 다른 줄
+    assert mon.merge_lines(same_id, [line("b"), line("a")]) == same_id
+    without_id = [line(None), line(None, text="y"), line(None, instance="i2"), line("")]
+    more = [line(None), line(None, timestamp="2026-12-10T01:00:01Z")]
+    assert mon.merge_lines(without_id, more) == [*without_id[:3], more[1]]
+
+
+def test_merge_lines_keeps_strange_lines_at_the_end():
+    """손으로 고친 캐시: 시각을 읽을 수 없거나 insert_id 가 목록이어도 줄을 버리거나 멈추지 않는다"""
+    strange = [{"timestamp": None, "text": 5, "instance": ["x"], "insert_id": ["a"]}, {}]
+    good = hourly_logs("2026-12-10", [1])
+    assert mon.merge_lines(strange, good + good) == good + strange
+
+
+def test_zero_line_day_is_incomplete_and_fetched_again(tmp_path):
+    logs = two_instance_logs()
+    assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud()) == 0
+    path = mon.cache_path(str(tmp_path), day("20261210"))
+    assert (mon.load_cache(path)["lines"], mon.load_cache(path)["complete"]) == ([], False)
+    again = FakeGcloud(logs.rows)                                # gcloud 설정을 고친 뒤 옵션 없이 다시 실행
+    assert run_main(tmp_path, *ONE_DAY, gcloud=again) == 0
+    assert again.days == ["20261210"]
+    assert (len(mon.load_cache(path)["lines"]), mon.load_cache(path)["complete"]) == (len(logs.rows), True)
+
+
+def test_zero_new_lines_do_not_complete_a_half_received_day(tmp_path, caplog):
+    """낮에 일부만 받아 둔 일자를 설정이 틀린 채 다시 받아 0줄이 온 경우. 완료로 치면 나머지 줄을 다시 받지 않게 된다"""
+    logs = two_instance_logs()
+    path = write_cache(tmp_path, "20261210", by_time(logs.rows)[:4], complete=False, fetched_at="2026-12-10T22:41:00Z")
+    before = read_bytes(path)
+    assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud()) == 0
+    assert read_bytes(path) == before                            # 받은 시각도 그대로 (이번에 받은 것이 없다)
+    assert "기존 줄을 그대로 두고" in caplog.text
+    assert run_main(tmp_path, *ONE_DAY, gcloud=FakeGcloud(logs.rows)) == 0
+    assert (mon.load_cache(path)["lines"], mon.load_cache(path)["complete"]) == (by_time(logs.rows), True)
+
+
+def test_zero_new_lines_keep_a_complete_day_complete(tmp_path):
+    logs = two_instance_logs()
+    path = write_cache(tmp_path, "20261210", by_time(logs.rows), complete=True)
+    before = read_bytes(path)
+    assert run_main(tmp_path, *ONE_DAY, "--refetch", gcloud=FakeGcloud()) == 0
+    assert read_bytes(path) == before
+
+
+def test_expired_zero_line_cache_is_not_requested_and_is_reported(tmp_path, capsys):
+    write_cache(tmp_path, "20261101", [], complete=False, service=SERVICE)
+    gcloud = FakeGcloud()
+    args = ["--since", "20261101", "--until", "20261101"]
+    assert run_main(tmp_path, *args, gcloud=gcloud) == 0
+    assert gcloud.commands == []
+    assert "받았지만 0줄: 1일 (20261101)" in capsys.readouterr().out
+    assert run_main(tmp_path, *args, "--format", "json", gcloud=gcloud) == 0
+    period = json.loads(capsys.readouterr().out)["period"]
+    assert (period["days_with_data"], period["days_with_no_lines"], period["days_without_data"]) == (1, ["20261101"], [])
+
+
+def test_zero_line_cache_of_another_service_does_not_block(tmp_path):
+    """--service 오타로 한 번 돌려 0줄 캐시가 남은 뒤 올바른 서비스로 다시 실행"""
+    logs = two_instance_logs()
+    assert run_main(tmp_path, *ONE_DAY, "--service", "tech-news-sumarize", gcloud=FakeGcloud()) == 0
+    path = mon.cache_path(str(tmp_path), day("20261210"))
+    assert mon.load_cache(path)["service"] == "tech-news-sumarize"
+    gcloud = FakeGcloud(logs.rows)
+    assert run_main(tmp_path, *ONE_DAY, gcloud=gcloud) == 0
+    assert gcloud.days == ["20261210"]
+    cache = mon.load_cache(path)
+    assert (cache["service"], cache["lines"], cache["complete"]) == (SERVICE, by_time(logs.rows), True)
+
+
+def test_zero_line_cache_of_another_service_counts_as_no_data_offline(tmp_path, capsys):
+    path = write_cache(tmp_path, "20261210", [], complete=True, service="other")
+    before = read_bytes(path)
+    assert run_main(tmp_path, *ONE_DAY, "--offline", "--format", "json") == 0
+    assert json.loads(capsys.readouterr().out)["period"]["days_without_data"] == ["20261210"]
+    assert read_bytes(path) == before
+
+
+def test_cache_with_lines_of_another_service_stops_before_fetching(tmp_path, caplog):
+    """줄이 있는 캐시가 하나라도 다른 서비스의 것이면 아무 일자도 받지 않고 멈춘다 (0줄 캐시는 사유에 넣지 않음)"""
+    path = write_cache(tmp_path, "20261210", two_instance_logs().rows, service="other")
+    write_cache(tmp_path, "20261211", [], service="other")
+    before, gcloud = read_bytes(path), FakeGcloud()
+    assert run_main(tmp_path, "--since", "20261209", "--until", "20261211", "--refetch", gcloud=gcloud) == 1
+    assert gcloud.commands == [] and read_bytes(path) == before
+    assert "20261210" in caplog.text and "20261211" not in caplog.text
+
+
+# ============================================================
+# 최근 7일 표시, 인자·입력 견고함
+# ============================================================
+
+@pytest.mark.parametrize("first, expected_from", [
+    ("2026-12-17 22:40:00", "2026-12-18"),                       # 받은 로그가 3일치
+    ("2026-12-13 22:40:00", "2026-12-14"),                       # 정확히 7일치
+    ("2026-12-12 22:40:00", "2026-12-14"),                       # 8일치: 7일로 자른다
+])
+def test_recent_period_starts_no_earlier_than_the_first_log(first, expected_from):
+    logs = Logs()
+    for index, start in enumerate((first, "2026-12-19 22:40:00")):
+        logs.batch(at(start), "tweet", [("a", 5, [(10, url("a", index), None)])], instance=f"i{index}")
+    trend = mon.analyze(logs.rows)["trend"]
+    assert (trend["recent"]["from"], trend["recent"]["to"]) == (expected_from, "2026-12-20")
+    assert trend["recent"]["attempts"] + trend["before"]["attempts"] == 2
+    assert f"최근 7일({expected_from[5:]} ~ 12-20)" in mon.format_text(mon.analyze(logs.rows))
+
+
+@pytest.mark.parametrize("args", [
+    ["--days", "3651"], ["--days", "1000000"], ["--days", "9" * 30], ["--since", "00010101", "--until", "20261210"]])
+def test_too_long_period_exits_2(tmp_path, capsys, args):
+    with pytest.raises(SystemExit) as raised:
+        run_main(tmp_path, *args)
+    assert raised.value.code == 2
+    assert "3650" in capsys.readouterr().err
+
+
+def test_longest_period_is_accepted(tmp_path, capsys):
+    assert run_main(tmp_path, "--days", "3650", "--offline", "--format", "json") == 0
+    assert json.loads(capsys.readouterr().out)["period"]["days"] == 3650
+
+
+@pytest.mark.parametrize("change", [
+    {"text": 5}, {"text": ["긴 글을 발견했습니다"]}, {"text": {"a": 1}}, {"insert_id": ["x"]}, {"insert_id": {"a": 1}},
+    {"instance": ["i1"]}, {"instance": {"a": 1}}])
+def test_strange_cache_lines_are_skipped_and_counted(tmp_path, capsys, change):
+    logs = two_instance_logs()
+    expected = mon.analyze(logs.rows)
+    strange = {**logs.rows[3], "insert_id": "strange", **change}
+    write_cache(tmp_path, "20261210", [strange, *logs.rows])
+    assert run_main(tmp_path, *ONE_DAY, "--offline", "--format", "json") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"] == {**expected["summary"], "skipped_lines": 1}
+    assert report["timeouts"] == expected["timeouts"]

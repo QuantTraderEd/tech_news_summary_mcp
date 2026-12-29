@@ -11,13 +11,14 @@
 #
 # 주요 옵션:
 #   --days <N> | --since <YYYYMMDD> --until <YYYYMMDD>  : 대상 기간 (UTC 일자, 기본: --days 30)
-#   --refetch | --offline                               : 캐시가 있어도 다시 받기 | gcloud 를 부르지 않고 캐시만 사용
+#   --refetch | --offline                               : 캐시가 있어도 다시 받아 합치기 | gcloud 를 부르지 않고 캐시만 사용
 #   --format text|json                                  : 표준 출력 형식 (기본: text, 진행 로그는 stderr 로 분리)
-#   --work-dir <폴더>                                   : 작업 폴더 (기본: data/tweet_long_post_log_monitor)
+#   --work-dir <폴더>                                   : 작업 폴더 (기본: data/tweet_long_post_log_monitor, 상대 경로는 프로젝트 루트 기준)
 #   --service <이름> / --project <ID>                   : Cloud Run 서비스 / GCP 프로젝트 (기본: gcloud 설정값)
 #   --limit-per-day <N> / --timeout <초>                : 하루 최대 줄 수(기본 100000) / gcloud 호출 시간 제한(기본 300초)
 #
 # 표준 출력(리포트)은 {작업 폴더}/reports/{UTC 시각}_report.txt 에도 남습니다 (실패하면 남기지 않음).
+# 종료 코드: 정상 0, 로그를 받지 못함·다른 서비스의 캐시·이미 실행 중(같은 작업 폴더) 1, 인자 오류 2
 
 PJT_HOME="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PJT_HOME" || exit 1
