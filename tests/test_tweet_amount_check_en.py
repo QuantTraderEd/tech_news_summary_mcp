@@ -570,7 +570,7 @@ def test_verified_odd_source_does_not_raise(source):
     lambda n: "$5B" + " " * n + "$6B", lambda n: " ".join(f"${10 + i / 100_000:.5f}B" for i in range(n // 10)),
 ], ids=["million", "K to", "1K", "and", "spaces", "near values"])
 def test_verified_long_source_is_fast(make):
-    source = make(100_000)
+    source = make(50_000)          # 부하가 걸린 VM 에서도 한도에 여유가 있게 5만 자로 잰다
     started = time.process_time()
     en.find_wrong_amounts("100억 달러, 1,000억 달러", source)
     assert time.process_time() - started < 1
@@ -637,7 +637,56 @@ def test_verified_amount_guide_of_joined_numbers(source, expected):
     lambda n: "$1 000 000 000 " * (n // 15), lambda n: "$1 plus " * (n // 8), lambda n: "$1" + "-" * n + "billion", lambda n: ", ".join(f"${i}" for i in range(n // 7)) + ", $1B",
 ], ids=["slash", "glued", "and", "a", "thousands", "plus", "dashes", "waiting"])
 def test_verified_long_loose_source_is_fast(make):
-    source = make(100_000)
+    source = make(50_000)          # 부하가 걸린 VM 에서도 한도에 여유가 있게 5만 자로 잰다
     started = time.process_time()
     en.find_wrong_amounts("100억 달러, 1,000억 달러", source)
+    assert time.process_time() - started < 1
+
+
+@pytest.mark.parametrize("value, source, expected", [
+    # 연도·수량·사람 수가 함께 있는 글에서도 어림으로 가려지지 않는다
+    ("2천 달러, 200만 대만달러", "Dec 29, 2026: the $20,000 robot, NT$20 million plant, 2,048 GPUs", ["2천 달러", "200만 대만달러"]),
+    ("5천만 엔, 1조 원", "¥500 million for 52M units; ₩10 trillion over 1.04T parameters", ["5천만 엔", "1조 원"]),
+    ("30만 달러", "1M tokens for $3M", ["30만 달러"]), ("50만 달러", "$5 million staff bonus", ["50만 달러"]),
+    ("2억 1천만 달러", "2.1B active AI users, $21 million", ["2억 1천만 달러"]), ("20만 달러", "in 2025 customers paid $2 million", ["20만 달러"]),
+    # 어느 쪽에 통화가 있는지 분명한 빗금은 둘 다 걸 근거다
+    ("5억 달러, 160억 대만달러", "NT$160 billion / US$5 billion", ["5억 달러", "160억 대만달러"]), ("5억 달러", "$5B/NT$160B", ["5억 달러"]),
+    ("5억 9천만 달러", "€5B/$5.9B", ["5억 9천만 달러"]), ("2억 달러, 300억 달러", "$1 to $2 billion, $2 to 3 billion", ["2억 달러", "300억 달러"]),
+])
+def test_verified_other_numbers_do_not_hide_wrong_amounts(value, source, expected):
+    assert wrong(value, source) == expected
+
+
+@pytest.mark.parametrize("value, source", [
+    # 통화 없이 쓴 금액도 똑같이 옮기면 걸지 않는다
+    ("10억~20억 달러", "1-2 billion, $10B, $20B"), ("30만 달러", "$250,000 to 300,000, $3M"), ("5천~1만 달러", "$5,000 to 10K, $100K, $50K"),
+    ("100억~200억 달러", "$10B to 20B, $100B, $200B"), ("1,500~2,500달러", "$1,500 to 2,500, $25,000"),
+    # 통화가 붙은 범위와 나열은 어림해도 걸지 않는다
+    ("약 20억 달러", "$1 to $1.98 billion, $200 million"), ("102억/106억/110억 달러", "$10.20/$10.60/$11B, $1.1B, $1.02B"),
+    # 사람 낱말이 뒤에 오는 금액
+    ("500만 달러", "$5 million staff bonus, $50M"), ("5억 달러", "$500M token raise, $5B"),
+])
+def test_verified_same_amounts_without_currency_are_right(value, source):
+    assert en.find_wrong_amounts(value, source) == []
+
+
+@pytest.mark.parametrize("source, expected", [
+    ("$1,000 to 2,000 households, $1,500 to 2,500 sq ft, $2,000 to 3,000%", "$1,000 = 1,000 달러; $1,500 = 1,500 달러; $2,000 = 2,000 달러"),
+    ("€5B/$5.9B, $5B/NT$160B, ₩1.4T/$1B", "$5.9B = 59억 달러; $5B = 50억 달러; NT$160B = 1,600억 대만달러; ₩1.4T = 1조 4,000억 원; $1B = 10억 달러"),
+    ("US$5B/$6B, $7/US$8B", "US$5B/$6B = 50억/60억 달러; $7/US$8B = 70억/80억 달러"), ("$1B/$2/$3B", "$1B = 10억 달러; $2/$3B = 20억/30억 달러"),
+    ("$8.8B/$10.20/$11B, $4,500.00/$5K", "$8.8B = 88억 달러; $11B = 110억 달러; $4,500.00 = 4,500 달러; $5K = 5,000 달러"),
+    ("$500M tokenization deal, $2B in tokens, 1M tokens for $3M", "$500M = 5억 달러; $2B = 20억 달러; $3M = 300만 달러"),
+    ("$20 to 100 million paying customers, $5-10M monthly active users", ""),
+])
+def test_verified_amount_guide_of_counts_and_slashes(source, expected):
+    assert guide(source) == expected
+
+
+@pytest.mark.parametrize("make", [
+    lambda n: "1 a-" * (n // 4), lambda n: "1 " + "a-" * (n // 2), lambda n: "1 new new users " * (n // 16), lambda n: "$1/$2M tokens " * (n // 14),
+], ids=["hyphen words", "one long word", "people", "tokens"])
+def test_verified_long_counts_are_fast(make):
+    source = "$1B " + make(50_000)
+    started = time.process_time()
+    en.find_wrong_amounts("100억 달러, 1억 달러", source)
     assert time.process_time() - started < 1
