@@ -2433,7 +2433,8 @@ def test_process_posts_failed_text_keeps_stored_post_as_is(pp_env, caplog, text)
     _make_post('1a', "  \n", title="제목"),
     _make_post('1a', None, title="제목"),
     {"url": "https://x.com/u/status/1a", "title": "제목"},
-], ids=["none", "failed", "failed_variant", "empty", "blank", "null", "no_text_key"])
+    _make_post('1a', 12345, title="제목"),
+], ids=["none", "failed", "failed_variant", "empty", "blank", "null", "no_text_key", "number"])
 def test_process_posts_failed_text_without_readable_stored_post_is_unchanged(pp_env, caplog, stored):
     """저장된 글이 없거나 저장된 글의 본문도 쓸 수 없으면 본문을 읽지 못한 글이 그대로 결과에 들어간다."""
     gemini, run = pp_env
@@ -2449,6 +2450,47 @@ def test_process_posts_failed_text_without_readable_stored_post_is_unchanged(pp_
     messages = [r.getMessage() for r in caplog.records]
     assert "  - 내용 길이(10) < 15. 처리를 건너뜁니다." in messages
     assert not any("저장된 정상 글을 유지합니다" in message for message in messages)
+
+
+def test_process_posts_failed_text_does_not_mix_its_photos_into_stored_post(pp_env):
+    """읽지 못한 글의 사진(image_urls·image_texts)과 작성 시각이 저장된 글과 달라도, 섞지 않고 저장된 글 그대로 넣는다."""
+    _, run = pp_env
+    failed = dict(_failed_post('1a'), created_at="2025-06-28T01:00:00.000Z", image_urls=[IMG_B, IMG_A], likes=99,
+                  image_texts=[{"url": IMG_B, "description": "다른 사진", "text": ""}])
+    stored = _stored_post('1a')
+
+    out, _ = run([failed], {stored['url']: stored})
+
+    assert _same_json(out, [_stored_post('1a')])
+
+
+def test_photo_reading_fills_kept_stored_post_in_agg(resume_env, mocker):
+    """저장된 글로 바꿔 넣은 글도 사진 읽기 대상이다. 읽은 값은 그 글에 더해져 당일 누적에 저장되고 본문·번역·제목·요약은 그대로다."""
+    env = resume_env
+    stored = _stored_post('1a')
+    del stored['image_texts']
+    env.gcs.put(PREV_YMD, AGG_FILE, [stored])
+    env.write_user('u1', [_failed_post('1a')])
+    item = {"url": IMG_A, "description": "새로 읽은 설명", "text": ""}
+    seen = []
+
+    class Reader:
+        def fill_posts(self, posts, client):
+            seen.extend(json.loads(json.dumps(posts)))
+            for post in posts:
+                post['image_texts'] = [dict(item)]
+            return len(posts)
+
+        def log_summary(self):
+            pass
+    mocker.patch.object(tweet_image_text, 'build_image_reader', return_value=Reader())
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert env.gemini.calls == []
+    assert _same_json(seen, [stored])
+    assert _same_json(env.gcs.get(BASE_YMD, AGG_FILE), [dict(stored, image_texts=[item])])
+    assert _same_json(env.gcs.get(PREV_YMD, AGG_FILE), [stored])
 
 
 def test_process_posts_failed_text_without_url_is_unchanged(pp_env):

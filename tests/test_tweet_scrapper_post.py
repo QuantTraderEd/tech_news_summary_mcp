@@ -8,7 +8,8 @@ import datetime as dt
 
 from unittest.mock import MagicMock, PropertyMock, call, patch, mock_open
 from selenium.webdriver.common.by import By
-from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
+from selenium.common.exceptions import (TimeoutException, NoSuchElementException, StaleElementReferenceException,
+                                        WebDriverException)
 
 # Add project root to the Python path to allow importing from 'app'
 src_path = os.path.dirname(__file__)
@@ -1983,6 +1984,49 @@ def test_long_post_retry_limit_log_text(scraper, no_sleep, monkeypatch, caplog):
         "[긴 글 재시도 한도] 긴 글 재시도를 1번 써서 남은 긴 글은 한 번만 시도합니다."]
 
 
+def test_long_post_retry_limit_counts_retries_not_timeouts_or_successes(scraper, no_sleep, caplog):
+    """
+    재시도 한도는 재시도 횟수로 센다. 시간 초과 횟수나 재시도로 읽은 건수로 세지 않는다.
+    끝내 실패 4건(시간 초과 8번, 재시도 4번) 뒤에도 재시도가 6번 남고, 그 6번을 쓴 다음 글부터 한 번만 연다.
+    """
+    epd_scraper(scraper)
+    failing = range(1, tsp.LONG_POST_FAILURE_LIMIT)
+    left = tsp.LONG_POST_RETRY_LIMIT - len(failing)
+    retried = range(101, 101 + left)
+    bodies = {n: [TIMED_OUT, TIMED_OUT] for n in failing}
+    bodies.update({n: [TIMED_OUT, f"full text {n}"] for n in retried})
+    tabs = FakeLongPostTabs(scraper, {**bodies, 201: [TIMED_OUT], 202: ["full text 202"]})
+
+    statuses = [scraper.extract_post_data(long_article(n), set())[0] for n in [*failing, *retried]]
+    assert statuses == [tsp.POST_STATUS_LONG_TEXT_FAILED] * len(failing) + [tsp.POST_STATUS_OK] * left
+    assert messages(caplog, logging.ERROR) == []
+
+    # 재시도 한도를 다 쓴 뒤의 시간 초과 한 번이 실패 한도의 마지막 1건이 되어, 다음 글은 읽힐 글이어도 열지 않는다
+    assert scraper.extract_post_data(long_article(201), set())[0] == tsp.POST_STATUS_LONG_TEXT_FAILED
+    assert scraper.extract_post_data(long_article(202), set())[0] == tsp.POST_STATUS_LONG_TEXT_FAILED
+
+    assert tabs.opened_ids == [str(n) for n in [*failing, *retried] for _ in range(2)] + ["201"]
+    limit_logs = [r.getMessage().split("] ")[0] for r in caplog.records if " 한도] " in r.getMessage()]
+    assert limit_logs == ["[긴 글 재시도 한도", "[긴 글 본문 실패 한도"]
+    assert long_post_counts(scraper) == make_counts(N=12, T=8 + left + 1, retry=10, R=left, K=6, S=1)
+
+
+def test_long_post_timeouts_per_run_are_bounded_by_both_limits(scraper, no_sleep):
+    """긴 글이 모두 시간 초과되는 실행에서 가장 불리한 순서여도 시간 초과는 '재시도 한도 + 실패 한도'(15번)를 넘지 않는다."""
+    epd_scraper(scraper)
+    retried = range(1, tsp.LONG_POST_RETRY_LIMIT + 1)
+    failing = range(101, 101 + tsp.LONG_POST_FAILURE_LIMIT)
+    bodies = {n: [TIMED_OUT, f"full text {n}"] for n in retried}
+    bodies.update({n: [TIMED_OUT] for n in failing})
+    FakeLongPostTabs(scraper, bodies)
+
+    for n in [*retried, *failing, *range(201, 230)]:      # 201 부터는 열면 AssertionError 다
+        scraper.extract_post_data(long_article(n), set())
+
+    assert scraper.long_post_timeout_count == tsp.LONG_POST_RETRY_LIMIT + tsp.LONG_POST_FAILURE_LIMIT == 15
+    assert scraper.long_post_not_opened_count == 29
+
+
 def test_long_post_failure_limit_stops_opening_tabs(scraper, no_sleep, tmp_path, caplog):
     """끝내 실패가 한도에 닿으면 ERROR 를 한 번 남기고, 그 뒤 긴 글은 새 탭을 열지 않는다. 짧은 글은 계속 수집한다."""
     epd_scraper(scraper)
@@ -2061,6 +2105,46 @@ def test_scrape_target_users_accumulates_long_post_counts(scraper, no_sleep, tmp
         "긴 글 결과: 긴 글 2건, 시간 초과 4번, 재시도로 읽음 0건, 본문 실패 2건"]
 
 
+def test_long_post_failed_for_one_account_is_read_from_another_account(scraper, no_sleep, tmp_path):
+    """같은 글이 다른 계정 타임라인에 리포스트로 다시 나오면 새로 연다. 앞 계정에서 실패했어도 뒤 계정의 파일에는 전문이 들어간다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    tabs = FakeLongPostTabs(scraper, {1: [TIMED_OUT, TIMED_OUT, "full text 1"]}, articles=[long_article(1), short_article(2)])
+
+    assert scraper.scrape_target_users(["user_a", "user_b"], "20250628") == 3
+
+    assert saved_ids(tmp_path / "data" / "user_a_posts.json") == ["2"]
+    saved = json.loads((tmp_path / "data" / "user_b_posts.json").read_text(encoding="utf-8"))["data"]
+    assert [(post["id"], post["text"]) for post in saved] == [("1", "full text 1"), ("2", "short 2")]
+    assert tabs.opened_ids == ["1", "1", "1"]
+    assert long_post_counts(scraper) == make_counts(N=2, T=2, retry=1, K=1)
+
+
+@pytest.mark.parametrize("users, aborted", [(["user_a"], False), (["user_a", "user_b"], True)])
+def test_run_with_only_failed_long_posts_counts_as_zero_posts(scraper, no_sleep, tmp_path, caplog, users, aborted):
+    """
+    읽은 글이 실패한 긴 글뿐이면 게시글 0건으로 센다. 예전 수집 파일은 남지 않아 업로드되지 않고,
+    대상이 2명 이상이면 '[수집 게시글 0건]' 으로 중단한다. (예전에는 'ft timeout' 글이 합계에 들었다)
+    """
+    epd_scraper(scraper)
+    stale = [put_stale_file(tmp_path / "data", user) for user in users]
+    FakeLongPostTabs(scraper, {1: [TIMED_OUT] * 4}, articles=[long_article(1)])
+
+    with patch.object(scraper, "is_logged_in", return_value=True), \
+            patch.object(tsp.gcs_upload_json, "upload_local_file_to_gcs") as mock_upload, caplog.at_level(logging.INFO):
+        if aborted:
+            with pytest.raises(Exception, match=r"^\[수집 게시글 0건\] 대상 2명에서 수집된 게시글이 0건입니다"):
+                scraper.scrape_target_users(users, "20250628", posts_json_upload=True)
+        else:
+            assert scraper.scrape_target_users(users, "20250628", posts_json_upload=True) == 0
+
+    mock_upload.assert_not_called()
+    assert not any(path.exists() for path in stale)
+    count = len(users)
+    assert all_messages(caplog, "긴 글 결과:") == [
+        f"긴 글 결과: 긴 글 {count}건, 시간 초과 {2 * count}번, 재시도로 읽음 0건, 본문 실패 {count}건"]
+
+
 @pytest.mark.parametrize("fail_at", ["body", "detail_article"])
 def test_long_post_retry_repeats_show_original_for_target(scraper, no_sleep, caplog, fail_at):
     """지정 계정: 재시도 화면도 다시 번역 상태이므로 번역 버튼 대기와 'Show original' 처리를 처음부터 다시 한다."""
@@ -2131,6 +2215,53 @@ def test_long_post_other_exception_is_not_retried(scraper, no_sleep, results, tr
     assert processed == set()
 
 
+def test_long_post_page_open_timeout_in_tab_is_retried(scraper, no_sleep, caplog):
+    """새 탭에서 주소를 여는 호출(driver.get) 자체가 시간 초과여도 본문 대기의 시간 초과와 같이 다시 연다."""
+    epd_scraper(scraper)
+    tabs = FakeLongPostTabs(scraper, {1: ["full text 1"]})
+    real_get, errors = scraper.driver.get.side_effect, [TimeoutException("page load")]
+
+    def get(url):
+        real_get(url)
+        if errors:
+            raise errors.pop()
+    scraper.driver.get.side_effect = get
+
+    status, post_data = scraper.extract_post_data(long_article(1), set())
+
+    assert (status, post_data['text']) == (tsp.POST_STATUS_OK, "full text 1")
+    assert tabs.events == ["new_tab", "get:1", "close", "window:orig-window"] * 2
+    assert len(all_messages(caplog, LONG_TEXT_TIMEOUT_PREFIX)) == 1
+    assert long_post_counts(scraper) == make_counts(N=1, T=1, retry=1, R=1)
+
+
+@pytest.mark.parametrize("results", [["full text 1"], [TIMED_OUT]])
+def test_long_post_tab_close_error_propagates_without_retry(scraper, no_sleep, results):
+    """새 탭을 닫다 난 예외는 삼키지 않고 전과 같이 올린다(호출하는 쪽이 계정 실패로 셈). 시간 초과 뒤였어도 다시 열지 않는다."""
+    epd_scraper(scraper)
+    tabs = FakeLongPostTabs(scraper, {1: results})
+    scraper.driver.close.side_effect = WebDriverException("tab gone")
+    processed = set()
+
+    with pytest.raises(WebDriverException, match="tab gone"):
+        scraper.extract_post_data(long_article(1), processed)
+
+    assert tabs.opened_ids == ["1"]
+    assert processed == set()
+
+
+def test_long_post_waits_for_text_of_the_opened_post_only(scraper, no_sleep):
+    """상세 화면에는 답글도 함께 나오므로, 두 시도 모두 연 글(tabindex='-1')의 본문만 기다린다."""
+    epd_scraper(scraper)
+    FakeLongPostTabs(scraper, {1: [TIMED_OUT, "full text 1"]})
+
+    scraper.extract_post_data(long_article(1), set())
+
+    waited = [waited_xpath(c.args[0]) for c in scraper.wait.until.call_args_list]
+    assert waited == [f"{tsp.DETAIL_ARTICLE_XPATH}//div[@data-testid='tweetText']"] * 2
+    assert "@tabindex='-1'" in tsp.DETAIL_ARTICLE_XPATH
+
+
 def test_long_post_missing_element_in_tab_is_error_without_retry(scraper, no_sleep, caplog):
     """새 탭에서 난 요소 예외(NoSuchElement)는 재시도하지 않고 지금처럼 error 와 'plz checkup post' 로그다."""
     epd_scraper(scraper)
@@ -2195,6 +2326,18 @@ def test_describe_screen_empty_screen(scraper):
     set_screen(scraper, title="", url="about:blank", body="")
 
     assert scraper.describe_screen() == "title='' url=about:blank article=0 tweetText=0 primaryColumn=N text=''"
+
+
+def test_describe_screen_title_is_one_line_and_cut_too(scraper):
+    """제목도 화면 글자처럼 공백·줄바꿈을 한 칸으로 줄이고 80자에서 자른다. 따옴표는 그대로 두며, 유니코드 줄 구분자도 남지 않는다."""
+    title = "a\t'b'\r\n\"c\"\u2028" + "제" * 5000
+    set_screen(scraper, title=title, body="x\u2029y\x85z" + " " * 3000 + "끝")
+
+    line = scraper.describe_screen()
+
+    assert line == ("title='" + ("a 'b' \"c\" " + "제" * 80)[:80] + "' url=https://x.com/home article=0 tweetText=0 "
+                    "primaryColumn=N text='x y z 끝'")
+    assert len(line.splitlines()) == 1
 
 
 @pytest.mark.parametrize("item, name", [
@@ -2492,6 +2635,42 @@ def test_profile_retry_limit_allows_single_try_afterwards(scraper, no_sleep, cap
         "[프로필 시간 초과] 시도 1/1 x", "[프로필 시간 초과] 시도 1/1 z"]
     assert all_messages(caplog, PROFILE_RETRY_LIMIT_PREFIX) == []
     assert profile_counts(scraper) == (limit + 2, limit, limit)
+
+
+def test_profile_retry_limit_and_consecutive_failure_abort_together(scraper, no_sleep, tmp_path, caplog):
+    """재시도 한도에 닿은 뒤 한 번씩만 연 계정의 실패도 연속 실패로 센다. 한도에 닿은 계정부터 3명이 이어서 실패하면 중단한다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    opened_by_retry = [f"r{n}" for n in range(1, tsp.PROFILE_RETRY_LIMIT)]
+    results = {user: [TIMED_OUT, None] for user in opened_by_retry}
+    results.update({"x": [TIMED_OUT, TIMED_OUT], "y": [TIMED_OUT], "z": [TIMED_OUT]})
+    profiles = FakeProfiles(scraper, results, {"r1": [short_article(1)]})
+
+    with patch.object(scraper, "is_logged_in", return_value=True) as mock_check, caplog.at_level(logging.INFO):
+        with pytest.raises(Exception, match=r"\[수집 연속 실패\] 연속 3명"):
+            scraper.scrape_target_users([*opened_by_retry, "x", "y", "z", "never"], "20250628")
+
+    assert profiles.opened == [user for user in [*opened_by_retry, "x"] for _ in range(2)] + ["y", "z"]
+    assert len(all_messages(caplog, PROFILE_RETRY_LIMIT_PREFIX)) == 1
+    mock_check.assert_called_once()
+    assert all_messages(caplog, "수집 결과:") == [
+        "수집 결과: 대상 8명, 성공 4명, 실패 3명 (실패한 사용자: x, y, z), 게시글 합계 1건, 중단으로 미수집 1명"]
+    assert profile_counts(scraper) == (8, 5, 4)
+
+
+def test_profile_and_long_post_retry_limits_are_separate(scraper, no_sleep):
+    """프로필 재시도 한도와 긴 글 재시도 한도는 서로의 횟수를 쓰지 않는다."""
+    epd_scraper(scraper)
+    scraper.long_post_retry_count = tsp.LONG_POST_RETRY_LIMIT
+    profiles = FakeProfiles(scraper, {"user_a": [TIMED_OUT, None]})
+    scraper.scrape_user_post("user_a")
+    assert profiles.opened == ["user_a", "user_a"]
+
+    scraper.driver = MagicMock()
+    scraper.long_post_retry_count, scraper.profile_retry_count = 0, tsp.PROFILE_RETRY_LIMIT
+    tabs = FakeLongPostTabs(scraper, {1: [TIMED_OUT, "full text 1"]})
+    assert scraper.extract_post_data(long_article(1), set())[0] == tsp.POST_STATUS_OK
+    assert tabs.opened_ids == ["1", "1"]
 
 
 @pytest.mark.parametrize("results, times", [

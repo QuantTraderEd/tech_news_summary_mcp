@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import NoSuchElementException, TimeoutException
 
 src_path = os.path.dirname(__file__)
 pjt_home_path = os.path.abspath(os.path.join(src_path, os.pardir))
@@ -72,6 +72,19 @@ def test_timed_out_post_is_left_out_of_result(one_post_env, caplog):
     assert [call.args[0] for call in env.driver.get.call_args_list] == [URL_A, URL_B, URL_C]
     assert env.driver.close.call_count == 3
     assert [call.args[0] for call in env.driver.switch_to.window.call_args_list] == ["main-window"] * 3
+
+
+def test_other_exception_closes_tab_and_propagates(one_post_env):
+    """시간 초과가 아닌 예외는 빠진 글로 처리하지 않고 전과 같이 올린다. 탭은 닫고 원래 창으로 돌아온다."""
+    env = one_post_env
+    env.texts[URL_A] = "본문"
+    env.driver.find_element.side_effect = NoSuchElementException("no time")
+
+    with pytest.raises(NoSuchElementException):
+        env.run([URL_A])
+
+    env.driver.close.assert_called_once_with()
+    env.driver.switch_to.window.assert_called_once_with("main-window")
 
 
 def test_all_posts_timed_out_writes_empty_result(one_post_env):
