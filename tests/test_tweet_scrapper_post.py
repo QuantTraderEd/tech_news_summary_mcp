@@ -4636,3 +4636,146 @@ def test_main_selenium_reason_has_no_stacktrace_or_support_text(main_env, monkey
         tsp.main(TODAY_YMD, tweet_usernames=["u1"])
 
     assert checked_abort_report(exc_info.value).abort == CollectAbort("unexpected", expected)
+
+
+# ---------------------------------------------------------------------------
+# 프로필·긴 글 재시도와 수집 보고: scrape_user_post 를 바꾸지 않고 main() 목록 모드를 가짜 드라이버로 돌린다
+# ---------------------------------------------------------------------------
+
+def attach_fake_on_main(monkeypatch, install) -> list:
+    """
+    main() 이 만드는 수집기에 install(scraper) 로 가짜 드라이버 대역을 달고, 쿠키 로그인은 성공으로 둔다.
+    main_env 와 함께 쓴다. 돌려주는 목록에는 main() 을 부른 뒤 대역이 담긴다.
+    """
+    set_webdriver = tsp.TweetScraper.set_webdriver
+    fakes = []
+
+    def set_webdriver_with_fake(self):
+        set_webdriver(self)
+        fakes.append(install(self))
+    monkeypatch.setattr(tsp.TweetScraper, "set_webdriver", set_webdriver_with_fake)
+    monkeypatch.setattr(tsp.TweetScraper, "login_with_cookies", lambda self: True)
+    return fakes
+
+
+class FakeAccountTabs(FakeLongPostTabs):
+    """FakeLongPostTabs 에 계정별 타임라인을 더한 대역. 원래 창에서는 마지막으로 연 프로필의 게시글 목록을 돌려준다."""
+
+    def __init__(self, scraper, bodies, articles_by_user):
+        super().__init__(scraper, bodies)
+        self.articles_by_user = articles_by_user
+        self.profile_user = None
+
+    def _get(self, url):
+        super()._get(url)
+        if not self.in_tab:
+            self.profile_user = url.rsplit("/", 1)[-1]
+
+    def _find_elements(self, by, xpath):
+        if self.in_tab or xpath != PROFILE_ARTICLE_XPATH:
+            return []
+        return self.articles_by_user.get(self.profile_user, [])
+
+
+def recent_long_article(user, status_id):
+    """main() 의 수집 구간 안에 드는 긴 글(Show more) 가짜 article"""
+    created_at = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return make_scrape_article(user, status_id, created_at, f"preview {status_id}", long_post=True)
+
+
+def saved_posts_by_user(data_dir) -> dict:
+    """data_dir 에 저장된 수집 파일의 {계정: [게시글 id]}"""
+    return {path.name.removesuffix("_posts.json"): saved_ids(path) for path in data_dir.glob("*_posts.json")}
+
+
+def test_main_report_counts_account_opened_by_profile_retry_as_succeeded(main_env, no_sleep, tmp_path, monkeypatch):
+    """프로필이 한 번 시간 초과된 뒤 재시도로 열린 계정은 보고의 성공에만 들어간다."""
+    (tmp_path / "data").mkdir()
+    articles = {user: [recent_article(user, n)] for n, user in enumerate(["u1", "slow", "u3"], start=1)}
+    fakes = attach_fake_on_main(
+        monkeypatch, lambda scraper: FakeProfiles(scraper, {"slow": [TimeoutException(), None]}, articles))
+
+    with patch.object(tsp.TweetScraper, "is_logged_in") as mock_check:
+        report = tsp.main(TODAY_YMD, tweet_usernames=list(articles), data_dir=str(tmp_path / "data"))
+
+    assert fakes[0].opened == ["u1", "slow", "slow", "u3"]
+    assert report.succeeded == ["u1", "slow", "u3"]
+    assert report.failed == []
+    assert (report.total_posts, report.abort, report.not_attempted) == (3, None, [])
+    assert saved_posts_by_user(tmp_path / "data") == {"u1": ["1"], "slow": ["2"], "u3": ["3"]}
+    mock_check.assert_not_called()
+
+
+def test_main_report_lists_account_failing_both_profile_tries_once(main_env, no_sleep, tmp_path, monkeypatch, caplog):
+    """프로필이 두 번 다 시간 초과된 계정은 보고의 실패에 한 번만 들어가고, 뒤의 계정은 계속 수집한다."""
+    (tmp_path / "data").mkdir()
+    fakes = attach_fake_on_main(
+        monkeypatch, lambda scraper: FakeProfiles(scraper, {"dead": [TimeoutException(), TimeoutException()]},
+                                                  {"u1": [recent_article("u1", 1)], "u3": [recent_article("u3", 3)]}))
+
+    with patch.object(tsp.TweetScraper, "is_logged_in") as mock_check:
+        report = tsp.main(TODAY_YMD, tweet_usernames=["u1", "dead", "u3"], data_dir=str(tmp_path / "data"))
+
+    assert fakes[0].opened == ["u1", "dead", "dead", "u3"]
+    assert report.failed == [AccountFailure("dead", "TimeoutException")]
+    assert report.succeeded == ["u1", "u3"]
+    assert (report.total_posts, report.abort, report.not_attempted) == (2, None, [])
+    assert saved_posts_by_user(tmp_path / "data") == {"u1": ["1"], "u3": ["3"]}
+    assert summary_lines(caplog) == [
+        "수집 결과: 대상 3명, 성공 2명, 실패 1명 (실패한 사용자: dead), 게시글 합계 2건"]
+    mock_check.assert_not_called()
+
+
+def test_main_report_total_counts_only_saved_posts_when_long_post_fails(main_env, no_sleep, tmp_path, monkeypatch,
+                                                                        caplog):
+    """긴 글 본문을 끝내 읽지 못한 글이 있는 계정도 성공이고, 보고의 게시글 합계는 저장한 글 수와 같다."""
+    (tmp_path / "data").mkdir()
+    articles = {
+        "mix": [recent_article("mix", 1), recent_long_article("mix", 2), recent_long_article("mix", 3)],
+        "only_failed": [recent_long_article("only_failed", 4)],
+    }
+    bodies = {2: [TIMED_OUT, TIMED_OUT], 3: [TIMED_OUT, "full text 3"], 4: [TIMED_OUT, TIMED_OUT]}
+    fakes = attach_fake_on_main(monkeypatch, lambda scraper: FakeAccountTabs(scraper, bodies, articles))
+
+    with patch.object(tsp.TweetScraper, "is_logged_in") as mock_check:
+        report = tsp.main(TODAY_YMD, tweet_usernames=list(articles), data_dir=str(tmp_path / "data"))
+
+    assert fakes[0].opened_ids == ["2", "2", "3", "3", "4", "4"]
+    saved = saved_posts_by_user(tmp_path / "data")
+    assert saved == {"mix": ["1", "3"]}
+    assert report.total_posts == sum(len(ids) for ids in saved.values()) == 2
+    assert report.succeeded == ["mix", "only_failed"]
+    assert report.failed == [] and report.abort is None
+    assert all_messages(caplog, "긴 글 결과:") == [
+        "긴 글 결과: 긴 글 3건, 시간 초과 5번, 재시도로 읽음 1건, 본문 실패 2건"]
+    mock_check.assert_not_called()
+
+
+@pytest.mark.parametrize("post_ids, opened_ids", [
+    ({"u1": [1, 2], "u2": [3]}, [1, 2, 3]),
+    # 본문 실패 한도(5건)에 닿은 뒤의 글은 새 탭을 열지 않고 본문 실패가 된다
+    ({"u1": [1, 2, 3, 4], "u2": [5, 6, 7, 8]}, [1, 2, 3, 4, 5]),
+])
+def test_main_aborts_as_zero_posts_when_every_long_post_failed(main_env, no_sleep, tmp_path, monkeypatch, caplog,
+                                                               post_ids, opened_ids):
+    """읽은 글이 모두 본문 실패면 게시글 0건으로 중단하고, 보고에는 두 계정이 성공으로 남는다."""
+    (tmp_path / "data").mkdir()
+    articles = {user: [recent_long_article(user, n) for n in ids] for user, ids in post_ids.items()}
+    bodies = {n: [TIMED_OUT, TIMED_OUT] for n in opened_ids}
+    fakes = attach_fake_on_main(monkeypatch, lambda scraper: FakeAccountTabs(scraper, bodies, articles))
+
+    with patch.object(tsp.TweetScraper, "is_logged_in", return_value=True) as mock_check:
+        with pytest.raises(CollectAborted) as exc_info:
+            tsp.main(TODAY_YMD, tweet_usernames=list(articles), data_dir=str(tmp_path / "data"))
+
+    report = checked_abort_report(exc_info.value)
+    reason = f"대상 2명에서 수집된 게시글이 0건입니다. {LOGGED_IN_GUIDE}"
+    assert report.abort == CollectAbort(tsp.ABORT_ZERO_POSTS, reason)
+    assert report.succeeded == ["u1", "u2"]
+    assert report.failed == [] and report.not_attempted == []
+    assert report.total_posts == 0
+    assert saved_posts_by_user(tmp_path / "data") == {}
+    assert fakes[0].opened_ids == [str(n) for n in opened_ids for _ in range(2)]
+    assert [m for m in messages(caplog, logging.ERROR) if m.startswith("[수집")] == [f"[수집 게시글 0건] {reason}"]
+    mock_check.assert_called_once()
+    main_env.quit.assert_called_once()
