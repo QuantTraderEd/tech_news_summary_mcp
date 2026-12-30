@@ -1,5 +1,5 @@
 #!/bin/bash
-# 긴 글 시간 초과(본문이 'ft timeout' 으로 저장되는 문제) Cloud Run 로그 모니터링 실행 스크립트 (수동 실행)
+# 긴 글 시간 초과(ROADMAP I3-5) Cloud Run 로그 모니터링 실행 스크립트 (수동 실행)
 # Cloud Logging 을 읽기만 하고(gcloud logging read) GCS·X·FxTwitter·Gemini 에는 접근하지 않습니다.
 # 개발 계획서: doc/plans/DEV_PLAN_I3-5_FT_TIMEOUT_20261229.md
 #
