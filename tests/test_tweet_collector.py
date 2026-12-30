@@ -19,6 +19,7 @@ from src.services import tweet_scrapper_post as tsp
 from src.services import tweet_source_fetch as sf
 from src.services import gcs_upload_json
 from src.services import gcs_download_json
+from src.services.tweet_collect_report import AccountFailure, CollectAbort, CollectAborted, CollectReport
 
 # 네트워크·GCS·브라우저는 쓰지 않는다. 조회기는 가짜(FakeProfileClient)이고, 업로드 함수는 autouse 픽스처가 mock 으로 바꾼다.
 # 고정 입력의 글 본문은 모두 지어낸 글이다. 쪽 응답은 FxTwitter /2/profile/{계정}/statuses 의
@@ -2056,3 +2057,266 @@ def test_daily_batch_fallback_collector_still_removes_stale_files(tmp_path, isol
     assert [post["id"] for post in saved] == [id_for(recent)]
     assert isolate.call_count == 1
     assert isolate.call_args.args == (str(work_dir / f"{USER}_posts.json"),)
+
+
+# ================================================================== 수집 보고 (CollectReport 반환, 중단은 CollectAborted)
+
+def ok_page(user, *hours):
+    """구간 안의 글 여러 건과 목록 끝 (구간 전체를 받은 계정)"""
+    return page([own(T(12, 18, hour), user=user) for hour in hours], bottom=None)
+
+
+def collect_aborted(collector, *args, **kwargs) -> CollectReport:
+    """collect 가 CollectAborted(SystemExit 하위, code 1)로 끝나는 것을 확인하고 보고를 돌려준다"""
+    with pytest.raises(SystemExit) as exc:
+        collector.collect(*args, **kwargs)
+
+    assert isinstance(exc.value, CollectAborted)
+    assert exc.value.code == 1
+    report = exc.value.report
+    assert report.collector == "fxtwitter"
+    assert str(exc.value) == report.abort.reason
+    assert report.abort.reason and "\n" not in report.abort.reason and len(report.abort.reason) <= 200
+    assert all(f.reason and "\n" not in f.reason and len(f.reason) <= 120 for f in report.failed)
+    return report
+
+
+@pytest.mark.parametrize("args, kwargs", [
+    ((BASE_YMD, True), {}),
+    ((BASE_YMD, True), {"tweet_usernames": ["a", "b"], "data_dir": "/fake/work"}),
+    ((BASE_YMD, True, "fake_user"), {"data_dir": "/fake/work"}),
+])
+def test_cookie_collector_returns_main_result_unchanged(args, kwargs):
+    """쿠키 수집기는 tweet_scrapper_post.main 의 반환값을 그대로 돌려주고, 호출 인자는 지금과 같다."""
+    report = CollectReport(collector="cookie", targets=["a"])
+    with patch("src.services.tweet_scrapper_post.main", return_value=report) as mock_main:
+        assert tc.CookieTweetCollector().collect(*args, **kwargs) is report
+
+    mock_main.assert_called_once_with(*args, **kwargs)
+
+
+def test_cookie_collector_propagates_collect_aborted_with_report():
+    """main 이 올린 CollectAborted 는 보고를 실은 채 그대로 올라간다."""
+    aborted = CollectAborted(CollectReport(collector="cookie", targets=["a"], abort=CollectAbort("login", "사유")))
+    with patch("src.services.tweet_scrapper_post.main", side_effect=aborted):
+        with pytest.raises(SystemExit) as exc:
+            tc.CookieTweetCollector().collect(BASE_YMD, True)
+
+    assert exc.value is aborted
+
+
+def test_fallback_returns_report_with_partial_accounts(tmp_path, caplog):
+    """전원 성공: 구간 일부만 받은 계정은 partial 에 담기고, 건수가 '수집 결과:' 줄과 같다."""
+    client = FakeProfileClient({(USER, None): ok_page(USER, 3, 2),
+                                (USER2, None): page([own(T(12, 18, 5), user=USER2)], bottom="C1"),
+                                (USER2, "C1"): failed(),
+                                (USER3, None): page([own(T(12, 10), user=USER3)], bottom=None)})
+    collector, _ = make_collector(tmp_path, client)
+
+    report = collector.collect(BASE_YMD, True, tweet_usernames=[USER, USER2, USER3])
+
+    assert report == CollectReport(collector="fxtwitter", targets=[USER, USER2, USER3],
+                                   succeeded=[USER, USER2, USER3], total_posts=3, partial=[USER2])
+    assert report.failed == [] and report.abort is None and report.not_attempted == []
+    assert has_log(caplog, logging.INFO, f"수집 결과: 대상 3명, 성공 3명, 실패 0명 (실패한 사용자: 없음), 게시글 합계 3건 "
+                                         f"(폴백 FxTwitter, 구간 일부만 받은 계정 1명: {USER2})")
+
+
+@pytest.mark.parametrize("result, reason", [
+    (failed(), "request_failed 1쪽 요청 실패 (HTTP 503)"),
+    (failed(sf.FETCH_NOT_FOUND, "HTTP 404"), "account_not_found 1쪽 계정 없음으로 보이는 응답 (HTTP 404)"),
+    (RuntimeError("unexpected\nsecond line"), "unexpected_error RuntimeError: unexpected second line"),
+    (failed(detail="x" * 500), "request_failed 1쪽 요청 실패 (" + "x" * 94 + "…"),
+])
+def test_fallback_report_has_failed_account_with_stop_reason(tmp_path, caplog, result, reason):
+    """실패한 계정의 사유는 멈춘 이유와 상세를 이은 한 줄(120자 이하)이다. 나머지 계정은 성공으로 담긴다."""
+    client = FakeProfileClient({(USER, None): result, (USER2, None): ok_page(USER2, 4)})
+    collector, _ = make_collector(tmp_path, client)
+
+    report = collector.collect(BASE_YMD, False, tweet_usernames=[USER, USER2])
+
+    assert report.failed == [AccountFailure(USER, reason)]
+    assert len(report.failed[0].reason) <= 120
+    assert (report.succeeded, report.total_posts, report.abort) == ([USER2], 1, None)
+    assert has_log(caplog, logging.ERROR, f"[{USER}] 님의 게시글 수집이 실패해 건너뜁니다. (연속 실패 1/3, 폴백 FxTwitter): ")
+
+
+def test_fallback_failed_account_without_detail_uses_stop_reason_only(tmp_path, monkeypatch):
+    """상세가 없으면 멈춘 이유만 적는다 (None 이나 끝 공백이 남지 않음)."""
+    results = {USER: tc.UserFallbackResult(user=USER, ok=False, posts=[], pages=0, covered=False, stop_reason="request_failed"),
+               USER2: tc.UserFallbackResult(user=USER2, ok=True, posts=[], pages=1, covered=True, stop_reason="covered")}
+    monkeypatch.setattr(tc, "collect_user_recent", lambda client, user, *args, **kwargs: results[user])
+    monkeypatch.setattr(tc, "save_user_posts", lambda data_dir, user, posts: None)
+    collector, _ = make_collector(tmp_path, FakeProfileClient())
+
+    report = collect_aborted(collector, BASE_YMD, False, tweet_usernames=[USER, USER2])
+
+    assert report.failed == [AccountFailure(USER, "request_failed")]
+
+
+def test_fallback_consecutive_failures_abort_has_report(tmp_path, caplog):
+    """연속 실패 중단: 그때까지의 성공·일부·실패 계정과 남은 계정을 합치면 대상 목록과 같다. ERROR 로그는 그대로다."""
+    users = [USER, "user_a", "user_b", "user_c", "user_d"]
+    client = FakeProfileClient({(USER, None): page([own(T(12, 18, 3))], bottom="C1"), (USER, "C1"): failed(),
+                                **{(user, None): failed() for user in users[1:4]}})
+    collector, _ = make_collector(tmp_path, client)
+
+    report = collect_aborted(collector, BASE_YMD, False, tweet_usernames=users)
+
+    assert report.abort == CollectAbort("consecutive_failures", "연속 3명의 게시글 수집이 실패했습니다")
+    assert (report.succeeded, report.partial, report.failed_users) == ([USER], [USER], users[1:4])
+    assert report.not_attempted == ["user_d"]
+    assert report.succeeded + report.failed_users + report.not_attempted == report.targets == users
+    assert report.total_posts == 1
+    assert [r.getMessage() for r in collector_records(caplog, logging.ERROR)][-1] == \
+        "[폴백 수집 연속 실패] 연속 3명의 게시글 수집이 실패했습니다. FxTwitter 서비스 상태를 확인해 주세요."
+
+
+@pytest.mark.parametrize("make_pages, target, abort, failed_users, tag", [
+    (lambda: {(USER, None): failed(), (USER2, None): failed()}, {"tweet_usernames": [USER, USER2]},
+     CollectAbort("all_failed", "대상 2명 전원의 게시글 수집이 실패했습니다"), [USER, USER2], "[폴백 수집 전원 실패]"),
+    (lambda: {(USER, None): page([], bottom=None), (USER2, None): page([], bottom=None)},
+     {"tweet_usernames": [USER, USER2]},
+     CollectAbort("zero_posts", "대상 2명에서 수집된 게시글이 0건입니다"), [], "[폴백 수집 게시글 0건]"),
+    (lambda: {(USER, None): failed()}, {"tweet_username": USER},
+     CollectAbort("single_user_failed", f"[{USER}] 님의 게시글 수집이 실패했습니다 (request_failed)"), [USER],
+     "[폴백 수집 실패]"),
+], ids=["all_failed", "zero_posts", "single_user"])
+def test_fallback_abort_kinds_and_unchanged_error_logs(tmp_path, caplog, make_pages, target, abort, failed_users, tag):
+    """전원 실패·게시글 0건·단일 계정 실패의 종류와 사유. 사유에는 로그의 머리말과 서비스 확인 안내가 없다."""
+    client = FakeProfileClient(make_pages())
+    collector, _ = make_collector(tmp_path, client)
+
+    report = collect_aborted(collector, BASE_YMD, False, **target)
+
+    targets = target.get("tweet_usernames") or [USER]
+    assert report.abort == abort
+    assert report.targets == targets and report.failed_users == failed_users
+    assert report.succeeded == [user for user in targets if user not in failed_users]
+    assert (report.total_posts, report.not_attempted) == (0, [])
+    assert [r.getMessage() for r in collector_records(caplog, logging.ERROR)][-1] == \
+        f"{tag} {abort.reason}. FxTwitter 서비스 상태를 확인해 주세요."
+
+
+@pytest.mark.parametrize("base_ymd, reason, log", [
+    ("2026-12-18", "기준 일자(base_ymd)가 yyyymmdd 형식이 아닙니다",
+     "[폴백 수집기] 기준 일자(base_ymd)가 yyyymmdd 형식이 아닙니다: '2026-12-18' ("),
+    (None, "기준 일자(base_ymd)가 yyyymmdd 형식이 아닙니다",
+     "[폴백 수집기] 기준 일자(base_ymd)가 yyyymmdd 형식이 아닙니다: None ("),
+    ("20261201", "수집 구간 시작이 끝보다 늦습니다", "[폴백 수집기] 수집 구간 시작(2026-12-17 18:00:00)이 끝("),
+])
+def test_fallback_base_ymd_errors_are_unexpected_aborts(tmp_path, caplog, base_ymd, reason, log):
+    """기준 일자 형식 오류와 구간 오류는 unexpected 이고 사유는 정해진 문구다. 수집을 시작하지 않는다."""
+    client = FakeProfileClient()
+    collector, factory = make_collector(tmp_path, client)
+
+    report = collect_aborted(collector, base_ymd, False, tweet_usernames=[USER, USER2])
+
+    assert report.abort == CollectAbort("unexpected", reason)
+    assert report.succeeded == [] and report.failed == [] and report.total_posts == 0
+    assert client.calls == []
+    factory.assert_not_called()
+    errors = [r.getMessage() for r in collector_records(caplog, logging.ERROR)]
+    assert len(errors) == 1 and errors[0].startswith(log)
+
+
+def test_fallback_client_factory_error_is_unexpected_abort(tmp_path, caplog):
+    """조회기 생성 실패는 unexpected 이고, 사유에는 예외 클래스 이름만 넣는다. 대상은 모두 미수집으로 남는다."""
+    factory = MagicMock(side_effect=RuntimeError("cannot build client"))
+    collector = tc.FxProfileTweetCollector(client_factory=factory, data_dir=str(tmp_path / "data"), now=lambda: NOW)
+
+    report = collect_aborted(collector, BASE_YMD, True, tweet_usernames=[USER, USER2])
+
+    assert report.abort == CollectAbort("unexpected", "FxTwitter 조회기를 만들지 못했습니다 (RuntimeError)")
+    assert report.targets == report.not_attempted == [USER, USER2]
+    errors = collector_records(caplog, logging.ERROR)
+    assert [r.getMessage() for r in errors] == ["[폴백 수집기] FxTwitter 조회기를 만들지 못했습니다: cannot build client"]
+    assert errors[0].exc_info is not None
+
+
+def test_fallback_single_user_and_empty_list_return_report(tmp_path):
+    """단일 계정 모드(0건 포함)와 빈 목록도 정상 종료면 보고를 돌려준다."""
+    client = FakeProfileClient({(USER, None): ok_page(USER, 3), (USER2, None): page([], bottom=None)})
+    collector, _ = make_collector(tmp_path, client)
+
+    assert collector.collect(BASE_YMD, False, USER, tweet_usernames=[USER2]) == \
+        CollectReport(collector="fxtwitter", targets=[USER], succeeded=[USER], total_posts=1)
+    assert collector.collect(BASE_YMD, False, USER2) == \
+        CollectReport(collector="fxtwitter", targets=[USER2], succeeded=[USER2])
+    assert collector.collect(BASE_YMD, False, tweet_usernames=[]) == CollectReport(collector="fxtwitter", targets=[])
+
+
+def test_fallback_report_does_not_share_target_list(tmp_path, monkeypatch):
+    """보고의 대상 목록은 복사본이라, 보고를 고쳐도 TARGET_USERNAMES 나 넘긴 목록이 바뀌지 않는다."""
+    monkeypatch.setattr(tsp, "TARGET_USERNAMES", [USER])
+    client = FakeProfileClient({(USER, None): ok_page(USER, 3)})
+    given = [USER]
+
+    for kwargs in ({}, {"tweet_usernames": given}):
+        report = make_collector(tmp_path, client)[0].collect(BASE_YMD, False, **kwargs)
+        assert report.targets == [USER]
+        report.targets.append("extra")
+
+    assert tsp.TARGET_USERNAMES == [USER] and given == [USER]
+
+
+def test_abort_helper_accepts_tag_and_reason_only(caplog):
+    """_abort(tag, reason) 두 인자 호출이 그대로 통하고, 보고를 주지 않으면 대상이 빈 unexpected 보고를 쓴다."""
+    with pytest.raises(SystemExit) as exc:
+        tc._abort("[시험]", "사유 문장")
+
+    assert exc.value.code == 1
+    assert exc.value.report == CollectReport(collector="fxtwitter", targets=[],
+                                             abort=CollectAbort("unexpected", "사유 문장"))
+    assert [r.getMessage() for r in collector_records(caplog, logging.ERROR)] == \
+        ["[시험] 사유 문장. FxTwitter 서비스 상태를 확인해 주세요."]
+
+
+# --- 수집기 선택을 거친 보고 (검증 단계에서 더함) ---
+
+REAL_SCRAPER_MAIN = tsp.main        # autouse 픽스처가 막기 전의 실제 main
+
+
+@pytest.mark.parametrize("args, kwargs", [
+    ((BASE_YMD, True, None), {}),
+    ((BASE_YMD, True), {"tweet_usernames": None}),
+    ((BASE_YMD,), {}),
+])
+def test_cookie_collector_passes_explicit_none_and_returns_report(args, kwargs):
+    """None 을 명시해 넘긴 인자도 그대로 전달하고 main 의 반환값을 돌려준다."""
+    report = CollectReport(collector="cookie", targets=[])
+    with patch("src.services.tweet_scrapper_post.main", return_value=report) as mock_main:
+        assert tc.CookieTweetCollector().collect(*args, **kwargs) is report
+
+    expected_args = args if len(args) > 1 else (args[0], False)     # 업로드 여부는 기본값 False 를 채워 넘긴다
+    mock_main.assert_called_once_with(*expected_args, **kwargs)
+
+
+def test_selected_cookie_collector_returns_collect_report(tmp_path, monkeypatch):
+    """TWEET_COLLECTOR 가 없으면 고른 수집기가 실제 main 을 거쳐 CollectReport 를 돌려준다 (브라우저는 대역)."""
+    config_path = tmp_path / "fake_config.json"
+    config_path.write_text(json.dumps({"TWEET_USERNAME": "x", "TWEET_PASSWORD": "x", "VERIFICATION_INFO": "x"}),
+                           encoding="utf-8")
+    monkeypatch.setattr(tsp, "CONFIG_FILE", str(config_path))
+    monkeypatch.setattr(tsp, "main", REAL_SCRAPER_MAIN)
+    monkeypatch.setattr(tsp.TweetScraper, "set_webdriver", lambda self: setattr(self, "driver", MagicMock()))
+    monkeypatch.setattr(tsp.TweetScraper, "login_with_cookies", lambda self: True)
+    monkeypatch.setattr(tsp.TweetScraper, "scrape_user_post", lambda self, user: 2)
+
+    today = dt.datetime.now(UTC).strftime("%Y%m%d")     # 실제 main 은 지금 시각으로 수집 구간을 정한다
+    report = tc.select_collector({}).collect(today, False, tweet_usernames=[USER, USER2],
+                                             data_dir=str(tmp_path / "data"))
+
+    assert report == CollectReport(collector="cookie", targets=[USER, USER2], succeeded=[USER, USER2], total_posts=4)
+
+
+def test_selected_fallback_collector_returns_collect_report(tmp_path):
+    """TWEET_COLLECTOR=fxtwitter 로 고른 수집기도 CollectReport 를 돌려준다."""
+    collector = tc.select_collector({tc.TWEET_COLLECTOR_ENV: "fxtwitter"})
+    client = FakeProfileClient({(USER, None): page([], bottom=None)})
+    collector.client_factory = lambda: client
+    collector.now = lambda: NOW
+
+    report = collector.collect(BASE_YMD, False, tweet_usernames=[USER], data_dir=str(tmp_path / "data"))
+
+    assert report == CollectReport(collector="fxtwitter", targets=[USER], succeeded=[USER])

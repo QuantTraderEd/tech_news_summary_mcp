@@ -40,6 +40,9 @@ from src.services import tweet_summarizer
 from src.services import tweet_daily_dup_check
 from src.services import send_mail_tweet
 
+from src.services import batch_alert
+from src.services.tweet_collect_report import ABORT_COOKIE_DOWNLOAD
+
 kst_timezone = pytz.timezone('Asia/Seoul')
 
 # 로깅 설정
@@ -83,6 +86,7 @@ def run_batch_and_respond(batch_type: str, batch_func):
       - 예외(BatchFailed 포함)나 그 밖의 SystemExit 면: 500, status=failed (서비스 모듈은 실패를 sys.exit(1) 로 알린다)
     200 은 배치가 끝까지 돌았다는 뜻이고, 모든 계정·기사가 성공했다는 뜻은 아닙니다.
     KeyboardInterrupt 등 그 밖의 BaseException 은 잡지 않습니다.
+    완료와 실패를 가르는 규칙은 src/services/batch_alert.py 의 describe_run 에도 있습니다 (한쪽을 바꾸면 다른 쪽도 바꿀 것).
     :param str batch_type: 배치 종류 (응답과 로그에 씀)
     :param batch_func: 인자 없이 부르는 배치 함수
     :return: JSONResponse
@@ -247,36 +251,41 @@ def prepare_tweet_collector():
 def run_tweet_batch():
     base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
-    with batch_work_dir("tweet") as work_dir:
-        collector = prepare_tweet_collector()
-        if collector is None:
-            raise BatchFailed("쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다.")
+    # 배치가 어떻게 끝나든 작업 폴더를 지운 뒤에 알림을 처리하도록 감시기를 바깥에 둔다 (웹훅 설정이 없으면 아무것도 하지 않는다)
+    with batch_alert.watch_batch("tweet") as watch:
+        with batch_work_dir("tweet") as work_dir:
+            collector = prepare_tweet_collector()
+            if collector is None:
+                watch.aborted(ABORT_COOKIE_DOWNLOAD, "쿠키 파일(tweet_cookies.json)을 내려받지 못했습니다")
+                raise BatchFailed("쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다.")
 
-        collector.collect(base_ymd, True, data_dir=work_dir)
-        tweet_summarizer.main(base_ymd, data_dir=work_dir)
+            watch.collect_report = collector.collect(base_ymd, True, data_dir=work_dir)
+            tweet_summarizer.main(base_ymd, data_dir=work_dir)
 
-        # 임시 메일링 중단
-        # pwd = os.environ.get('NVR_MAIL_PWD')
-        # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
+            # 임시 메일링 중단
+            # pwd = os.environ.get('NVR_MAIL_PWD')
+            # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
 
-        count_tweet_posts(data_dir=work_dir)
+            count_tweet_posts(data_dir=work_dir)
 
 def run_tweet_2nd_batch():
     base_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")  # 기본값은 현재 날짜 (UTC 기준)
 
-    with batch_work_dir("tweet_2nd") as work_dir:
-        collector = prepare_tweet_collector()
-        if collector is None:
-            raise BatchFailed("쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다.")
+    with batch_alert.watch_batch("tweet_2nd") as watch:
+        with batch_work_dir("tweet_2nd") as work_dir:
+            collector = prepare_tweet_collector()
+            if collector is None:
+                watch.aborted(ABORT_COOKIE_DOWNLOAD, "쿠키 파일(tweet_cookies.json)을 내려받지 못했습니다")
+                raise BatchFailed("쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다.")
 
-        collector.collect(base_ymd, True, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
-        tweet_summarizer.main(base_ymd, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
+            watch.collect_report = collector.collect(base_ymd, True, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
+            tweet_summarizer.main(base_ymd, tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
 
-        # 임시 메일링 중단
-        # pwd = os.environ.get('NVR_MAIL_PWD')
-        # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
+            # 임시 메일링 중단
+            # pwd = os.environ.get('NVR_MAIL_PWD')
+            # send_mail_tweet.main(pwd, base_ymd, data_dir=work_dir)
 
-        count_tweet_posts(tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
+            count_tweet_posts(tweet_usernames=tweet_scrapper_post.TARGET_USERNAMES_2ND, data_dir=work_dir)
     
 def run_tweet_rerun_batch(base_ymd=None):
 

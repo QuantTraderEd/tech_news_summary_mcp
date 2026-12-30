@@ -64,9 +64,19 @@ pjt_home_path = os.path.join(src_path, os.pardir, os.pardir)
 pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
-# 두 모듈 모두 src.main 이 이미 import 하는 모듈이다 (기본 경로의 import 를 늘리지 않음)
+# 앞의 두 모듈은 src.main 이 이미 import 하는 모듈이고, tweet_collect_report 는 표준 라이브러리만 쓰는 자료형 모듈이다
+# (기본 경로의 import 를 늘리지 않음)
 from src.services import tweet_scrapper_post
 from src.services import gcs_upload_json
+from src.services.tweet_collect_report import (ABORT_ALL_FAILED,
+                                               ABORT_CONSECUTIVE,
+                                               ABORT_SINGLE_USER,
+                                               ABORT_UNEXPECTED,
+                                               ABORT_ZERO_POSTS,
+                                               AccountFailure,
+                                               CollectAbort,
+                                               CollectAborted,
+                                               CollectReport)
 
 # --- 로거 설정 ---
 logger = logging.getLogger(__file__)
@@ -123,21 +133,23 @@ def _load_fx():
 class TweetCollector:
     """
     일일 배치 수집 인터페이스.
-    collect(base_ymd, posts_json_upload=False, tweet_username=None, tweet_usernames=None, data_dir=None) -> None
+    collect(base_ymd, posts_json_upload=False, tweet_username=None, tweet_usernames=None, data_dir=None) -> CollectReport
       입력: tweet_scrapper_post.main 과 같은 의미 (기준 일자 UTC yyyymmdd, GCS 업로드 여부, 단일 계정, 계정 목록,
             수집 파일을 쓸 폴더. None 이면 수집기의 기본 폴더 {프로젝트}/data)
       산출: 계정마다 {data_dir}/{user}_posts.json ({"data": [{url,id,created_at,text,image_urls}]}, 글이 있을 때만 씀.
             수집을 시작할 때 예전 파일을 지우므로 파일이 있으면 이번 실행이 쓴 것.
             FxProfileTweetCollector(remove_stale_files=False) 만 예외),
             posts_json_upload 이면 gs://gcs-private-pjt-data/news_data/{base_ymd}/{user}_posts.json 업로드
-      실패: 배치를 멈춰야 하는 실패는 SystemExit(1) (tweet_scrapper_post.main 과 같음)
+      반환: 수집 보고 CollectReport (대상·성공·실패한 계정과 사유, 게시글 합계). 계정 일부만 실패하면 정상 종료다
+      실패: 배치를 멈춰야 하는 실패는 CollectAborted (SystemExit 하위, code 1. 중단 종류·사유와 그때까지의 결과는 report 속성.
+            tweet_scrapper_post.main 과 같음)
     name: 수집기 이름 (TWEET_COLLECTOR 값), needs_cookies: 수집 전에 쿠키 파일을 내려받아야 하는지
     """
     name = None
     needs_cookies = False
 
     def collect(self, base_ymd: str, posts_json_upload: bool = False, tweet_username: str = None,
-                tweet_usernames: list = None, data_dir: str = None):
+                tweet_usernames: list = None, data_dir: str = None) -> CollectReport:
         raise NotImplementedError
 
 
@@ -150,13 +162,13 @@ class CookieTweetCollector(TweetCollector):
       collect(base_ymd, upload, tweet_usernames=목록)      -> tweet_scrapper_post.main(base_ymd, upload, tweet_usernames=목록)
       collect(base_ymd, upload, tweet_username)           -> tweet_scrapper_post.main(base_ymd, upload, tweet_username)
     tweet_username 을 None 으로 넘겨도 넘긴 것으로 보고 그대로 전달합니다 (지금 run_tweet_single_user_batch 의 호출 모양 유지).
-    data_dir 는 None 이 아닐 때만 키워드 인자 data_dir= 로 덧붙입니다.
+    data_dir 는 None 이 아닐 때만 키워드 인자 data_dir= 로 덧붙입니다. main 의 반환값(CollectReport)을 그대로 돌려줍니다.
     """
     name = COLLECTOR_COOKIE
     needs_cookies = True
 
     def collect(self, base_ymd: str, posts_json_upload: bool = False, tweet_username=_NOT_GIVEN,
-                tweet_usernames=_NOT_GIVEN, data_dir: str = None):
+                tweet_usernames=_NOT_GIVEN, data_dir: str = None) -> CollectReport:
         args = [base_ymd, posts_json_upload]
         kwargs = {}
         if tweet_username is not _NOT_GIVEN:
@@ -165,7 +177,7 @@ class CookieTweetCollector(TweetCollector):
             kwargs["tweet_usernames"] = tweet_usernames
         if data_dir is not None:
             kwargs["data_dir"] = data_dir
-        tweet_scrapper_post.main(*args, **kwargs)
+        return tweet_scrapper_post.main(*args, **kwargs)
 
 
 @dataclass
@@ -215,7 +227,7 @@ class FxProfileTweetCollector(TweetCollector):
         self.remove_stale_files = remove_stale_files
 
     def collect(self, base_ymd: str, posts_json_upload: bool = False, tweet_username: str = None,
-                tweet_usernames: list = None, data_dir: str = None):
+                tweet_usernames: list = None, data_dir: str = None) -> CollectReport:
         data_dir = data_dir or self.data_dir
         logger.info(f"{FALLBACK_TAG} ==== input param ====")
         logger.info(f"{FALLBACK_TAG} base_ymd => {base_ymd}")
@@ -228,11 +240,11 @@ class FxProfileTweetCollector(TweetCollector):
             start, end = daily_window(base_ymd, self.now())
         except (TypeError, ValueError) as e:
             logger.error(f"{FALLBACK_TAG} 기준 일자(base_ymd)가 yyyymmdd 형식이 아닙니다: {base_ymd!r} ({e})")
-            raise SystemExit(1)
+            raise _collect_aborted(ABORT_UNEXPECTED, "기준 일자(base_ymd)가 yyyymmdd 형식이 아닙니다")
         if start > end:
             logger.error(f"{FALLBACK_TAG} 수집 구간 시작({_fmt_dt(start)})이 끝({_fmt_dt(end)})보다 늦습니다. "
                          f"base_ymd 를 확인해 주세요.")
-            raise SystemExit(1)
+            raise _collect_aborted(ABORT_UNEXPECTED, "수집 구간 시작이 끝보다 늦습니다")
 
         # tweet_scrapper_post.main 과 같이 tweet_username 이 있으면 그 계정만, 없으면 목록(기본 TARGET_USERNAMES)
         single = bool(tweet_username)
@@ -245,12 +257,13 @@ class FxProfileTweetCollector(TweetCollector):
         logger.info(f"{FALLBACK_TAG} 수집 구간 (UTC, 양 끝 포함) {_fmt_dt(start)} ~ {_fmt_dt(end)}, "
                     f"대상 {len(users)}명, 계정당 최대 {self.max_pages}쪽, "
                     f"자기 답글 {'포함' if self.include_self_replies else '제외'}, 저장 폴더 {data_dir}")
+        report = CollectReport(collector=COLLECTOR_FXTWITTER, targets=list(users))
 
         try:
             client = self.client_factory()
         except Exception as e:   # noqa: BLE001 - 조회기를 못 만들면 아무 계정도 받을 수 없다
             logger.error(f"{FALLBACK_TAG} FxTwitter 조회기를 만들지 못했습니다: {e}", exc_info=True)
-            raise SystemExit(1)
+            raise _collect_aborted(ABORT_UNEXPECTED, f"FxTwitter 조회기를 만들지 못했습니다 ({type(e).__name__})", report)
 
         succeeded, failed, partial = [], [], []
         total_posts = 0
@@ -280,22 +293,28 @@ class FxProfileTweetCollector(TweetCollector):
 
             if not result.ok:
                 failed.append(user)
+                report.failed.append(AccountFailure(user, f"{result.stop_reason} {result.detail or ''}".rstrip()))
                 consecutive_failures += 1
                 logger.error(f"[{user}] 님의 게시글 수집이 실패해 건너뜁니다. (연속 실패 {consecutive_failures}/{max_failures}, "
                              f"폴백 FxTwitter): {result.stop_reason} {result.detail or ''}".rstrip())
                 if single:
                     _log_summary(users, succeeded, failed, total_posts, partial)
-                    _abort("[폴백 수집 실패]", f"[{user}] 님의 게시글 수집이 실패했습니다 ({result.stop_reason})")
+                    _abort("[폴백 수집 실패]", f"[{user}] 님의 게시글 수집이 실패했습니다 ({result.stop_reason})",
+                           report, ABORT_SINGLE_USER)
                 if consecutive_failures >= max_failures:
                     _log_summary(users, succeeded, failed, total_posts, partial)
-                    _abort("[폴백 수집 연속 실패]", f"연속 {consecutive_failures}명의 게시글 수집이 실패했습니다")
+                    _abort("[폴백 수집 연속 실패]", f"연속 {consecutive_failures}명의 게시글 수집이 실패했습니다",
+                           report, ABORT_CONSECUTIVE)
                 continue
 
             consecutive_failures = 0
             succeeded.append(user)
+            report.succeeded.append(user)
             total_posts += len(result.posts)
+            report.total_posts = total_posts
             if not result.covered:
                 partial.append(user)
+                report.partial.append(user)
             if posts_json_upload:
                 upload_user_posts(data_dir, user, base_ymd)
 
@@ -306,9 +325,11 @@ class FxProfileTweetCollector(TweetCollector):
 
         # 전원 실패를 먼저 판정하고, 해당하지 않을 때만 게시글 합계 0건을 판정 (tweet_scrapper_post 와 같음)
         if users and not succeeded:
-            _abort("[폴백 수집 전원 실패]", f"대상 {len(users)}명 전원의 게시글 수집이 실패했습니다")
+            _abort("[폴백 수집 전원 실패]", f"대상 {len(users)}명 전원의 게시글 수집이 실패했습니다", report, ABORT_ALL_FAILED)
         elif len(users) >= 2 and total_posts == 0:
-            _abort("[폴백 수집 게시글 0건]", f"대상 {len(users)}명에서 수집된 게시글이 0건입니다")
+            _abort("[폴백 수집 게시글 0건]", f"대상 {len(users)}명에서 수집된 게시글이 0건입니다", report, ABORT_ZERO_POSTS)
+
+        return report
 
 
 def _default_client_factory():
@@ -639,10 +660,21 @@ def _log_summary(users: list, succeeded: list, failed: list, total_posts: int, p
         logger.info(msg)
 
 
-def _abort(tag: str, reason: str):
-    """배치를 멈춰야 하는 실패: ERROR 로그 후 SystemExit(1) (tweet_scrapper_post.main 의 sys.exit(1) 과 같은 결과)"""
+def _collect_aborted(kind: str, reason: str, report: CollectReport = None) -> CollectAborted:
+    """
+    보고에 중단 종류(ABORT_*)와 사유를 채워 올릴 예외를 만듭니다 (로그는 부르는 쪽이 남김). SystemExit 하위 예외라 종료 코드는 1 입니다.
+    :param report: 그때까지의 수집 보고. None 이면 대상이 빈 보고를 만들어 쓴다 (대상 계정을 정하기 전의 중단)
+    """
+    if report is None:
+        report = CollectReport(collector=COLLECTOR_FXTWITTER, targets=[])
+    report.abort = CollectAbort(kind, reason)
+    return CollectAborted(report)
+
+
+def _abort(tag: str, reason: str, report: CollectReport = None, kind: str = ABORT_UNEXPECTED):
+    """배치를 멈춰야 하는 실패: ERROR 로그 후 보고를 실은 CollectAborted (tweet_scrapper_post.main 의 중단과 같은 결과)"""
     logger.error(f"{tag} {reason}. {FALLBACK_SERVICE_HINT}")
-    raise SystemExit(1)
+    raise _collect_aborted(kind, reason, report)
 
 
 # ============================================================
