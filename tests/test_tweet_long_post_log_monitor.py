@@ -1904,6 +1904,7 @@ def test_other_markers_inside_the_screen_text_are_ignored():
     ((2, 3, 2, 1, 0), True),
     ((2, 3, 1, 2, 0), True),
     ((2, 3, 1, 1, 1), True),
+    ((2, 2, 1, 1, 0), True),        # 도구가 센 줄이 더 많다
 ])
 def test_result_line_is_compared_with_the_counted_lines(logged, mismatched):
     logs = one_post_batch(
@@ -1914,7 +1915,7 @@ def test_result_line_is_compared_with_the_counted_lines(logged, mismatched):
     check = report["long_post_result_check"]
     assert (check["batches"], len(check["mismatched"])) == (1, int(mismatched))
     text = mon.format_text(report)
-    assert ("센 값과 다른 배치 1개" in text) is mismatched
+    assert ("센 값과 다른 배치 1개" in text) is mismatched and ("센 값과 다른 배치" in text) is mismatched
     if mismatched:
         assert check["mismatched"][0]["counted"] == {"long_posts": 2, "timeouts": 3, "read_by_retry": 1, "failed": 1, "not_opened": 0}
         assert tuple(check["mismatched"][0]["logged"].values()) == logged
@@ -2026,6 +2027,174 @@ def test_the_collector_really_writes_these_lines(monkeypatch, caplog):
     assert len(report["screens"]) == 9
     assert {tuple(item["screen"].values()) for item in report["screens"]} == {
         ("가짜 제목", "https://x.com/i/status/1", 0, 0, "N", "가짜 화면 글자")}
+
+
+def test_every_value_in_the_collector_lines_is_read(monkeypatch, caplog):
+    """
+    수집기가 남긴 줄마다 도구가 읽은 종류와 값을 견준다. 한도 뒤의 '시도 1/1', 한도로 열지 않은 글의 덧말,
+    '긴 글 결과:' 의 '한도로 열지 않음', 읽지 못한 화면 항목('?'), 줄바꿈·따옴표가 든 제목과 글자를 넣는다.
+    """
+    from unittest.mock import MagicMock, PropertyMock
+    from selenium.common.exceptions import TimeoutException
+    from src.services import tweet_scrapper_post as tsp
+
+    timeout, element = TimeoutException(""), MagicMock(text="본문")
+    scraper = tsp.TweetScraper()
+    scraper.wait, scraper.driver = MagicMock(), MagicMock(title="a's | \"b\"\n(1) / X", current_url="https://x.com/a/status/1?s=20")
+    scraper.driver.find_elements.return_value = [element, element]
+    scraper.driver.find_element.return_value.text = "Something went wrong.\nTry 'reloading' | url=x"
+    monkeypatch.setattr(tsp.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(tsp, "LONG_POST_RETRY_LIMIT", 2)
+    monkeypatch.setattr(tsp, "LONG_POST_FAILURE_LIMIT", 2)
+    monkeypatch.setattr(tsp, "PROFILE_RETRY_LIMIT", 1)
+
+    def read(number, *results):
+        scraper.wait.until.side_effect = results
+        scraper._read_long_post_text(url("a", number), CREATED_AT, False)
+
+    with caplog.at_level(logging.INFO):
+        read(1, timeout, element)
+        read(2, timeout, timeout)
+        type(scraper.driver).title = PropertyMock(side_effect=RuntimeError("창이 닫힘"))
+        read(3, timeout)
+        read(4)
+        for user, results in (("b_1", (timeout, element)), ("C2", (timeout,))):
+            scraper.wait.until.side_effect = results
+            try:
+                scraper._open_profile_page(user)
+            except TimeoutException:
+                pass
+        scraper._log_scrape_summary(["b_1", "C2"], ["b_1"], ["C2"], 1)
+
+    rows = [{"timestamp": "2026-12-10T22:40:00Z", "text": f"2026-12-10 22:40:00 [INFO] tweet_scrapper_post.py 1: {record.getMessage()}",
+             "instance": "i1", "revision": None, "insert_id": f"r{index}"} for index, record in enumerate(caplog.records)]
+    events, skipped = mon.parse_events(rows)
+    assert (len(events), skipped) == (len(rows), 0)
+
+    text = "'Something went wrong. Try 'reloading' | url=x'"
+    screen = f"title='a's | \"b\" (1) / X' url=https://x.com/a/status/1?s=20 article=2 tweetText=2 primaryColumn=Y text={text}"
+    closed = f"title=? url=https://x.com/a/status/1?s=20 article=2 tweetText=2 primaryColumn=Y text={text}"
+    assert [(event.kind, *event.values) for event in events] == [
+        ("long_post", url("a", 1)), ("long_timeout", "1", "2", url("a", 1), screen), ("long_retry_ok", url("a", 1)),
+        ("long_post", url("a", 2)), ("long_timeout", "1", "2", url("a", 2), screen), ("long_retry_limit",),
+        ("long_timeout", "2", "2", url("a", 2), screen), ("long_failed", url("a", 2), None),
+        ("long_post", url("a", 3)), ("long_timeout", "1", "1", url("a", 3), closed), ("long_failed", url("a", 3), None),
+        ("long_failure_limit",), ("long_failed", url("a", 4), "한도 초과로 열지 않음"),
+        ("profile_timeout", "1", "2", "b_1", closed), ("profile_retry_limit",), ("profile_retry_ok", "b_1"),
+        ("profile_timeout", "1", "1", "C2", closed),
+        ("result",), ("long_result", "4", "4", "1", "3", "1")]
+    parsed = {tuple(mon.parse_screen(event.values[-1]).values()) for event in events if event.kind.endswith("_timeout")}
+    assert parsed == {(title, "https://x.com/a/status/1?s=20", 2, 2, "Y", text[1:-1]) for title in ("a's | \"b\" (1) / X", None)}
+
+
+def test_each_new_line_matches_only_its_own_marker():
+    """한 줄에 표지가 둘 들어 있으면 규칙의 순서에 따라 다른 종류로 읽힐 수 있다 ('본문 실패' 와 '본문 실패 한도' 처럼 닮은 것)"""
+    logs = new_format_batch()
+    when = at("2026-12-10 22:50:00")
+    logs.retry_limit(when).failure_limit(when).profile_limit(when).timeout(when, url("a", 1)).done(when, "tweet", 1.0).failed(when, "tweet")
+    logs.account_failure(when, "a").add(when, "[a] 님으로부터 총 2개의 게시글을 수집했습니다.").add(when, "[b] 님의 게시글을 수집하지 못했습니다.")
+    found = [[marker for marker in mon.LOG_MARKERS if marker in row["text"]] for row in logs.rows]
+    assert {len(markers) for markers in found} == {1}
+    assert {markers[0] for markers in found} == set(mon.LOG_MARKERS)
+
+
+def test_every_marker_is_a_plain_quoted_phrase_in_the_filter():
+    """Cloud Logging 필터의 따옴표 안에서 뜻이 바뀌는 글자(따옴표, 역슬래시)가 표지에 없어야 한다"""
+    text = mon.build_filter(SERVICE, day("20261210"))
+    assert re.findall(r'textPayload:"([^"]*)"', text) == list(mon.LOG_MARKERS)
+    assert len(set(mon.LOG_MARKERS)) == len(mon.LOG_MARKERS) == 21
+    assert not any(ch in marker for marker in mon.LOG_MARKERS for ch in '"\\\n')
+    assert text.count('"') == 2 * (4 + 21) and text.count("(") == text.count(")") == 1
+
+
+def test_same_posts_across_the_deploy_on_one_day():
+    """
+    배포한 날: 앞 배치 둘은 옛 형식, 뒤 배치는 새 형식이고 같은 글이 양쪽에 나온다 (분류와 후보를 손으로 계산)
+    글 1=읽음→본문 실패, 2=ft timeout→재시도로 읽음, 3=ft timeout→본문 실패, 4=ft timeout→한도로 열지 않음,
+    5=읽음→(두 번째 배치) ft timeout→새 배치에는 안 나옴, 6=읽음→한도로 열지 않음, 7=새 배치에서만 본문 실패
+    """
+    logs = Logs()
+    later_batch(logs, [(10, url("a", 1), None), (30, url("a", 2), 16.0), (50, url("a", 3), 16.0), (70, url("a", 4), 16.0),
+                       (90, url("a", 5), None), (110, url("a", 6), None)], "2026-12-10 04:40:00", "old1")
+    later_batch(logs, [(10, url("a", 5), 16.0)], "2026-12-10 07:40:00", "old2")
+    start = at("2026-12-10 10:40:00")
+
+    def after(seconds):
+        return start + dt.timedelta(seconds=seconds)
+    logs.task(after(-1), "tweet", "new").driver(start, "new").profile(after(5), "a", "new")
+    for number, seconds, read in ((1, 10, False), (2, 50, True), (3, 80, False), (7, 120, False)):
+        logs.long(after(seconds), url("a", number), "new").long_timeout(after(seconds + 16), url("a", number), instance="new")
+        if read:
+            logs.retry_ok(after(seconds + 20), url("a", number), "new")
+        else:
+            logs.long_timeout(after(seconds + 32), url("a", number), attempt=2, instance="new")
+            logs.long_failed(after(seconds + 33), url("a", number), instance="new")
+    logs.long_failed(after(160), url("a", 4), opened=False, instance="new").long_failed(after(161), url("a", 6), opened=False, instance="new")
+    logs.result(after(200), "new").long_result(after(200), 6, 7, 1, 5, 2, "new")
+    report = mon.analyze(logs.rows)
+    assert counts(report["summary"]) == (11, 8, 72.73)
+    assert [(item["url"].split("/")[-1], item["outcome"], item["classification"]) for item in report["timeouts"]] == [
+        ("2", mon.OUTCOME_FT_SAVED, mon.CLASS_REREAD), ("3", mon.OUTCOME_FT_SAVED, mon.CLASS_NEVER_READ),
+        ("4", mon.OUTCOME_FT_SAVED, mon.CLASS_NEVER_READ), ("5", mon.OUTCOME_FT_SAVED, mon.CLASS_READ_BEFORE),
+        ("1", mon.OUTCOME_FAILED, mon.CLASS_KEPT), ("2", mon.OUTCOME_RETRY, None),
+        ("3", mon.OUTCOME_FAILED, mon.CLASS_NEVER_READ), ("7", mon.OUTCOME_FAILED, mon.CLASS_NEVER_READ)]
+    assert report["not_reread_urls"] == [url("a", 3), url("a", 4), url("a", 5), url("a", 7)]
+    assert report["long_post_result_check"] == {"batches": 1, "mismatched": []}
+
+
+def test_missing_lines_leave_a_trace_in_the_report():
+    """긴 글 줄이 하나라도 빠지면 '긴 글 결과' 대조에 드러난다. 어느 줄이 빠져도 리포트는 나온다"""
+    rows = new_format_batch().rows
+    for index, row in enumerate(rows):
+        report = mon.analyze(rows[:index] + rows[index + 1:])
+        assert mon.format_text(report)
+        if "[긴 글" in row["text"] or "긴 글을 발견" in row["text"]:
+            assert len(report["long_post_result_check"]["mismatched"]) == 1, row["text"]
+
+
+@pytest.mark.parametrize("read_before, classification", [(False, mon.CLASS_NEVER_READ), (True, mon.CLASS_KEPT)])
+def test_second_timeout_without_the_failed_line_is_unknown(read_before, classification):
+    """재시도도 시간 초과됐는데 본문 실패 줄이 빠졌다. 결말을 지어내지 않고, 저장되지 않은 것은 같으므로 분류는 본문 실패와 같다"""
+    logs = one_post_batch(("long_timeout", 26, [url("a", 1)], {}), ("long_timeout", 42, [url("a", 1), 2], {}))
+    if read_before:
+        later_batch(logs, [(10, url("a", 1), None)], "2026-12-10 04:40:00", "i0")
+    report = mon.analyze(logs.rows)
+    assert [(item["outcome"], item["classification"]) for item in report["timeouts"]] == [("결말 로그 없음", classification)]
+    assert report["not_reread_urls"] == ([] if read_before else [url("a", 1)])
+
+
+def test_new_format_lines_with_the_same_timestamp_are_attached():
+    """시각의 자릿수가 줄어 여는 줄과 시간 초과 줄의 시각이 같아져도 받은 순서대로 붙인다"""
+    report = mon.analyze(one_post_batch(("long_timeout", 10, [url("a", 1)], {}), ("retry_ok", 10, [url("a", 1)], {})).rows)
+    assert [(item["wait_seconds"], item["outcome"]) for item in report["timeouts"]] == [(0.0, "재시도로 읽음")]
+
+
+def test_merged_batches_count_a_limit_once_and_use_the_first_result():
+    """둘째 배치의 시작 줄이 빠져 두 배치의 줄이 한 배치로 보이는 경우"""
+    logs = one_post_batch(("retry_limit", 20, [], {}), ("long_result", 100, (1, 0, 0, 0), {}),
+                          ("retry_limit", 900, [], {}), ("long_result", 1000, (7, 0, 0, 0), {}))
+    report = mon.analyze(logs.rows)
+    assert report["summary"]["long_post_retry"]["retry_limit_batches"] == 1
+    assert report["long_post_result_check"] == {"batches": 1, "mismatched": []}
+
+
+def test_no_retry_leaves_the_rate_empty():
+    """새 형식인데 시간 초과가 없던 기간. 재시도로 읽힌 비율은 0% 가 아니라 없는 값이다"""
+    report = mon.analyze(one_post_batch(("long_result", 100, (1, 0, 0, 0), {})).rows)
+    assert report["summary"]["long_post_retry"]["read_pct"] is None
+    assert "긴 글 재시도 0건 가운데 0건을 읽음 (-), 본문 실패 0건" in mon.format_text(report)
+
+
+def test_profile_screen_has_the_account_of_its_own_line():
+    """'프로필 페이지를 엽니다' 줄이 빠져도 앞 계정의 이름을 쓰지 않는다"""
+    report = mon.analyze(one_post_batch(("profile_timeout", 30, ["b"], {})).rows)
+    assert [item["account"] for item in report["screens"]] == ["b"]
+
+
+@pytest.mark.parametrize("line, shown", [("retry_ok", "재시도로 읽음 1, 본문 실패 0"), ("long_failed", "재시도로 읽음 0, 본문 실패 1")])
+def test_trend_text_shows_the_day_with_only_one_kind_of_outcome(line, shown):
+    logs = one_post_batch(("long_timeout", 26, [url("a", 1)], {}), (line, 50, [url("a", 1)], {}))
+    assert shown in mon.format_text(mon.analyze(logs.rows)).split("[2]")[1].split("[3]")[0]
 
 
 # ============================================================
@@ -2166,3 +2335,29 @@ def test_offline_warning_counts_only_the_days_that_can_be_fetched(tmp_path, capl
         assert run_main(tmp_path, "--since", "20261110", "--until", "20261211", "--offline") == 0
     told = {record.levelno: record.getMessage() for record in caplog.records if "예전 표지" in record.getMessage()}
     assert "2일" in told[logging.WARNING] and "2일" in told[logging.INFO]
+
+
+def test_incomplete_old_marker_day_is_planned_as_an_ordinary_fetch():
+    """어차피 받아야 하는 미완료 일자는 '표지가 바뀌어 다시 받는 일자'로 보지 않는다 (먼저 받고, 0줄이어도 표지를 적지 않는다)"""
+    old, now = {"markers": OLD_MARKERS, "lines": []}, NOW
+    days = [day("20261210"), day("20261211"), day("20261212")]
+    caches = {days[0]: {**old, "complete": True}, days[1]: {**old, "complete": False}}
+    plans = mon.plan_days(days, caches, now)
+    assert [(plan.action, plan.for_markers) for plan in plans] == [("fetch", True), ("fetch", False), ("fetch", False)]
+    refetch = mon.plan_days(days, caches, now, refetch=True)
+    assert [(plan.action, plan.for_markers) for plan in refetch] == [("fetch", False)] * 3
+
+
+def test_wrong_gcloud_setting_with_an_incomplete_today_requests_two_days(tmp_path, caplog):
+    """오늘(미완료)이 있으면 오늘과 가장 최근 일자까지 두 번만 요청한다. 캐시 파일은 하나도 바뀌지 않는다"""
+    days = ["20261208", "20261209", "20261210", "20261211"]
+    old_marker_caches(tmp_path, days)
+    old_marker_caches(tmp_path, ["20261212"])
+    today = mon.cache_path(str(tmp_path), day("20261212"))
+    mon.write_cache(today, {**mon.load_cache(today), "complete": False})
+    before = {ymd: read_bytes(mon.cache_path(str(tmp_path), day(ymd))) for ymd in [*days, "20261212"]}
+    wrong = FakeGcloud()
+    assert run_main(tmp_path, "--since", days[0], "--until", "20261212", gcloud=wrong) == 0
+    assert wrong.days == ["20261212", "20261211"]
+    assert "남은 3일" in caplog.text
+    assert {ymd: read_bytes(mon.cache_path(str(tmp_path), day(ymd))) for ymd in before} == before
