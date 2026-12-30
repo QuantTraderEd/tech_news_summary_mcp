@@ -166,6 +166,10 @@ LONG_POST_FAILURE_LIMIT = 5   # 실행당 본문 실패 건수 한도. 닿으면
 # 예전 버전이 긴 글을 읽지 못했을 때 본문으로 저장하던 실패 표지. 수집기는 더는 이 값을 만들지 않습니다.
 # 저장된 글과 예전 수집 파일에 남은 값을 알아보는 데만 씁니다. (is_long_text_failed_text)
 LONG_TEXT_FAILED_TEXT = "ft timeout"
+# --- 프로필 화면 열기 ---
+# 프로필 화면(primaryColumn)이 시간 안에 나타나지 않으면 같은 주소를 다시 엽니다. (긴 글 시간 초과와 같은 시간대에 나는 문제)
+PROFILE_MAX_TRIES = 2         # 계정 1명의 프로필을 여는 최대 횟수 (첫 시도 + 재시도 1회)
+PROFILE_RETRY_LIMIT = 5       # 실행당 프로필 재시도 횟수 한도. 다 쓰면 남은 계정은 한 번만 엽니다. (늘어나는 시간을 약 80초로 묶음)
 # 화면 상태 진단(describe_screen)에 남기는 제목·화면 글자의 최대 길이
 SCREEN_TEXT_MAX_CHARS = 80
 # 설정 파일 이름
@@ -273,6 +277,10 @@ class TweetScraper:
         self.long_post_retry_ok_count = 0    # 재시도로 읽은 긴 글 수
         self.long_post_failed_count = 0      # 본문 실패 건수 (한도로 열지 않은 글 포함)
         self.long_post_not_opened_count = 0  # 본문 실패 한도 때문에 열지 않은 긴 글 수
+        # 프로필 화면 집계 (실행 1회). 재시도 횟수는 한도 판정에 씁니다. (_open_profile_page)
+        self.profile_timeout_count = 0       # 시간 초과 횟수 (시도마다 셈)
+        self.profile_retry_count = 0         # 재시도 횟수
+        self.profile_retry_ok_count = 0      # 재시도로 열린 계정 수
         self.end_date = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24)
         self.start_date = self.end_date - dt.timedelta(days=2)
         # 쿠키 로그인 확인 실패 시 저장한 화면 소스 파일 경로 (저장하지 않았으면 None)
@@ -984,10 +992,43 @@ class TweetScraper:
                 logger.warning(f"plz checkup post: {post_url} | {timestamp}")
             return POST_STATUS_ERROR, None
 
+    def _open_profile_page(self, target_username: str):
+        """
+        프로필 주소를 열고 화면(primaryColumn)이 나타날 때까지 기다립니다.
+        - 화면이 시간 안에 나타나지 않으면(TimeoutException) 화면 상태를 '[프로필 시간 초과]' WARNING 으로 남기고 같은 창에서
+          같은 주소를 다시 엽니다. 모두 PROFILE_MAX_TRIES 번까지이고, 실행의 재시도 횟수가 PROFILE_RETRY_LIMIT 에 닿은 뒤에는
+          한 번만 엽니다.
+        - 마지막 시도도 시간 초과이면 TimeoutException 을 그대로 올립니다. (호출하는 쪽이 그 계정의 실패로 셈)
+        - 주소를 여는 호출(driver.get)의 예외와 시간 초과가 아닌 예외는 재시도하지 않고 그대로 올립니다.
+        """
+        profile_url = f"https://x.com/{target_username}"
+        max_tries = PROFILE_MAX_TRIES if self.profile_retry_count < PROFILE_RETRY_LIMIT else 1
+        for attempt in range(1, max_tries + 1):
+            if attempt > 1:
+                self.profile_retry_count += 1
+                if self.profile_retry_count == PROFILE_RETRY_LIMIT:
+                    logger.warning(f"[프로필 재시도 한도] 프로필 재시도를 {PROFILE_RETRY_LIMIT}번 써서 "
+                                   "남은 계정은 한 번만 엽니다.")
+            self.driver.get(profile_url)
+            try:
+                self.wait.until(EC.presence_of_element_located((By.XPATH, "//div[@data-testid='primaryColumn']")))
+            except TimeoutException:
+                self.profile_timeout_count += 1
+                logger.warning(f"[프로필 시간 초과] 시도 {attempt}/{max_tries} {target_username} | {self.describe_screen()}")
+                if attempt == max_tries:
+                    raise
+                continue
+
+            if attempt > 1:
+                self.profile_retry_ok_count += 1
+                logger.info(f"[프로필 재시도 성공] {target_username}")
+            return
+
     def scrape_user_post(self, target_username: str) -> int:
         """
         특정 사용자의 프로필 페이지로 이동하여 게시글을 수집하고 파일로 저장합니다.
         시작할 때 그 사용자의 예전 수집 파일을 지우므로, 글이 0건이거나 도중에 예외가 나면 파일이 남지 않습니다.
+        프로필 화면이 시간 안에 나타나지 않으면 한 번 더 열고, 그래도 나타나지 않으면 TimeoutException 을 올립니다. (_open_profile_page)
         :return: 수집한 게시글 수 (0 이상)
         """
         remove_stale_posts_file(self._get_data_dir(), target_username)
@@ -995,10 +1036,7 @@ class TweetScraper:
         # --- 프로필 페이지로 이동 ---
         logger.info("-" * 40)
         logger.info(f"[{target_username}] 님의 프로필 페이지를 엽니다...")
-        profile_url = f"https://x.com/{target_username}"
-        self.driver.get(profile_url)
-
-        self.wait.until(EC.presence_of_element_located((By.XPATH, "//div[@data-testid='primaryColumn']")))
+        self._open_profile_page(target_username)
         logger.info(f"[{target_username}] 님의 프로필 페이지 로딩 완료!")
 
         # --- 프로필 정보 추출 및 출력 ---

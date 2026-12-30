@@ -2273,6 +2273,322 @@ def test_log_scrape_summary_adds_long_post_line(
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [(summary_level, summary), (level, expected)]
 
 
+# --- 프로필 화면 시간 초과: 한 번 다시 열기, 실행 단위 재시도 한도 ---
+# (가짜 드라이버만 사용하며, 실제 브라우저·x.com 에 접근하지 않는다)
+
+PROFILE_TIMEOUT_PREFIX = "[프로필 시간 초과]"
+PROFILE_RETRY_OK_PREFIX = "[프로필 재시도 성공]"
+PROFILE_RETRY_LIMIT_PREFIX = "[프로필 재시도 한도]"
+PRIMARY_COLUMN_XPATH = "//div[@data-testid='primaryColumn']"
+USER_NAME_XPATH = "//div[@data-testid='UserName']//span[1]//span[1]"
+TIMELINE_XPATH = "//div[@data-testid='cellInnerDiv']"
+
+
+def waited_xpath(condition) -> str:
+    """wait.until 에 넘긴 presence_of_element_located 조건이 찾는 XPath"""
+    probe = MagicMock()
+    condition(probe)
+    return probe.find_element.call_args.args[1]
+
+
+class FakeProfiles:
+    """
+    프로필 화면의 대역.
+    - results: 계정 -> 프로필을 열 때마다 primaryColumn 대기에서 차례로 쓸 결과 (None 이면 나타남, 예외이면 그 예외).
+      없는 계정은 늘 나타난다. 목록보다 여러 번 열면 AssertionError 다.
+    - articles: 계정 -> 게시글 목록 (스크롤마다 같은 목록)
+    - screen_error: 프로필이 나타나기 전에 화면(제목·주소·요소)을 읽으면 나는 예외 (진단 실패용)
+    - other_waits: XPath -> primaryColumn 이 아닌 대기에서 나는 예외
+    - opened: 연 계정, waits: 기다린 XPath (모두 순서대로)
+    """
+
+    def __init__(self, scraper, results=None, articles=None, screen_error=None, other_waits=None):
+        self.results = {user: list(items) for user, items in (results or {}).items()}
+        self.articles = articles or {}
+        self.screen_error = screen_error
+        self.other_waits = other_waits or {}
+        self.opened = []
+        self.waits = []
+        self.loaded = False
+        driver = scraper.driver
+        driver.get.side_effect = self._get
+        driver.find_elements.side_effect = self._find_elements
+        driver.find_element.side_effect = lambda by, name: self._read_screen(MagicMock(text="화면 글자"))
+        type(driver).title = PropertyMock(side_effect=lambda: self._read_screen("프로필 / X"))
+        type(driver).current_url = PropertyMock(side_effect=lambda: self._read_screen(f"https://x.com/{self.opened[-1]}"))
+        scraper.wait.until.side_effect = self._until
+
+    def _read_screen(self, value):
+        if self.screen_error is not None and not self.loaded:
+            raise self.screen_error
+        return value
+
+    def _get(self, url):
+        assert url.startswith("https://x.com/")
+        self.opened.append(url[len("https://x.com/"):])
+        self.loaded = False
+
+    def _until(self, condition):
+        xpath = waited_xpath(condition)
+        self.waits.append(xpath)
+        if xpath != PRIMARY_COLUMN_XPATH:
+            if xpath in self.other_waits:
+                raise self.other_waits[xpath]
+            return MagicMock(text="이름")
+        user = self.opened[-1]
+        if user in self.results:
+            assert self.results[user], f"예상하지 않은 프로필 열기: {user}"
+            result = self.results[user].pop(0)
+            if result is not None:
+                raise result
+        self.loaded = True
+        return MagicMock()
+
+    def _find_elements(self, by, xpath):
+        self._read_screen(None)
+        return self.articles.get(self.opened[-1], []) if self.loaded and xpath == PROFILE_ARTICLE_XPATH else []
+
+
+def profile_counts(scraper) -> tuple:
+    """프로필 집계 (시간 초과 횟수, 재시도 횟수, 재시도로 열린 계정 수)"""
+    return scraper.profile_timeout_count, scraper.profile_retry_count, scraper.profile_retry_ok_count
+
+
+def profile_screen(user) -> str:
+    return f"title='프로필 / X' url=https://x.com/{user} article=0 tweetText=0 primaryColumn=N text='화면 글자'"
+
+
+def test_profile_constants():
+    assert tsp.PROFILE_MAX_TRIES == 2
+    assert tsp.PROFILE_RETRY_LIMIT == 5
+
+
+def test_profile_first_try_keeps_browser_calls_and_logs(scraper, no_sleep, tmp_path, caplog):
+    """첫 시도에 열리면 브라우저 호출의 순서·횟수와 로그가 재시도를 넣기 전과 같고 집계는 0 이다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    profiles = FakeProfiles(scraper, articles={"user_a": [short_article(1)]})
+
+    with caplog.at_level(logging.INFO):
+        assert scraper.scrape_user_post("user_a") == 1
+
+    scroll = [call.find_elements(By.XPATH, PROFILE_ARTICLE_XPATH),
+              call.execute_script("window.scrollTo(0, document.body.scrollHeight);")]
+    assert scraper.driver.mock_calls == [
+        call.get("https://x.com/user_a"),
+        call.find_elements(By.XPATH, "//div[@data-testid='UserDescription']")] + scroll * tsp.SCROLL_COUNT
+    assert profiles.waits == [PRIMARY_COLUMN_XPATH, USER_NAME_XPATH, TIMELINE_XPATH]
+    assert len(no_sleep.call_args_list) == 1 + tsp.SCROLL_COUNT and no_sleep.call_args_list[0] == call(5)
+    logs = [r.getMessage() for r in caplog.records]
+    assert logs[:6] == ["-" * 40, "[user_a] 님의 프로필 페이지를 엽니다...", "[user_a] 님의 프로필 페이지 로딩 완료!",
+                        "이름: 이름", "소개글이 없습니다.", "타임라인 콘텐츠가 로드될 때까지 대기합니다..."]
+    assert not any(m.startswith("[프로필") for m in logs)
+    assert messages(caplog, logging.WARNING) == []
+    assert profile_counts(scraper) == (0, 0, 0)
+
+
+def test_profile_retry_opens_and_collects(scraper, no_sleep, tmp_path, caplog):
+    """첫 시도가 시간 초과이면 같은 주소를 쉬지 않고 한 번 더 열어 정상으로 수집한다. 계정은 성공으로 센다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    profiles = FakeProfiles(scraper, {"user_a": [TIMED_OUT, None]}, {"user_a": [short_article(1), short_article(2)]})
+
+    with caplog.at_level(logging.INFO):
+        assert scraper.scrape_target_users(["user_a"], "20250628") == 2
+
+    assert profiles.opened == ["user_a", "user_a"]
+    assert profiles.waits == [PRIMARY_COLUMN_XPATH, PRIMARY_COLUMN_XPATH, USER_NAME_XPATH, TIMELINE_XPATH]
+    scraper.driver.switch_to.new_window.assert_not_called()          # 같은 창에서 다시 연다
+    assert len(no_sleep.call_args_list) == 1 + tsp.SCROLL_COUNT      # 재시도 앞에 따로 쉬지 않는다
+    assert saved_ids(tmp_path / "data" / "user_a_posts.json") == ["1", "2"]
+    logs = [r.getMessage() for r in caplog.records]
+    assert logs[:5] == ["-" * 40, "[user_a] 님의 프로필 페이지를 엽니다...",
+                        f"[프로필 시간 초과] 시도 1/2 user_a | {profile_screen('user_a')}",
+                        "[프로필 재시도 성공] user_a", "[user_a] 님의 프로필 페이지 로딩 완료!"]
+    assert sum("프로필 페이지를 엽니다" in m for m in logs) == 1
+    assert [r.levelno for r in caplog.records[2:4]] == [logging.WARNING, logging.INFO]
+    assert messages(caplog, logging.ERROR) == []
+    assert logs[-2:] == ["수집 결과: 대상 1명, 성공 1명, 실패 0명 (실패한 사용자: 없음), 게시글 합계 2건",
+                         "긴 글 결과: 긴 글 0건, 시간 초과 0번, 재시도로 읽음 0건, 본문 실패 0건"]
+    assert profile_counts(scraper) == (1, 1, 1)
+
+
+def test_profile_both_tries_timeout_raises(scraper, no_sleep, tmp_path, caplog):
+    """두 번 모두 시간 초과이면 마지막 TimeoutException 을 그대로 올린다. 예전 수집 파일은 남지 않는다."""
+    stale = put_stale_file(tmp_path / "data", "user_a")
+    last = TimeoutException("second")
+    profiles = FakeProfiles(scraper, {"user_a": [TIMED_OUT, last]})
+
+    with caplog.at_level(logging.INFO), pytest.raises(TimeoutException) as exc_info:
+        scraper.scrape_user_post("user_a")
+
+    assert exc_info.value is last
+    assert profiles.opened == ["user_a", "user_a"] and profiles.waits == [PRIMARY_COLUMN_XPATH] * 2
+    assert messages(caplog, logging.WARNING) == [
+        f"[프로필 시간 초과] 시도 1/2 user_a | {profile_screen('user_a')}",
+        f"[프로필 시간 초과] 시도 2/2 user_a | {profile_screen('user_a')}"]
+    assert all_messages(caplog, PROFILE_RETRY_OK_PREFIX) == []
+    assert not stale.exists()
+    assert profile_counts(scraper) == (2, 1, 0)
+
+
+def test_profile_failure_counts_one_consecutive_failure_and_retry_success_resets(scraper, no_sleep, tmp_path, caplog):
+    """두 번 모두 시간 초과인 계정만 실패로 센다. 재시도로 열린 계정은 성공이라 연속 실패 수가 0 으로 돌아간다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    failed = [TIMED_OUT, TIMED_OUT]
+    profiles = FakeProfiles(scraper, {"a": failed, "b": failed, "c": [TIMED_OUT, None], "d": failed},
+                            {"c": [short_article(1)], "e": [short_article(2)]})
+
+    with patch.object(scraper, "is_logged_in") as mock_check:
+        assert scraper.scrape_target_users(["a", "b", "c", "d", "e"], "20250628") == 2
+
+    assert profiles.opened == ["a", "a", "b", "b", "c", "c", "d", "d", "e"]
+    mock_check.assert_not_called()
+    errors = messages(caplog, logging.ERROR)
+    assert [m.split(":")[0] for m in errors] == [
+        f"[{user}] 님의 게시글 수집 중 오류가 발생해 건너뜁니다. (연속 실패 {n}/{tsp.MAX_CONSECUTIVE_SCRAPE_FAILURES})"
+        for user, n in (("a", 1), ("b", 2), ("d", 1))]
+
+
+def test_profile_three_accounts_failing_abort_as_before(scraper, no_sleep, caplog):
+    """세 계정이 이어서 두 번 모두 시간 초과이면 지금처럼 중단한다. 프로필은 계정마다 두 번 연다."""
+    failed = [TIMED_OUT, TIMED_OUT]
+    profiles = FakeProfiles(scraper, {"a": failed, "b": failed, "c": failed})
+
+    with patch.object(scraper, "is_logged_in", return_value=True) as mock_check:
+        with pytest.raises(Exception, match=r"\[수집 연속 실패\] 연속 3명"):
+            scraper.scrape_target_users(["a", "b", "c", "d"], "20250628")
+
+    assert profiles.opened == ["a", "a", "b", "b", "c", "c"]
+    mock_check.assert_called_once()
+
+
+def test_profile_retry_limit_allows_single_try_afterwards(scraper, no_sleep, caplog):
+    """재시도를 한도만큼 쓰면 그 뒤 계정은 한 번만 연다(시도 1/1). 한도 로그는 한도에 닿을 때 한 번만 남긴다."""
+    limit = tsp.PROFILE_RETRY_LIMIT
+    results = {f"r{n}": [TIMED_OUT, None] for n in range(1, limit + 1)}
+    results.update({"x": [TIMED_OUT], "y": [None], "z": [TIMED_OUT]})
+    profiles = FakeProfiles(scraper, results)
+
+    for n in range(1, limit):
+        scraper.scrape_user_post(f"r{n}")
+    assert all_messages(caplog, PROFILE_RETRY_LIMIT_PREFIX) == []
+
+    # 한도의 마지막 재시도: 이 계정은 두 번 연다
+    scraper.scrape_user_post(f"r{limit}")
+    assert [m for m in messages(caplog, logging.WARNING) if m.startswith(PROFILE_RETRY_LIMIT_PREFIX)] == [
+        f"[프로필 재시도 한도] 프로필 재시도를 {limit}번 써서 남은 계정은 한 번만 엽니다."]
+
+    caplog.clear()
+    with pytest.raises(TimeoutException):
+        scraper.scrape_user_post("x")
+    scraper.scrape_user_post("y")
+    with pytest.raises(TimeoutException):
+        scraper.scrape_user_post("z")
+
+    assert profiles.opened[2 * limit:] == ["x", "y", "z"]
+    assert [m.split(" | ")[0] for m in all_messages(caplog, PROFILE_TIMEOUT_PREFIX)] == [
+        "[프로필 시간 초과] 시도 1/1 x", "[프로필 시간 초과] 시도 1/1 z"]
+    assert all_messages(caplog, PROFILE_RETRY_LIMIT_PREFIX) == []
+    assert profile_counts(scraper) == (limit + 2, limit, limit)
+
+
+@pytest.mark.parametrize("results, times", [
+    ([RuntimeError("driver crashed")], 1),
+    ([NoSuchElementException("driver crashed")], 1),
+    ([TIMED_OUT, RuntimeError("driver crashed")], 2),
+])
+def test_profile_other_exception_is_not_retried(scraper, no_sleep, caplog, results, times):
+    """시간 초과가 아닌 예외는 재시도하지 않고 그대로 올린다."""
+    profiles = FakeProfiles(scraper, {"user_a": results})
+
+    with pytest.raises(type(results[-1]), match="driver crashed"):
+        scraper.scrape_user_post("user_a")
+
+    assert profiles.opened == ["user_a"] * times
+    assert len(all_messages(caplog, PROFILE_TIMEOUT_PREFIX)) == times - 1
+
+
+def test_profile_timeout_of_page_open_is_not_retried(scraper, no_sleep, caplog):
+    """주소를 여는 호출(driver.get) 자체의 시간 초과는 대상이 아니다. 지금처럼 바로 올린다."""
+    scraper.driver.get.side_effect = TimeoutException("page load")
+
+    with pytest.raises(TimeoutException, match="page load"):
+        scraper.scrape_user_post("user_a")
+
+    scraper.driver.get.assert_called_once_with("https://x.com/user_a")
+    assert all_messages(caplog, "[프로필") == []
+    assert profile_counts(scraper) == (0, 0, 0)
+
+
+def test_profile_timeline_timeout_is_not_retried(scraper, no_sleep, caplog):
+    """프로필이 열린 뒤의 대기는 전과 같다: 이름은 경고만 남기고, 타임라인은 재시도 없이 예외를 올린다."""
+    profiles = FakeProfiles(scraper, other_waits={USER_NAME_XPATH: TimeoutException("name"),
+                                                  TIMELINE_XPATH: TimeoutException("timeline")})
+
+    with pytest.raises(TimeoutException, match="timeline"):
+        scraper.scrape_user_post("user_a")
+
+    assert profiles.opened == ["user_a"]
+    assert messages(caplog, logging.WARNING) == ["이름을 찾을 수 없습니다."]
+
+
+@pytest.mark.parametrize("screen_error", [RuntimeError("tab crashed"), TimeoutException("diag timeout")])
+def test_profile_flow_is_same_when_diagnosis_fails(scraper, no_sleep, tmp_path, caplog, screen_error):
+    """화면 상태를 하나도 읽지 못해도 재시도·실패 판정이 그대로다. 올라가는 예외도 대기의 시간 초과다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    last = TimeoutException("second")
+    profiles = FakeProfiles(scraper, {"user_a": [TIMED_OUT, None], "user_b": [TIMED_OUT, last]},
+                            {"user_a": [short_article(1)]}, screen_error=screen_error)
+
+    assert scraper.scrape_user_post("user_a") == 1
+    with pytest.raises(TimeoutException) as exc_info:
+        scraper.scrape_user_post("user_b")
+
+    assert exc_info.value is last
+    assert profiles.opened == ["user_a", "user_a", "user_b", "user_b"]
+    unread = "title=? url=? article=? tweetText=? primaryColumn=? text=?"
+    assert all_messages(caplog, PROFILE_TIMEOUT_PREFIX) == [
+        f"[프로필 시간 초과] 시도 {attempt}/2 {user} | {unread}"
+        for user, attempt in (("user_a", 1), ("user_b", 1), ("user_b", 2))]
+
+
+@pytest.mark.parametrize("second, exit_code", [(None, None), (TIMED_OUT, 1)])
+def test_main_single_user_mode_retries_profile(main_env, no_sleep, tmp_path, monkeypatch, second, exit_code):
+    """단일 계정 실행도 같다: 재시도에 열리면 정상 종료하고, 두 번 모두 시간 초과이면 종료 코드 1 이다."""
+    set_webdriver = tsp.TweetScraper.set_webdriver
+    made = []
+
+    def set_webdriver_with_profiles(self):
+        set_webdriver(self)
+        made.append(FakeProfiles(self, {"user_a": [TIMED_OUT, second]}, {"user_a": [recent_article("user_a", 7)]}))
+    monkeypatch.setattr(tsp.TweetScraper, "set_webdriver", set_webdriver_with_profiles)
+
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=True):
+        if exit_code is None:
+            tsp.main(TODAY_YMD, tweet_username="user_a", data_dir=str(tmp_path))
+        else:
+            with pytest.raises(SystemExit) as exc_info:
+                tsp.main(TODAY_YMD, tweet_username="user_a", data_dir=str(tmp_path))
+            assert exc_info.value.code == exit_code
+
+    assert made[0].opened == ["user_a", "user_a"]
+    saved = tmp_path / "user_a_posts.json"
+    assert saved_ids(saved) == ["7"] if exit_code is None else not saved.exists()
+    main_env.quit.assert_called_once()
+
+
+def test_reset_long_post_counts_keeps_profile_counts(scraper):
+    """긴 글 집계 되돌리기는 프로필 집계를 건드리지 않는다."""
+    scraper.profile_timeout_count, scraper.profile_retry_count, scraper.profile_retry_ok_count = 3, 2, 1
+
+    scraper.reset_long_post_counts()
+
+    assert profile_counts(scraper) == (3, 2, 1)
+
+
 def test_extract_post_data_short_post_does_not_open_tab(scraper):
     """Show more 가 없는 글은 새 탭을 열거나 닫지 않는다."""
     epd_scraper(scraper)
