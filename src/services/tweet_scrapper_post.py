@@ -158,6 +158,8 @@ POST_STATUS_LONG_TEXT_FAILED = "long_text_failed"  # 긴 글의 본문을 끝내
 # --- 긴 글(Show more / 더 보기) 읽기 ---
 # 상세 화면의 본문이 시간 안에 나타나지 않으면 새 탭으로 다시 엽니다. 화면이 늦게 뜨는 것이 아니라 끝내 뜨지 않는 경우이고
 # 바로 다음에 연 화면은 읽히므로(2026-12 운영 로그), 대기 시간을 늘리지 않고 다시 여는 방법을 씁니다.
+# 아래 한도의 "실행"은 일일 수집에서는 실행 1회입니다. 과거 일자 수집기(tweet_scrapper_history)는 객체 하나로 여러 유저·일자를
+# 수집하므로 유저·일자마다 새로 셉니다. (reset_long_post_counts)
 LONG_POST_MAX_TRIES = 2       # 긴 글 1건을 여는 최대 횟수 (첫 시도 + 재시도 1회)
 LONG_POST_RETRY_LIMIT = 10    # 실행당 재시도 횟수 한도. 다 쓰면 남은 긴 글은 한 번만 엽니다.
 LONG_POST_FAILURE_LIMIT = 5   # 실행당 본문 실패 건수 한도. 닿으면 남은 긴 글은 새 탭을 열지 않습니다.
@@ -787,6 +789,19 @@ class TweetScraper:
                 value = "?"
             parts.append(f"{name}={value}")
         return " ".join(parts)
+
+    def reset_long_post_counts(self):
+        """
+        긴 글 집계(long_post_*)를 모두 0 으로 되돌립니다. 재시도 한도와 본문 실패 한도도 처음부터 다시 셉니다.
+        객체 하나로 여러 유저·일자를 수집하는 과거 일자 수집기(tweet_scrapper_history)가 유저·일자마다 부릅니다.
+        일일 수집은 실행 전체를 한 번에 세므로 부르지 않습니다. (집계 속성의 뜻은 __init__ 참고. 속성을 더하면 여기에도 더함)
+        """
+        self.long_post_count = 0
+        self.long_post_timeout_count = 0
+        self.long_post_retry_count = 0
+        self.long_post_retry_ok_count = 0
+        self.long_post_failed_count = 0
+        self.long_post_not_opened_count = 0
 
     def _fail_long_post(self, post_url: str, timestamp: str, note: str = "") -> tuple:
         """

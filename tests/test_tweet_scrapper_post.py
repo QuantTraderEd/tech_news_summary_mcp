@@ -2034,6 +2034,33 @@ def test_long_post_limits_are_per_scraper(scraper, no_sleep):
     assert long_post_counts(TweetScraper()) == make_counts()
 
 
+def test_reset_long_post_counts_zeroes_every_count(scraper):
+    """되돌리기는 __init__ 이 만드는 긴 글 집계 속성을 빠짐없이 0 으로 만들고, 다른 속성은 만들거나 바꾸지 않는다."""
+    names = [name for name in vars(TweetScraper()) if name.startswith("long_post_")]
+    assert len(names) == len(make_counts())
+    for value, name in enumerate(names, start=1):
+        setattr(scraper, name, value)
+    others = {name: value for name, value in vars(scraper).items() if name not in names}
+
+    scraper.reset_long_post_counts()
+
+    assert {name: getattr(scraper, name) for name in names} == {name: 0 for name in names}
+    assert {name: value for name, value in vars(scraper).items() if name not in names} == others
+
+
+def test_scrape_target_users_accumulates_long_post_counts(scraper, no_sleep, tmp_path, caplog):
+    """일일 수집은 계정이 바뀌어도 긴 글 집계를 되돌리지 않고 실행 전체로 센다."""
+    epd_scraper(scraper)
+    (tmp_path / "data").mkdir()
+    FakeLongPostTabs(scraper, {1: [TIMED_OUT] * 4}, articles=[long_article(1), short_article(2)])
+
+    with caplog.at_level(logging.INFO):
+        assert scraper.scrape_target_users(["user_a", "user_b"], "20250628") == 2
+
+    assert all_messages(caplog, "긴 글 결과:") == [
+        "긴 글 결과: 긴 글 2건, 시간 초과 4번, 재시도로 읽음 0건, 본문 실패 2건"]
+
+
 @pytest.mark.parametrize("fail_at", ["body", "detail_article"])
 def test_long_post_retry_repeats_show_original_for_target(scraper, no_sleep, caplog, fail_at):
     """지정 계정: 재시도 화면도 다시 번역 상태이므로 번역 버튼 대기와 'Show original' 처리를 처음부터 다시 한다."""
