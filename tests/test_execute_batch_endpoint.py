@@ -1005,3 +1005,327 @@ def test_every_batch_type_of_the_schema_is_dispatched(client, fake_batches):
         assert response.status_code == 200, batch_type
         called = {name: fake.call_count for name, fake in fake_batches.items() if fake.called}
         assert called == {f"run_{batch_type}_batch": 1}, batch_type
+
+
+# ---------------------------------------------------------------------------
+# 정기 트윗 배치의 수집 실패 알림 (F3-2, src/services/batch_alert.py): 알림과 응답을 함께 본다
+# 실제 배치 함수를 거치고 수집·요약·상태 파일·전송은 가짜다. 웹훅 주소는 지어낸 값이다
+# ---------------------------------------------------------------------------
+from src.services import batch_alert  # noqa: E402
+from src.services.tweet_collect_report import AccountFailure, CollectAbort, CollectAborted, CollectReport  # noqa: E402
+
+ALERT_WEBHOOK = "http://127.0.0.1:1/hooks/SECRET-TOKEN"
+TWEET_SYNC_TYPES = SYNC_TYPES[1:]
+ABORT_REASON = "연속 3명의 게시글 수집이 실패했습니다. 로그인 상태는 정상이지만 수집을 중단합니다."
+REAL_MAKE_SENDER = batch_alert.make_sender
+
+
+class _AlertStore:
+    """상태를 메모리에 두는 가짜 저장소 (generation 이 0 이 아니라 켜짐 알림이 섞이지 않는다)"""
+
+    def __init__(self):
+        self.state = batch_alert.empty_state()
+
+    def load(self):
+        return self.state, 1
+
+    def save(self, state, generation):
+        self.state = state
+
+
+@pytest.fixture
+def alert(monkeypatch):
+    """웹훅을 설정하고 저장소와 전송을 가짜로 바꾼다. store 는 가짜 저장소, texts 는 보낸 글"""
+    store, texts = _AlertStore(), []
+    monkeypatch.setenv("MATTERMOST_WEBHOOK_URL", ALERT_WEBHOOK)
+    monkeypatch.setattr(batch_alert, "default_store", lambda: store)
+    monkeypatch.setattr(batch_alert, "make_sender", lambda url: texts.append)
+    return SimpleNamespace(store=store, texts=texts)
+
+
+@pytest.fixture
+def tweet_steps(client, monkeypatch, tmp_path):
+    """
+    실제 정기 트윗 배치를 /execute-batch 로 돌린다. cookies·collect·summarize 는 가짜 단계이고,
+    run(batch_type) 은 (응답, 배치 함수에서 올라온 예외 또는 None) 을 돌려준다.
+    """
+    steps = SimpleNamespace(cookies=MagicMock(return_value=True), collect=MagicMock(return_value=None),
+                            summarize=MagicMock(return_value=None))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(app_main, "download_tweet_cookies", steps.cookies)
+    monkeypatch.setattr(app_main.tweet_scrapper_post, "main", steps.collect)
+    monkeypatch.setattr(app_main.tweet_summarizer, "main", steps.summarize)
+    monkeypatch.setattr(app_main, "count_tweet_posts", MagicMock())
+
+    def run(batch_type="tweet"):
+        batch_name, raised = f"run_{batch_type}_batch", []
+
+        def recording_batch():
+            try:
+                REAL_BATCH_FUNCTIONS[batch_name]()
+            except BaseException as e:
+                raised.append(e)
+                raise
+
+        monkeypatch.setattr(app_main, batch_name, recording_batch)
+        response = client.post("/execute-batch", json={"batch_type": batch_type})
+        return response, raised[0] if raised else None
+
+    steps.run = run
+    return steps
+
+
+def _collect_report(failed=(), succeeded=("user1", "user2"), not_attempted=(), abort=None):
+    return CollectReport(collector="cookie", targets=[*failed, *succeeded, *not_attempted], succeeded=list(succeeded),
+                         failed=[AccountFailure(user, "TimeoutException") for user in failed], total_posts=18, abort=abort)
+
+
+def _aborted(reason=ABORT_REASON):
+    return CollectAborted(_collect_report(failed=["DrNHJ", "SawyerMerritt", "kakashiii111"], not_attempted=["user3"],
+                                          abort=CollectAbort("consecutive_failures", reason)))
+
+
+def _without_elapsed(response):
+    return response.status_code, {key: value for key, value in response.json().items() if key != "elapsed_sec"}
+
+
+def _assert_webhook_is_hidden(caplog, alert, response):
+    """웹훅 주소가 로그(traceback 포함), 응답 본문, 저장된 상태, 보낸 글 어디에도 없는지 본다"""
+    for text in (caplog.text, response.text, json.dumps(alert.store.state, ensure_ascii=False), *alert.texts):
+        assert "SECRET-TOKEN" not in text and ALERT_WEBHOOK not in text
+
+
+@pytest.mark.parametrize("batch_type, period_line", [
+    ("tweet", "- 다음 배치가 최근 18시간을 다시 수집합니다."),
+    ("tweet_2nd", "- 하루 두 번 도는 목록이라 약 6시간 구간의 글이 빠질 수 있습니다."),
+], ids=["tweet", "tweet_2nd"])
+def test_partial_failure_sends_one_alert_and_returns_200(caplog, alert, tweet_steps, batch_type, period_line):
+    tweet_steps.collect.return_value = _collect_report(failed=["wallstengine"])
+
+    response, raised = tweet_steps.run(batch_type)
+
+    assert _without_elapsed(response) == (200, {"batch_type": batch_type, "status": "completed"}) and raised is None
+    assert len(alert.texts) == 1
+    title, *lines = alert.texts[0].splitlines()
+    assert title.startswith(f"#### ⚠️ 트윗 수집 일부 실패: {batch_type} (")
+    assert lines == [
+        "- 대상 3명 중 실패 1명 (성공 2명, 게시글 18건)",
+        "  - `wallstengine`: `TimeoutException`",
+        period_line,
+        f"- 실행: `{batch_type}` · 수집기 `cookie` · 로그 검색어 `수집 결과:`",
+    ]
+    assert {name: run["status"] for name, run in alert.store.state["last_run"].items()} == {batch_type: "partial"}
+    assert (f"[수집 알림] batch_type={batch_type} outcome=partial notices=1 sent=1 pending=0 state=saved"
+            in _messages(caplog, logging.INFO))
+    _assert_webhook_is_hidden(caplog, alert, response)
+
+
+@pytest.mark.parametrize("batch_type", ["tweet", "tweet_2nd"])
+def test_collect_abort_sends_alert_with_reason_and_counts(caplog, alert, tweet_steps, batch_type):
+    aborted = _aborted()
+    tweet_steps.collect.side_effect = aborted
+
+    response, raised = tweet_steps.run(batch_type)
+
+    assert raised is aborted
+    assert response.status_code == 500
+    tweet_steps.summarize.assert_not_called()
+    assert len(alert.texts) == 1
+    title, *lines = alert.texts[0].splitlines()
+    assert title.startswith(f"#### ❌ 트윗 배치 실패: {batch_type} (")
+    assert lines == [
+        f"- 사유: `수집 연속 실패` — `{ABORT_REASON}`",
+        "- 수집: 대상 6명 중 성공 2명, 실패 3명(`DrNHJ`, `SawyerMerritt`, `kakashiii111`), 중단으로 미수집 1명",
+        "- 응답 500. 이 배치의 요약은 저장되지 않았습니다.",
+        f"- 실행: `{batch_type}` · 수집기 `cookie` · 로그 검색어 `[배치 실패]`",
+    ]
+    _assert_webhook_is_hidden(caplog, alert, response)
+
+
+@pytest.mark.parametrize("webhook", [None, ALERT_WEBHOOK], ids=["alert_off", "alert_on"])
+@pytest.mark.parametrize("reason, error", [
+    (ABORT_REASON, f"CollectAborted: {ABORT_REASON}"),
+    ("가" * 200, "CollectAborted: " + "가" * 184),      # 200자에서 자른다
+], ids=["short", "long"])
+def test_collect_abort_reason_is_shown_in_response_and_log(monkeypatch, caplog, alert, tweet_steps, reason, error, webhook):
+    """수집이 중단되면 error 가 SystemExit: 1 이 아니라 중단 사유다. 알림을 켰는지와 무관하다."""
+    if webhook is None:
+        monkeypatch.delenv("MATTERMOST_WEBHOOK_URL")
+    tweet_steps.collect.side_effect = _aborted(reason)
+
+    response, _ = tweet_steps.run()
+
+    assert _without_elapsed(response) == (500, {"batch_type": "tweet", "status": "failed", "error": error})
+    records = _failure_records(caplog)
+    assert len(records) == 1 and records[0].getMessage().endswith(f"s error={error}")
+    assert len(alert.texts) == (0 if webhook is None else 1)
+
+
+@pytest.mark.parametrize("batch_type", ["tweet", "tweet_2nd"])
+def test_cookie_download_failure_sends_alert_and_keeps_batch_failed(caplog, alert, tweet_steps, batch_type):
+    tweet_steps.cookies.return_value = False
+
+    response, raised = tweet_steps.run(batch_type)
+
+    message = "쿠키 파일(tweet_cookies.json)을 내려받지 못해 트윗을 수집하지 못했습니다."
+    assert type(raised) is app_main.BatchFailed and str(raised) == message
+    assert _without_elapsed(response) == (500, {"batch_type": batch_type, "status": "failed", "error": f"BatchFailed: {message}"})
+    tweet_steps.collect.assert_not_called()
+    assert len(alert.texts) == 1
+    assert alert.texts[0].splitlines()[1:] == [
+        "- 사유: `쿠키 파일 오류` — `쿠키 파일(tweet_cookies.json)을 내려받지 못했습니다`",
+        "- 응답 500. 이 배치의 요약은 저장되지 않았습니다.",
+        f"- 실행: `{batch_type}` · 로그 검색어 `[배치 실패]`",
+    ]
+    _assert_webhook_is_hidden(caplog, alert, response)
+
+
+@pytest.mark.parametrize("failure, error", [
+    (SystemExit(1), "SystemExit: 1"),       # 실제 요약기는 어떤 오류든 sys.exit(1) 로 끝낸다
+    (RuntimeError("누적 파일 저장이 충돌했습니다"), "RuntimeError: 누적 파일 저장이 충돌했습니다"),
+], ids=["exit_1", "exception"])
+@pytest.mark.parametrize("batch_type", ["tweet", "tweet_2nd"])
+def test_summary_failure_alert_has_exception_and_collect_counts(caplog, alert, tweet_steps, batch_type, failure, error):
+    """수집은 끝났으므로 그때까지의 수집 결과도 알림에 적는다. 요약은 계정마다 저장하므로 저장되지 않았다고 적지 않는다."""
+    tweet_steps.collect.return_value = _collect_report(failed=["wallstengine"])
+    tweet_steps.summarize.side_effect = failure
+
+    response, raised = tweet_steps.run(batch_type)
+
+    assert raised is failure
+    assert response.status_code == 500 and response.json()["error"] == error
+    assert len(alert.texts) == 1
+    title, *lines = alert.texts[0].splitlines()
+    assert title.startswith(f"#### ❌ 트윗 배치 실패: {batch_type} (")
+    assert lines == [
+        f"- 사유: `{error}`",
+        "- 수집: 대상 3명 중 성공 2명, 실패 1명(`wallstengine`)",
+        "- 응답 500. 수집 뒤 단계(번역/요약 등)에서 실패했습니다. 앞서 처리한 계정의 요약은 저장됐을 수 있습니다.",
+        f"- 실행: `{batch_type}` · 수집기 `cookie` · 로그 검색어 `[배치 실패]`",
+    ]
+    _assert_webhook_is_hidden(caplog, alert, response)
+
+
+@pytest.mark.parametrize("batch_type", ["tweet", "tweet_2nd"])
+def test_failure_after_summary_is_alerted_too(monkeypatch, caplog, alert, tweet_steps, batch_type):
+    """요약 뒤의 건수 집계도 감시 범위와 작업 폴더 안에서 돈다. 여기서 실패해도 500 이고 알림이 나간다."""
+    tweet_steps.collect.return_value = _collect_report()
+    failure, work_dir_exists = RuntimeError("집계 실패"), []
+
+    def failing_count(*args, data_dir, **kwargs):
+        work_dir_exists.append(os.path.isdir(data_dir))
+        raise failure
+
+    monkeypatch.setattr(app_main, "count_tweet_posts", failing_count)
+
+    response, raised = tweet_steps.run(batch_type)
+
+    assert raised is failure and response.status_code == 500
+    assert work_dir_exists == [True]
+    assert any(m.startswith(f"[{batch_type}] 작업 폴더: ") for m in _messages(caplog, logging.INFO))
+    assert len(alert.texts) == 1
+    assert alert.texts[0].splitlines()[1:] == [
+        "- 사유: `RuntimeError: 집계 실패`",
+        "- 수집: 대상 2명 중 성공 2명, 실패 0명",
+        "- 응답 500. 수집 뒤 단계(번역/요약 등)에서 실패했습니다. 앞서 처리한 계정의 요약은 저장됐을 수 있습니다.",
+        f"- 실행: `{batch_type}` · 수집기 `cookie` · 로그 검색어 `[배치 실패]`",
+    ]
+
+
+@pytest.mark.parametrize("raised_after_collect", [False, True], ids=["in_collect", "in_summary"])
+@pytest.mark.parametrize("failure, status_code", [
+    (None, 200),
+    (SystemExit(0), 200),
+    (SystemExit(None), 200),
+    (SystemExit(1), 500),
+    (SystemExit("문구"), 500),
+    (SystemExit(""), 500),
+    (RuntimeError("boom"), 500),
+    (app_main.BatchFailed("x"), 500),
+    (_aborted(), 500),
+    # 드문 code: 0 과 같은 값(False, 0.0)은 완료, 거짓이어도 0 이 아니면([]) 실패
+    (SystemExit(False), 200),
+    (SystemExit(0.0), 200),
+    (SystemExit(2), 500),
+    (SystemExit([]), 500),
+], ids=["returned", "exit_0", "exit_none", "exit_1", "exit_text", "exit_empty_text", "exception", "batch_failed",
+        "collect_aborted", "exit_false", "exit_zero_float", "exit_2", "exit_empty_list"])
+def test_alert_outcome_agrees_with_response(caplog, alert, tweet_steps, failure, status_code, raised_after_collect):
+    """
+    완료·실패의 기준은 run_batch_and_respond 와 batch_alert.describe_run 두 곳에 있다. 200 이면 정상이나 일부 실패, 500 이면 실패다.
+    (수집에서 올리면 수집 보고가 없고, 요약에서 올리면 실패한 계정이 든 보고가 있다)
+    """
+    if raised_after_collect:
+        tweet_steps.collect.return_value = _collect_report(failed=["wallstengine"])
+        tweet_steps.summarize.side_effect = failure
+    else:
+        tweet_steps.collect.side_effect = failure
+
+    response, raised = tweet_steps.run()
+
+    assert raised is failure
+    outcome = "failed" if status_code == 500 else "partial" if raised_after_collect else "ok"
+    assert (response.status_code, alert.store.state["last_run"]["tweet"]["status"]) == (status_code, outcome)
+    assert any(f" outcome={outcome} " in m for m in _messages(caplog, logging.INFO))
+    assert len(alert.texts) == (0 if outcome == "ok" else 1)
+
+
+def _raise_with_webhook(*args):
+    """주소가 문구에 든 예외 (로그에 옮기면 드러나게)"""
+    raise RuntimeError(f"{ALERT_WEBHOOK} 처리 실패")
+
+
+@pytest.mark.parametrize("collected, status_code", [(_collect_report(failed=["wallstengine"]), 200), (_aborted(), 500)],
+                         ids=["completed", "failed"])
+@pytest.mark.parametrize("broken, warnings", [
+    ("load", ["[수집 알림] 상태 파일을 읽지 못해 이번 알림만 보내 보고 저장하지 않습니다 (RuntimeError)"]),
+    ("save", ["[수집 알림] 상태 파일을 쓰지 못했습니다 (RuntimeError)"]),
+    ("send", ["[수집 알림] 전송 실패 (RuntimeError), 남은 알림 1건"]),
+    ("default_store", ["[수집 알림] 처리 실패 (RuntimeError)"]),
+    ("make_sender", ["[수집 알림] 처리 실패 (RuntimeError)"]),
+])
+def test_alert_failure_does_not_change_batch_result(monkeypatch, caplog, alert, tweet_steps, broken, warnings,
+                                                    collected, status_code):
+    """알림 처리의 어느 단계에서 예외가 나도 응답과 배치의 예외가 알림을 끈 실행과 같고, WARNING 만 남는다."""
+    if status_code == 200:
+        tweet_steps.collect.return_value = collected
+    else:
+        tweet_steps.collect.side_effect = collected
+    monkeypatch.delenv("MATTERMOST_WEBHOOK_URL")
+    response_without_alert, raised_without_alert = tweet_steps.run()
+    assert response_without_alert.status_code == status_code and "[수집 알림]" not in caplog.text
+
+    monkeypatch.setenv("MATTERMOST_WEBHOOK_URL", ALERT_WEBHOOK)
+    if broken in ("load", "save"):
+        monkeypatch.setattr(alert.store, broken, _raise_with_webhook)
+    elif broken == "send":
+        monkeypatch.setattr(batch_alert, "make_sender", lambda url: _raise_with_webhook)
+    else:
+        monkeypatch.setattr(batch_alert, broken, _raise_with_webhook)
+    response, raised = tweet_steps.run()
+
+    assert _without_elapsed(response) == _without_elapsed(response_without_alert)
+    assert raised is raised_without_alert is (None if status_code == 200 else collected)
+    assert _messages(caplog, logging.WARNING) == warnings
+    _assert_webhook_is_hidden(caplog, alert, response)
+
+
+def test_alert_stays_pending_when_mattermost_is_down(monkeypatch, caplog, alert, tweet_steps):
+    """서버가 꺼져 있으면(닫힌 포트로의 실제 전송) 알림을 상태에 남기고 200 을 돌려준다. 다음 배치가 켜진 서버로 보낸다."""
+    fake_sender = batch_alert.make_sender
+    monkeypatch.setattr(batch_alert, "make_sender", REAL_MAKE_SENDER)
+    tweet_steps.collect.return_value = _collect_report(failed=["wallstengine"])
+
+    response, _ = tweet_steps.run()
+
+    assert response.status_code == 200
+    assert _messages(caplog, logging.WARNING) == ["[수집 알림] 전송 실패 (URLError), 남은 알림 1건"]
+    assert [notice["kind"] for notice in alert.store.state["pending"]] == ["partial"]
+    _assert_webhook_is_hidden(caplog, alert, response)
+
+    monkeypatch.setattr(batch_alert, "make_sender", fake_sender)
+    tweet_steps.collect.return_value = _collect_report()
+    tweet_steps.run("tweet_2nd")
+
+    assert len(alert.texts) == 1 and "일부 실패: tweet (" in alert.texts[0]
+    assert alert.store.state["pending"] == []

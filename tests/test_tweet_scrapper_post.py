@@ -1,8 +1,11 @@
 import os
 import re
+import sys
 import site
 import json
+import shutil
 import logging
+import subprocess
 import pytest
 import datetime as dt
 
@@ -18,6 +21,7 @@ site.addsitedir(pjt_home_path)
 
 from src.services import tweet_scrapper_post as tsp
 from src.services.tweet_scrapper_post import TweetScraper
+from src.services.tweet_collect_report import AccountFailure, CollectAbort, CollectAborted, CollectReport
 
 
 @pytest.fixture
@@ -3029,3 +3033,543 @@ def test_cookie_posts_file_bytes_keep_legacy_format(mock_sleep, scraper, tmp_pat
                           "created_at": "2025-06-28T12:00:00.000Z", "text": text, "image_urls": []}]}
     assert (tmp_path / "data" / "testuser_posts.json").read_bytes() == \
         json.dumps(expected, ensure_ascii=False, indent=4).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 수집 보고: 성공하면 CollectReport 를 돌려주고, 중단하면 보고를 실은 CollectAborted(SystemExit 하위, code 1)를 올린다
+# ---------------------------------------------------------------------------
+
+MAIN_ERROR_LOG = "스크립트 실행 중 처리되지 않은 예외 발생"
+LOGIN_ABORT_REASON = "쿠키 로그인에 실패해 수집을 시작하지 못했습니다"
+CONSECUTIVE_REASON = "연속 3명의 게시글 수집이 실패했습니다"
+LOGGED_IN_GUIDE = "로그인 상태는 정상이지만 수집을 중단합니다. X 화면 구조 변경이나 네트워크 문제를 확인해 주세요."
+LOGGED_OUT_GUIDE = ("로그인 상태를 재확인한 결과 로그인이 풀려 있어 수집을 중단합니다. "
+                    "쿠키가 만료됐을 수 있습니다. tweet_cookies.json 을 갱신해 주세요.")
+RECHECK_FAILED_GUIDE = "로그인 상태를 재확인하지 못했지만 수집을 중단합니다."
+
+
+def run_main(results: dict, login_state=True, **kwargs):
+    """
+    로그인은 성공, 계정별 결과(게시글 수 또는 예외)는 results 로 바꿔 main() 을 부른다 (브라우저·GCS 없음).
+    :param login_state: 중단 전 로그인 재확인 결과 (예외면 재확인 자체가 실패)
+    """
+    check_kwargs = ({"side_effect": login_state} if isinstance(login_state, Exception)
+                    else {"return_value": login_state})
+    if "tweet_username" not in kwargs:
+        kwargs.setdefault("tweet_usernames", list(results))
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=True), \
+         patch.object(tsp.TweetScraper, "scrape_user_post", side_effect=make_scrape_side_effect(results)), \
+         patch.object(tsp.TweetScraper, "upload_posts_json_to_gcs"), \
+         patch.object(tsp.TweetScraper, "is_logged_in", **check_kwargs):
+        return tsp.main(TODAY_YMD, **kwargs)
+
+
+def abort_main(*args, **kwargs):
+    """run_main 이 CollectAborted 로 끝나는 것을 확인하고 보고를 돌려준다"""
+    with pytest.raises(SystemExit) as exc_info:
+        run_main(*args, **kwargs)
+    return checked_abort_report(exc_info.value)
+
+
+def checked_abort_report(exc) -> CollectReport:
+    """중단 예외의 공통 조건을 확인하고 보고를 돌려준다"""
+    assert isinstance(exc, CollectAborted)
+    assert exc.code == 1
+    report = exc.report
+    assert isinstance(report, CollectReport)
+    assert report.collector == "cookie"
+    assert report.abort is not None
+    assert str(exc) == report.abort.reason
+    assert report.abort.reason and "\n" not in report.abort.reason and len(report.abort.reason) <= 200
+    for failure in report.failed:
+        assert failure.reason and "\n" not in failure.reason and len(failure.reason) <= 120
+    return report
+
+
+def summary_lines(caplog) -> list:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("수집 결과:")]
+
+
+# --- 정상 종료: CollectReport 반환 ---
+
+def test_main_returns_report_when_all_users_succeed(main_env, caplog):
+    """전원 성공: 실패·중단이 없고 게시글 합계가 '수집 결과:' 줄과 같다."""
+    report = run_main({"u1": 2, "u2": 0, "u3": 5})
+
+    assert isinstance(report, CollectReport)
+    assert report == CollectReport(collector="cookie", targets=["u1", "u2", "u3"], succeeded=["u1", "u2", "u3"],
+                                   total_posts=7)
+    assert report.failed == [] and report.partial == [] and report.abort is None
+    assert report.not_attempted == []
+    assert summary_lines(caplog) == [
+        f"수집 결과: 대상 3명, 성공 3명, 실패 0명 (실패한 사용자: 없음), 게시글 합계 {report.total_posts}건"]
+    main_env.quit.assert_called_once()
+
+
+def test_main_report_has_failed_account_and_logs_are_unchanged(main_env, caplog):
+    """한 계정의 TimeoutException(): 보고에 그 계정과 사유가 담기고, 로그 줄과 정상 종료는 지금과 같다."""
+    report = run_main({"u1": 3, "wallstengine": TimeoutException(), "u3": 1})
+
+    assert report.failed == [AccountFailure("wallstengine", "TimeoutException")]
+    assert report.failed_users == ["wallstengine"]
+    assert report.succeeded == ["u1", "u3"]
+    assert report.targets == ["u1", "wallstengine", "u3"]
+    assert (report.total_posts, report.abort, report.not_attempted) == (4, None, [])
+    assert messages(caplog, logging.ERROR) == [
+        f"[wallstengine] 님의 게시글 수집 중 오류가 발생해 건너뜁니다. (연속 실패 1/3): {TimeoutException()}"]
+    assert summary_lines(caplog) == [
+        "수집 결과: 대상 3명, 성공 2명, 실패 1명 (실패한 사용자: wallstengine), 게시글 합계 4건"]
+
+
+def test_scrape_target_users_still_returns_int_total_and_fills_scrape_report(scraper):
+    """scrape_target_users 의 반환값은 그대로 게시글 합계(int)이고, 계정별 결과는 scrape_report 로 나간다."""
+    assert TweetScraper().scrape_report is None
+    results = {"u1": 2, "u2": TimeoutException(), "u3": 4}
+
+    with patch.object(scraper, "scrape_user_post", side_effect=make_scrape_side_effect(results)):
+        total = scraper.scrape_target_users(list(results), "20261115")
+
+    assert type(total) is int and total == 6
+    assert scraper.scrape_report == CollectReport(
+        collector="cookie", targets=["u1", "u2", "u3"], succeeded=["u1", "u3"],
+        failed=[AccountFailure("u2", "TimeoutException")], total_posts=6)
+
+
+def test_scrape_target_users_starts_a_new_report_each_time(scraper):
+    """같은 객체로 다시 수집하면 앞 수집의 보고(실패·중단)가 섞이지 않고, 받은 목록 객체를 그대로 쓰지 않는다."""
+    targets = ["u1", "u2"]
+    with patch.object(scraper, "is_logged_in", return_value=True):
+        with patch.object(scraper, "scrape_user_post", side_effect=TimeoutException()):
+            with pytest.raises(tsp.ScrapeAborted):
+                scraper.scrape_target_users(targets, "20261115")
+        first = scraper.scrape_report
+        with patch.object(scraper, "scrape_user_post", return_value=1):
+            assert scraper.scrape_target_users(targets, "20261115") == 2
+
+    assert first.abort.kind == "all_failed" and first.failed_users == targets
+    assert scraper.scrape_report is not first
+    assert scraper.scrape_report == CollectReport(collector="cookie", targets=targets, succeeded=targets, total_posts=2)
+    assert scraper.scrape_report.targets is not targets
+
+
+@pytest.mark.parametrize("error, expected", [
+    (ValueError("첫 줄\n둘째 줄\n셋째 줄"), "ValueError: 첫 줄"),
+    (TimeoutException("profile timeout\nsecond line"), "TimeoutException: profile timeout"),
+    (RuntimeError(), "RuntimeError"),
+    (RuntimeError("가" * 300 + "\n둘째 줄"), "RuntimeError: " + "가" * 105 + "…"),
+])
+def test_account_failure_reason_is_class_and_first_line(main_env, error, expected):
+    """계정 실패 사유는 '클래스 이름: 메시지 첫 줄' 한 줄이고 120자 이하다."""
+    report = run_main({"u1": 1, "u2": error})
+
+    assert report.failed == [AccountFailure("u2", expected)]
+    assert len(report.failed[0].reason) <= 120 and "\n" not in report.failed[0].reason
+
+
+# --- 목록 모드의 중단 (_abort_scraping) ---
+
+@pytest.mark.parametrize("login_state, tag, kind, guide", [
+    (True, "[수집 연속 실패]", "consecutive_failures", LOGGED_IN_GUIDE),
+    (RuntimeError("browser is gone"), "[수집 연속 실패]", "consecutive_failures", RECHECK_FAILED_GUIDE),
+    (False, "[쿠키 로그인 실패]", "logged_out", LOGGED_OUT_GUIDE),
+])
+def test_main_aborts_with_report_after_consecutive_failures(main_env, monkeypatch, caplog, login_state, tag, kind, guide):
+    """연속 3명 실패: 그때까지의 성공·실패 계정과 남은 계정이 보고에 있고, 사유는 머리말을 뗀 지금의 문장이다."""
+    monkeypatch.setattr(tsp, "MAX_CONSECUTIVE_SCRAPE_FAILURES", 3)
+    results = {"u1": 2, "u2": TimeoutException(), "u3": 1, "u4": TimeoutException(), "u5": ValueError("bad\nmore"),
+               "u6": TimeoutException("late"), "u7": 9, "u8": 9}
+
+    report = abort_main(results, login_state=login_state)
+
+    assert report.abort == CollectAbort(kind, f"{CONSECUTIVE_REASON}. {guide}")
+    assert report.targets == list(results)
+    assert report.succeeded == ["u1", "u3"]
+    assert report.failed == [AccountFailure("u2", "TimeoutException"), AccountFailure("u4", "TimeoutException"),
+                             AccountFailure("u5", "ValueError: bad"), AccountFailure("u6", "TimeoutException: late")]
+    assert report.not_attempted == ["u7", "u8"]
+    assert sorted(report.succeeded + report.failed_users + report.not_attempted) == sorted(report.targets)
+    assert report.total_posts == 3
+    main_env.quit.assert_called_once()
+
+    errors = messages(caplog, logging.ERROR)
+    assert f"{tag} {CONSECUTIVE_REASON}. {guide}" in errors
+    assert errors[-1] == MAIN_ERROR_LOG
+    assert [r for r in caplog.records if r.getMessage() == MAIN_ERROR_LOG][0].exc_info is not None
+    assert summary_lines(caplog) == [
+        "수집 결과: 대상 8명, 성공 2명, 실패 4명 (실패한 사용자: u2, u4, u5, u6), 게시글 합계 3건, 중단으로 미수집 2명"]
+
+
+@pytest.mark.parametrize("results, tag, kind, reason", [
+    ({"u1": TimeoutException(), "u2": TimeoutException()}, "[수집 전원 실패]", "all_failed",
+     "대상 2명 전원의 게시글 수집이 실패했습니다"),
+    ({"u1": TimeoutException()}, "[수집 전원 실패]", "all_failed", "대상 1명 전원의 게시글 수집이 실패했습니다"),
+    ({"u1": 0, "u2": TimeoutException(), "u3": 0}, "[수집 게시글 0건]", "zero_posts",
+     "대상 3명에서 수집된 게시글이 0건입니다"),
+])
+@pytest.mark.parametrize("logged_in", [True, False])
+def test_main_aborts_with_report_when_all_failed_or_zero_posts(main_env, caplog, results, tag, kind, reason, logged_in):
+    """전원 실패·게시글 0건도 종류와 사유가 보고에 담긴다. 재확인에서 로그인이 풀려 있으면 logged_out 이다."""
+    report = abort_main(results, login_state=logged_in)
+
+    guide = LOGGED_IN_GUIDE if logged_in else LOGGED_OUT_GUIDE
+    assert report.abort == CollectAbort(kind if logged_in else "logged_out", f"{reason}. {guide}")
+    assert report.succeeded == [user for user, result in results.items() if result == 0]
+    assert report.failed_users == [user for user, result in results.items() if result != 0]
+    assert report.not_attempted == [] and report.total_posts == 0
+    assert f"{tag if logged_in else '[쿠키 로그인 실패]'} {reason}. {guide}" in messages(caplog, logging.ERROR)
+
+
+def test_abort_scraping_raises_scrape_aborted_with_unchanged_message(scraper, caplog):
+    """두 인자 호출(tweet_scrapper_history 가 씀)이 그대로 통하고, 문구는 ERROR 로그와 같으며 종류의 기본값은 unexpected 다."""
+    with patch.object(scraper, "is_logged_in", return_value=True):
+        with pytest.raises(Exception) as exc_info:
+            scraper._abort_scraping("[수집 연속 실패]", "연속 3건의 유저·일자 수집이 실패했습니다")
+
+    exc = exc_info.value
+    assert type(exc) is tsp.ScrapeAborted and not isinstance(exc, SystemExit)
+    assert str(exc) == f"[수집 연속 실패] 연속 3건의 유저·일자 수집이 실패했습니다. {LOGGED_IN_GUIDE}"
+    assert (exc.kind, exc.detail) == ("unexpected", f"연속 3건의 유저·일자 수집이 실패했습니다. {LOGGED_IN_GUIDE}")
+    assert messages(caplog, logging.ERROR) == [str(exc)]
+    assert scraper.scrape_report is None      # 목록 수집을 시작하지 않았으면 채울 보고가 없다
+
+
+def test_scrape_report_keeps_progress_when_scraping_aborts(scraper, monkeypatch):
+    """scrape_target_users 가 예외로 끝나도 그때까지의 내용과 중단 사유가 scrape_report 에 남는다."""
+    monkeypatch.setattr(tsp, "MAX_CONSECUTIVE_SCRAPE_FAILURES", 2)
+    results = {"u1": 2, "u2": TimeoutException(), "u3": TimeoutException(), "u4": 1}
+
+    with patch.object(scraper, "scrape_user_post", side_effect=make_scrape_side_effect(results)), \
+         patch.object(scraper, "is_logged_in", return_value=False):
+        with pytest.raises(tsp.ScrapeAborted) as exc_info:
+            scraper.scrape_target_users(list(results), "20261115")
+
+    report = scraper.scrape_report
+    assert (report.succeeded, report.failed_users, report.not_attempted) == (["u1"], ["u2", "u3"], ["u4"])
+    assert report.total_posts == 2
+    assert report.abort == CollectAbort(exc_info.value.kind, exc_info.value.detail)
+    assert report.abort.kind == "logged_out"
+
+
+def test_main_keeps_progress_when_list_mode_ends_with_unexpected_error(main_env, caplog):
+    """목록 수집 도중 계정 실패로 세지 않는 예외가 나면 unexpected 이고, 그때까지의 성공·실패 계정은 보고에 남는다."""
+    results = {"u1": TimeoutException(), "u2": 2, "u3": 1}
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=True), \
+         patch.object(tsp.TweetScraper, "upload_login_error_page_to_gcs"), \
+         patch.object(tsp.TweetScraper, "scrape_user_post", side_effect=make_scrape_side_effect(results)), \
+         patch.object(tsp.TweetScraper, "upload_posts_json_to_gcs", side_effect=MemoryError("no memory\nmore")):
+        with pytest.raises(SystemExit) as exc_info:
+            tsp.main(TODAY_YMD, posts_json_upload=True, tweet_usernames=list(results))
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("unexpected", "MemoryError: no memory")
+    assert (report.succeeded, report.failed_users, report.not_attempted) == (["u2"], ["u1"], ["u3"])
+    assert report.total_posts == 2
+    assert messages(caplog, logging.ERROR)[-1] == MAIN_ERROR_LOG
+
+
+# --- 수집을 시작하기 전의 중단 ---
+
+def assert_not_started(report: CollectReport, targets: list):
+    """수집을 시작하기 전에 중단된 보고: 대상만 있고 성공·실패 계정은 비어 있다"""
+    assert report.targets == targets
+    assert report.succeeded == [] and report.failed == [] and report.total_posts == 0
+    assert report.not_attempted == targets
+
+
+@pytest.mark.parametrize("target, targets", [
+    ({"tweet_usernames": ["u1", "u2"]}, ["u1", "u2"]),
+    ({"tweet_username": "u9", "tweet_usernames": ["u1", "u2"]}, ["u9"]),
+    ({}, tsp.TARGET_USERNAMES),
+])
+def test_main_login_failure_has_fixed_reason(main_env, target, targets):
+    """login_with_cookies() 가 False: 종류는 login, 사유는 정해진 문구이고 예외 문구는 들어가지 않는다."""
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=False):
+        with pytest.raises(SystemExit) as exc_info:
+            tsp.main(TODAY_YMD, **target)
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("login", LOGIN_ABORT_REASON)
+    assert_not_started(report, targets)
+    assert report.targets is not tsp.TARGET_USERNAMES
+    main_env.quit.assert_called_once()
+
+
+def test_main_login_failure_reason_has_no_cookie_value(main_env, tmp_path, monkeypatch, caplog):
+    """실제 login_with_cookies 가 쿠키 값이 든 예외를 처리하고 False 를 돌려줘도, 보고에는 쿠키 값이 없다."""
+    cookie_path = tmp_path / "tweet_cookies.json"
+    cookie_path.write_text(json.dumps(make_fake_cookies(dt.datetime.now(dt.timezone.utc))), encoding="utf-8")
+    monkeypatch.setattr(tsp, "COOKIE_FILE", str(cookie_path))
+    main_env.add_cookie.side_effect = Exception(f"bad cookie {FAKE_AUTH_TOKEN_VALUE}")
+
+    with patch('src.services.tweet_scrapper_post.time.sleep'):
+        with pytest.raises(SystemExit) as exc_info:
+            tsp.main(TODAY_YMD, tweet_usernames=["u1"])
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("login", LOGIN_ABORT_REASON)
+    assert not any(value in repr(report) for value in FAKE_COOKIE_VALUES)
+    assert len(messages(caplog, logging.CRITICAL)) == 1
+
+
+@pytest.mark.parametrize("step", ["login_with_cookies", "upload_login_error_page_to_gcs"])
+@pytest.mark.parametrize("target", [{"tweet_username": "u1"}, {"tweet_usernames": ["u1"]}])
+def test_main_login_step_exception_reason_has_class_name_only(main_env, caplog, step, target):
+    """로그인 단계에서 난 예외는 문구(쿠키 값이 섞일 수 있음)를 넣지 않고 클래스 이름만 적는다."""
+    steps = {"login_with_cookies": {"return_value": True}, "upload_login_error_page_to_gcs": {}}
+    steps[step] = {"side_effect": RuntimeError(f"cookie {FAKE_AUTH_TOKEN_VALUE} {FAKE_CT0_VALUE}")}
+    with patch.object(tsp.TweetScraper, "login_with_cookies", **steps["login_with_cookies"]), \
+         patch.object(tsp.TweetScraper, "upload_login_error_page_to_gcs", **steps["upload_login_error_page_to_gcs"]), \
+         patch.object(tsp.TweetScraper, "scrape_user_post") as mock_scrape:
+        with pytest.raises(SystemExit) as exc_info:
+            tsp.main(TODAY_YMD, posts_json_upload=True, **target)
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("unexpected", "로그인 단계에서 예외가 발생했습니다 (RuntimeError)")
+    assert not any(value in repr(report) for value in FAKE_COOKIE_VALUES)
+    assert_not_started(report, ["u1"])
+    mock_scrape.assert_not_called()
+    assert messages(caplog, logging.ERROR) == [MAIN_ERROR_LOG]
+
+
+@pytest.mark.parametrize("content, reason, log", [
+    (None, "설정 파일(config.json)을 찾을 수 없습니다", "오류: 설정 파일({path})을 찾을 수 없습니다."),
+    ({"TWEET_USERNAME": "fake-user"}, "설정 파일(config.json)에 필요한 키가 없습니다",
+     "오류: {path}에 'TWEET_USERNAME' 또는 'TWEET_PASSWORD' 또는 'VERIFICATION_INFO' 키가 없습니다."),
+])
+def test_main_config_error_has_fixed_reason_without_path(tmp_path, monkeypatch, caplog, content, reason, log):
+    """설정 파일이 없거나 키가 없으면 config 이고, 사유에 경로를 넣지 않는다. ERROR 로그는 지금의 한 줄 그대로다."""
+    config_path = tmp_path / "fake_config.json"
+    if content is not None:
+        config_path.write_text(json.dumps(content), encoding="utf-8")
+    monkeypatch.setattr(tsp, "CONFIG_FILE", str(config_path))
+
+    with patch.object(tsp.TweetScraper, "set_webdriver") as mock_webdriver:
+        with pytest.raises(SystemExit) as exc_info:
+            tsp.main(TODAY_YMD, tweet_usernames=["u1", "u2"])
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("config", reason)
+    assert_not_started(report, ["u1", "u2"])
+    assert messages(caplog, logging.ERROR) == [log.format(path=config_path)]
+    mock_webdriver.assert_not_called()
+
+
+@pytest.mark.parametrize("error, reason", [
+    (RuntimeError("chrome not found\nstacktrace"), "RuntimeError: chrome not found"),
+    (OSError("가" * 500), "OSError: " + "가" * 190 + "…"),
+])
+def test_main_webdriver_error_is_unexpected_abort(main_env, monkeypatch, caplog, error, reason):
+    """웹 드라이버 설정에서 예외가 나면 unexpected 이고, 사유는 예외 클래스와 문구 첫 줄(200자 이하)이다."""
+    monkeypatch.setattr(tsp.TweetScraper, "set_webdriver", MagicMock(side_effect=error))
+
+    with pytest.raises(SystemExit) as exc_info:
+        tsp.main(TODAY_YMD, tweet_usernames=["u1", "u2"])
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("unexpected", reason)
+    assert_not_started(report, ["u1", "u2"])
+    assert messages(caplog, logging.ERROR) == [MAIN_ERROR_LOG]
+
+
+@pytest.mark.parametrize("base_ymd, reason, errors", [
+    ("2026-12-18", "ValueError: time data '2026-12-18' does not match format '%Y%m%d'", [MAIN_ERROR_LOG]),
+    # 구간 시작이 끝보다 늦음: 문구 없는 Exception 이라 사유는 정해진 문구로 적는다 (폴백 수집기와 같은 문구)
+    ("20200101", "수집 구간 시작이 끝보다 늦습니다", ["start_date > end_date ... ! plz check up end_date!!", MAIN_ERROR_LOG]),
+])
+def test_main_base_ymd_error_is_unexpected_abort(main_env, caplog, base_ymd, reason, errors):
+    with pytest.raises(SystemExit) as exc_info:
+        tsp.main(base_ymd, tweet_usernames=["u1", "u2"])
+
+    report = checked_abort_report(exc_info.value)
+    assert report.abort == CollectAbort("unexpected", reason)
+    assert_not_started(report, ["u1", "u2"])
+    assert messages(caplog, logging.ERROR) == errors
+    main_env.quit.assert_not_called()
+
+
+def test_main_without_user_list_still_exits_after_login(main_env, caplog):
+    """tweet_usernames=None 은 지금처럼 로그인 뒤 수집 단계에서 실패한다 (시작할 때 예외가 그대로 새어 나가지 않음)."""
+    report = abort_main({}, tweet_usernames=None)
+
+    assert report.abort.kind == "unexpected" and report.abort.reason.startswith("TypeError")
+    assert_not_started(report, [])
+    assert messages(caplog, logging.ERROR) == [MAIN_ERROR_LOG]
+    main_env.quit.assert_called_once()
+
+
+# --- 단일 계정 모드 ---
+
+@pytest.mark.parametrize("post_count, total_posts", [(3, 3), (0, 0), (None, 0), ("3", 0)])
+def test_main_single_user_mode_returns_report_of_that_user(main_env, post_count, total_posts):
+    """단일 계정 성공: 그 계정 하나를 대상으로 한 보고. 게시글 수가 정수가 아니면 0 으로 적는다."""
+    report = run_main({"u1": post_count}, tweet_username="u1", tweet_usernames=["other"])
+
+    assert report == CollectReport(collector="cookie", targets=["u1"], succeeded=["u1"], total_posts=total_posts)
+
+
+@pytest.mark.parametrize("error, described", [
+    (TimeoutException(), "TimeoutException"),
+    (TimeoutException("profile timeout\nmore"), "TimeoutException: profile timeout"),
+    (ValueError("가" * 300), "ValueError: " + "가" * 107 + "…"),
+])
+def test_main_single_user_mode_failure_report(main_env, caplog, error, described):
+    """단일 계정 실패: single_user_failed. 그 계정의 실패 사유와 중단 사유가 모두 담긴다."""
+    report = abort_main({"u1": error}, tweet_username="u1")
+
+    assert report.targets == ["u1"] and report.succeeded == [] and report.total_posts == 0
+    assert report.failed == [AccountFailure("u1", described)]
+    assert report.abort == CollectAbort("single_user_failed", f"[u1] 님의 게시글 수집이 실패했습니다 ({described})")
+    assert messages(caplog, logging.ERROR) == [MAIN_ERROR_LOG]
+    main_env.quit.assert_called_once()
+
+
+@pytest.mark.parametrize("target", [{"tweet_username": "u1"}, {"tweet_usernames": ["u1"]}])
+def test_main_error_after_collection_is_not_account_failure(main_env, target):
+    """수집을 마친 뒤(브라우저 종료) 난 예외는 계정 실패가 아니라 unexpected 이고, 수집한 계정은 성공으로 남는다."""
+    main_env.quit.side_effect = [RuntimeError("quit failed"), None]
+
+    report = abort_main({"u1": 2}, **target)
+
+    assert report.abort == CollectAbort("unexpected", "RuntimeError: quit failed")
+    assert (report.succeeded, report.failed, report.total_posts) == (["u1"], [], 2)
+
+
+# --- 스크립트로 실행했을 때의 종료 코드 ---
+
+@pytest.mark.parametrize("args, last_line", [
+    ([], "을 찾을 수 없습니다."),                 # 설정 파일 오류 (except FileNotFoundError 경로)
+    (["20200101"], "Exception"),                  # 구간 오류 (except Exception 경로. traceback 이 로그로 나감)
+])
+def test_script_exit_code_is_one_and_prints_nothing_new_when_aborted(tmp_path, args, last_line):
+    """
+    모듈을 스크립트로 실행해 중단되면 종료 코드가 1 이고, 표준 오류는 비어 있으며 표준 출력은 기존 로그로 끝난다.
+    (scripts/run_all_tweet_batch.sh 가 이 종료 코드를 본다)
+    실제 체크아웃에는 config.json 이 있을 수 있어 필요한 모듈만 임시 폴더에 복사해 실행한다. 두 경우 모두 브라우저를 띄우기 전에 끝난다.
+    """
+    services = tmp_path / "src" / "services"
+    services.mkdir(parents=True)
+    for name in ("tweet_scrapper_post.py", "tweet_collect_report.py", "gcs_upload_json.py"):
+        shutil.copy(os.path.join(pjt_home_path, "src", "services", name), services / name)
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+
+    done = subprocess.run([sys.executable, str(services / "tweet_scrapper_post.py"), *args],
+                          capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path)
+
+    assert done.returncode == 1
+    assert done.stderr == ""
+    assert done.stdout.rstrip().endswith(last_line)
+    assert "CollectAborted" not in done.stdout
+    assert "웹 드라이버를 설정합니다" not in done.stdout
+
+
+# --- 수집 보고의 경계 (검증 단계에서 더함) ---
+
+@pytest.mark.parametrize("results, total_posts", [({}, 0), ({"u1": 0}, 0)], ids=["empty_list", "one_target_zero_posts"])
+def test_main_returns_report_without_abort_for_empty_list_and_single_zero_target(main_env, results, total_posts):
+    """대상이 없거나 1명인데 0건이면 중단하지 않고 보고를 돌려준다."""
+    report = run_main(results)
+
+    assert report == CollectReport(collector="cookie", targets=list(results), succeeded=list(results),
+                                   total_posts=total_posts)
+    main_env.quit.assert_called_once()
+
+
+def test_main_report_records_every_attempt_of_duplicated_targets(main_env):
+    """계정이 겹친 대상 목록: 수집을 시도한 만큼 적고 게시글 합계도 시도한 만큼 더한다 (변경 전 '수집 결과:' 와 같은 셈)."""
+    report = run_main({"a": 2, "b": TimeoutException()}, tweet_usernames=["a", "b", "a", "b"])
+
+    assert report.targets == ["a", "b", "a", "b"]
+    assert report.succeeded == ["a", "a"]
+    assert report.failed_users == ["b", "b"]
+    assert (report.total_posts, report.not_attempted, report.abort) == (4, [], None)
+
+
+def test_main_duplicated_target_left_over_after_abort_is_not_listed_twice(main_env, monkeypatch):
+    """중단 뒤에 남은 자리가 이미 시도한 계정뿐이면 not_attempted 는 비어 있다 (이름으로 빼는 정의)."""
+    monkeypatch.setattr(tsp, "MAX_CONSECUTIVE_SCRAPE_FAILURES", 3)
+    results = {user: TimeoutException() for user in ("a", "b", "c")}
+
+    report = abort_main(results, tweet_usernames=["a", "b", "c", "a"])
+
+    assert report.abort.kind == "consecutive_failures"
+    assert report.failed_users == ["a", "b", "c"]
+    assert report.succeeded == [] and report.not_attempted == []
+
+
+def test_main_consecutive_abort_lists_add_up_to_targets_and_log_total(main_env, monkeypatch, caplog):
+    """성공·실패·미수집을 이으면 대상 목록과 순서까지 같고, 게시글 합계는 '수집 결과:' 줄의 값과 같다."""
+    monkeypatch.setattr(tsp, "MAX_CONSECUTIVE_SCRAPE_FAILURES", 3)
+    results = {"u1": 4, "u2": 7, "u3": TimeoutException(), "u4": TimeoutException(), "u5": TimeoutException(),
+               "u6": 1, "u7": 1}
+
+    report = abort_main(results)
+
+    assert report.succeeded + report.failed_users + report.not_attempted == report.targets == list(results)
+    logged_total = int(re.search(r"게시글 합계 (\d+)건", summary_lines(caplog)[0]).group(1))
+    assert report.total_posts == logged_total == 11
+
+
+def test_main_login_exception_text_is_nowhere_in_the_report(main_env, caplog):
+    """
+    로그인 단계 예외의 문구(쿠키처럼 보이는 값)는 보고·str(예외)·repr 어디에도 없다.
+    기존 ERROR 로그의 traceback 은 변경 전처럼 원래 예외를 그대로 담는다.
+    """
+    secret = "auth_token=SECRET-COOKIE-1234567890"
+    with patch.object(tsp.TweetScraper, "login_with_cookies", side_effect=RuntimeError(f"add_cookie failed {secret}")):
+        with pytest.raises(SystemExit) as exc_info:
+            tsp.main(TODAY_YMD, tweet_usernames=["u1"])
+
+    exc = exc_info.value
+    report = checked_abort_report(exc)
+    for text in (str(exc), repr(exc), repr(report), report.abort.reason, f"{type(exc).__name__}: {exc}"):
+        assert "SECRET" not in text and "auth_token" not in text
+    record = [r for r in caplog.records if r.getMessage() == MAIN_ERROR_LOG][0]
+    assert secret in str(record.exc_info[1])
+
+
+def test_main_raised_collect_aborted_passes_through_except_exception(main_env):
+    """main 이 올린 중단은 except Exception 에 잡히지 않고 except SystemExit 에 잡힌다."""
+    with patch.object(tsp.TweetScraper, "login_with_cookies", return_value=False):
+        try:
+            try:
+                tsp.main(TODAY_YMD, tweet_usernames=["u1"])
+            except Exception:   # noqa: BLE001 - 잡히지 않는 것을 확인한다
+                pytest.fail("except Exception 이 중단 예외를 잡았다")
+        except SystemExit as e:
+            assert isinstance(e, CollectAborted) and e.code == 1
+        else:
+            pytest.fail("중단하지 않았다")
+
+
+@pytest.mark.parametrize("results, quit_effect", [
+    ({"u1": 2}, RuntimeError("quit failed")),                     # 정상 수집 뒤 종료가 계속 실패
+    ({"u1": TimeoutException()}, RuntimeError("quit failed")),    # 중단 처리 중 종료가 실패
+])
+def test_main_browser_quit_error_in_error_path_escapes_as_before(main_env, results, quit_effect):
+    """
+    예외 처리 안의 driver.quit() 도 실패하면 그 예외가 그대로 나간다 (CollectAborted 가 아님).
+    변경 전과 같은 끝나는 방식이며, 배치는 '수집 보고 없는 실패'로 다뤄야 한다.
+    """
+    main_env.quit.side_effect = quit_effect
+
+    with pytest.raises(RuntimeError, match="quit failed"):
+        run_main(results)
+
+
+SELENIUM_STACK = ["#0 0x55d5 <unknown>", "#1 0x55d6 <unknown>"]
+
+
+@pytest.mark.parametrize("error, expected", [
+    (NoSuchElementException("no such element: primaryColumn", stacktrace=SELENIUM_STACK),
+     "NoSuchElementException: no such element: primaryColumn"),
+    (TimeoutException(stacktrace=SELENIUM_STACK), "TimeoutException"),
+])
+def test_main_selenium_reason_has_no_stacktrace_or_support_text(main_env, monkeypatch, error, expected):
+    """Selenium 예외의 계정 사유와 (드라이버 설정의) 중단 사유에 Stacktrace·문서 안내가 섞이지 않는다."""
+    assert run_main({"u1": 1, "u2": error}).failed == [AccountFailure("u2", expected)]
+
+    monkeypatch.setattr(tsp.TweetScraper, "set_webdriver", MagicMock(side_effect=error))
+    with pytest.raises(SystemExit) as exc_info:
+        tsp.main(TODAY_YMD, tweet_usernames=["u1"])
+
+    assert checked_abort_report(exc_info.value).abort == CollectAbort("unexpected", expected)

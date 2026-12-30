@@ -1393,3 +1393,210 @@ def test_news_batch_writes_every_file_the_summarizer_reads(tmp_path, mocker):
 
     assert sorted(os.listdir(tmp_path / "data")) == sorted(
         f"{source}_articles.json" for source in app_main.news_summarizer.NEWS_SOURCE_LIST)
+
+
+# ---------------------------------------------------------------------------
+# 정기 트윗 배치의 수집 실패 알림 (F3-2, src/services/batch_alert.py). 응답 코드까지 보는 테스트는 test_execute_batch_endpoint.py
+# 상태 파일과 전송은 가짜다. 웹훅 주소도 지어낸 값이고 접속하지 않는다
+# ---------------------------------------------------------------------------
+import contextlib  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from src.services import batch_alert  # noqa: E402
+from src.services.tweet_collect_report import AccountFailure, CollectAbort, CollectAborted, CollectReport  # noqa: E402
+
+ALERT_WEBHOOK = "http://127.0.0.1:1/hooks/SECRET-TOKEN"
+LAST_OK_RUN = {"started_at": "2026-12-28T00:00:00Z", "status": "ok", "signature": "ok", "failed_users": [],
+               "user_streaks": {}, "streak": 0, "since": None}
+
+
+class _AlertStore:
+    """상태를 메모리에 두는 가짜 저장소. 두 정기 배치의 지난 실행이 모두 정상인 상태에서 시작한다"""
+
+    def __init__(self):
+        self.state = {**batch_alert.empty_state(), "last_run": {"tweet": LAST_OK_RUN, "tweet_2nd": LAST_OK_RUN}}
+        self.on_load = lambda: None
+        self.loads = self.saves = 0
+
+    def load(self):
+        self.loads += 1
+        self.on_load()
+        return self.state, 1
+
+    def save(self, state, generation):
+        self.saves += 1
+        self.state = state
+
+
+@pytest.fixture
+def alert(monkeypatch):
+    """웹훅을 설정하고 저장소와 전송을 가짜로 바꾼다. store 는 가짜 저장소, texts 는 보낸 글"""
+    store, texts = _AlertStore(), []
+    monkeypatch.setenv("MATTERMOST_WEBHOOK_URL", ALERT_WEBHOOK)
+    monkeypatch.setattr(batch_alert, "default_store", lambda: store)
+    monkeypatch.setattr(batch_alert, "make_sender", lambda url: texts.append)
+    return SimpleNamespace(store=store, texts=texts)
+
+
+@contextlib.contextmanager
+def _faked_tweet_steps(collect=None, cookies=True):
+    """정기 트윗 배치의 쿠키 내려받기·수집·요약·건수 집계를 가짜로 바꾼다. collect 는 수집의 반환값이나 올릴 예외"""
+    raised = collect if isinstance(collect, BaseException) else None
+    with patch("src.main.download_tweet_cookies", return_value=cookies), \
+         patch("src.main.tweet_scrapper_post.main", return_value=collect, side_effect=raised) as mock_collect, \
+         patch("src.main.tweet_summarizer.main") as mock_summary, \
+         patch("src.main.count_tweet_posts") as mock_count:
+        yield mock_collect, mock_summary, mock_count
+
+
+def _alert_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == batch_alert.logger.name]
+
+
+def _partial_report():
+    return CollectReport(collector="cookie", targets=["a", "b"], succeeded=["a"], total_posts=3,
+                         failed=[AccountFailure("b", "TimeoutException")])
+
+
+def _aborted():
+    return CollectAborted(CollectReport(collector="cookie", targets=["a", "b"],
+                                        abort=CollectAbort("login", "쿠키 로그인에 실패해 수집을 시작하지 못했습니다")))
+
+
+SCHEDULED_TWEET_BATCHES = [("run_tweet_batch", "tweet"), ("run_tweet_2nd_batch", "tweet_2nd")]
+
+
+@pytest.mark.parametrize("webhook", [None, "", " \t\n"], ids=["unset", "empty", "blank"])
+@pytest.mark.parametrize("make_collect, cookies", [
+    (lambda: None, True), (_partial_report, True), (_aborted, True), (lambda: RuntimeError("boom"), True), (lambda: None, False),
+], ids=["ok", "partial", "aborted", "exception", "no_cookies"])
+@pytest.mark.parametrize("batch_name, batch_type", SCHEDULED_TWEET_BATCHES)
+def test_without_webhook_batch_runs_as_if_there_were_no_alert(monkeypatch, caplog, fixed_work_dir, batch_name, batch_type,
+                                                              make_collect, cookies, webhook):
+    """
+    웹훅이 없거나 비어 있으면 저장소도 전송 함수도 만들지 않고, 감시기를 아무 일도 하지 않는 것으로 바꿔 돌린 배치와
+    수집·요약·집계 호출, 반환값, 예외, 로그가 모두 같다.
+    """
+    if webhook is None:
+        monkeypatch.delenv("MATTERMOST_WEBHOOK_URL", raising=False)
+    else:
+        monkeypatch.setenv("MATTERMOST_WEBHOOK_URL", webhook)
+    default_store, make_sender = MagicMock(name="default_store"), MagicMock(name="make_sender")
+    monkeypatch.setattr(batch_alert, "default_store", default_store)
+    monkeypatch.setattr(batch_alert, "make_sender", make_sender)
+    collect = make_collect()
+
+    def run():
+        caplog.clear()
+        returned = raised = None
+        with _faked_tweet_steps(collect, cookies) as steps:
+            try:
+                returned = getattr(app_main, batch_name)()
+            except (Exception, SystemExit) as e:
+                raised = e
+        return (returned, type(raised), str(raised), [step.call_args_list for step in steps],
+                [(r.name, r.levelno, r.getMessage()) for r in caplog.records]), raised
+
+    watched, raised = run()
+    assert _alert_lines(caplog) == [] and "[수집 알림]" not in caplog.text
+    no_watch = MagicMock(side_effect=lambda batch_type: contextlib.nullcontext(MagicMock()))
+    monkeypatch.setattr(batch_alert, "watch_batch", no_watch)
+    unwatched, _ = run()
+
+    no_watch.assert_called_once_with(batch_type)    # 비교 대상이 정말 감시기 없는 실행인지
+    assert watched == unwatched
+    if isinstance(collect, BaseException):
+        assert raised is collect
+    default_store.assert_not_called()
+    make_sender.assert_not_called()
+
+
+@pytest.mark.parametrize("batch_name, batch_type", SCHEDULED_TWEET_BATCHES)
+def test_ok_batch_with_webhook_leaves_one_info_line_and_writes_nothing(caplog, alert, batch_name, batch_type):
+    """지난 실행도 정상이면 상태 파일을 읽기만 하고, 로그는 INFO 한 줄이다."""
+    collected = CollectReport(collector="cookie", targets=["a"], succeeded=["a"], total_posts=1)
+    with _faked_tweet_steps(collected):
+        getattr(app_main, batch_name)()
+
+    assert _alert_lines(caplog) == [f"[수집 알림] batch_type={batch_type} outcome=ok notices=0 sent=0 pending=0 state=unchanged"]
+    assert alert.texts == [] and (alert.store.loads, alert.store.saves) == (1, 0)
+
+
+@pytest.mark.parametrize("returned", [None, MagicMock(name="collect_result"), 0, {"failed": ["b"]}],
+                         ids=["none", "magic_mock", "int", "dict"])
+def test_collect_result_that_is_not_a_report_is_treated_as_no_report(caplog, alert, returned):
+    with _faked_tweet_steps(returned) as (_, mock_summary, mock_count):
+        assert app_main.run_tweet_batch() is None
+
+    mock_summary.assert_called_once()
+    mock_count.assert_called_once()
+    assert _alert_lines(caplog) == ["[수집 알림] batch_type=tweet outcome=ok notices=0 sent=0 pending=0 state=unchanged"]
+    assert alert.texts == []
+
+
+@pytest.mark.parametrize("collected", [_partial_report(), _aborted()], ids=["partial", "aborted"])
+@pytest.mark.parametrize("batch_name", ["run_tweet_batch", "run_tweet_2nd_batch"])
+def test_alert_is_handled_after_work_dir_is_removed(temp_root, alert, batch_name, collected):
+    """작업 폴더 정리가 먼저 끝나고 알림 처리가 그 뒤에 돈다. 배치가 어떻게 끝나든 같다."""
+    left_at_load = []
+    alert.store.on_load = lambda: left_at_load.append(os.listdir(temp_root))
+    with _faked_tweet_steps(collected) as (mock_collect, _, _):
+        with pytest.raises(CollectAborted) if isinstance(collected, CollectAborted) else contextlib.nullcontext():
+            getattr(app_main, batch_name)()
+
+    assert os.path.dirname(mock_collect.call_args.kwargs["data_dir"]) == str(temp_root)
+    assert left_at_load == [[]]
+    assert len(alert.texts) == 1
+
+
+def test_keyboard_interrupt_passes_through_without_alert(caplog, alert):
+    """배치의 결과가 아니므로 알림을 만들지 않는다. run_batch_and_respond 도 잡지 않는다."""
+    interrupt = KeyboardInterrupt()
+    with _faked_tweet_steps(interrupt), pytest.raises(KeyboardInterrupt) as exc:
+        app_main.run_batch_and_respond("tweet", app_main.run_tweet_batch)
+
+    assert exc.value is interrupt
+    assert (alert.store.loads, alert.store.saves, alert.texts, _alert_lines(caplog)) == (0, 0, [], [])
+
+
+@pytest.mark.parametrize("failure", [None, SystemExit(1)], ids=["ok", "failed"])
+@pytest.mark.parametrize("batch_name, args", [
+    ("run_news_batch", ()),
+    ("run_tweet_rerun_batch", (RERUN_YMD,)),
+    ("run_tweet_single_user_batch", (RERUN_YMD, "fake_user")),
+    ("run_tweet_daily_dup_batch", (RERUN_YMD,)),
+])
+def test_other_batches_do_not_pass_through_alert(monkeypatch, caplog, mocker, batch_name, args, failure):
+    """알림 대상은 정기 트윗 배치 2종뿐이다. 나머지는 웹훅이 있어도, 실패해도 알림 코드를 지나지 않는다."""
+    monkeypatch.setenv("MATTERMOST_WEBHOOK_URL", ALERT_WEBHOOK)
+    alert_functions = [mocker.patch.object(batch_alert, name) for name in ("watch_batch", "default_store", "make_sender")]
+    steps = [mocker.patch.object(getattr(app_main, name), "main", side_effect=failure)
+             for name in ("news_crawler_zdnet", "news_crawler_thelec", "news_crawler_etnews", "gcs_upload_json",
+                          "news_summarizer", "tweet_scrapper_post", "tweet_summarizer", "tweet_daily_dup_check", "send_mail_tweet")]
+    mocker.patch.object(app_main, "download_tweet_cookies", return_value=True)
+    mocker.patch.object(app_main.gcs_download_json, "download_gcs_posts_json_to_local", return_value=["fake_user"])
+    mocker.patch.object(app_main, "count_tweet_posts")
+
+    with pytest.raises(SystemExit) if failure else contextlib.nullcontext():
+        getattr(app_main, batch_name)(*args)
+
+    assert any(step.called for step in steps)
+    assert [function.call_count for function in alert_functions] == [0, 0, 0]
+    assert "[수집 알림]" not in caplog.text
+
+
+def test_shell_webhook_is_removed_by_conftest():
+    """셸에 웹훅 주소가 있는 채 테스트를 돌려도 tests/conftest.py 가 지운다. (실제 채널과 운영 상태 파일에 닿지 않게)"""
+    script = """
+import importlib.util
+import os
+
+assert os.environ["MATTERMOST_WEBHOOK_URL"]
+spec = importlib.util.spec_from_file_location("shell_webhook_conftest", os.path.join("tests", "conftest.py"))
+spec.loader.exec_module(importlib.util.module_from_spec(spec))
+assert "MATTERMOST_WEBHOOK_URL" not in os.environ
+"""
+    proc = subprocess.run([sys.executable, "-c", script], cwd=pjt_home_path,
+                          env=dict(os.environ, MATTERMOST_WEBHOOK_URL=ALERT_WEBHOOK), capture_output=True, text=True)
+
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
