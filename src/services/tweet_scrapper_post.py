@@ -28,6 +28,20 @@ pjt_home_path = os.path.abspath(pjt_home_path)
 site.addsitedir(pjt_home_path)
 
 from src.services import gcs_upload_json
+from src.services.tweet_collect_report import (ABORT_ALL_FAILED,
+                                               ABORT_CONFIG,
+                                               ABORT_CONSECUTIVE,
+                                               ABORT_LOGGED_OUT,
+                                               ABORT_LOGIN,
+                                               ABORT_REASON_LIMIT,
+                                               ABORT_SINGLE_USER,
+                                               ABORT_UNEXPECTED,
+                                               ABORT_ZERO_POSTS,
+                                               AccountFailure,
+                                               CollectAbort,
+                                               CollectAborted,
+                                               CollectReport,
+                                               describe_exception)
 
 # --- 로거 설정 ---
 logger = logging.getLogger(__file__)
@@ -176,6 +190,8 @@ SCREEN_TEXT_MAX_CHARS = 80
 CONFIG_FILE = f"{pjt_home_path}/config.json"
 # 로그인 쿠키 파일 이름 (GCS 에서 내려받아 사용)
 COOKIE_FILE = f"{pjt_home_path}/tweet_cookies.json"
+# 수집 보고(CollectReport)에 적는 수집기 이름
+REPORT_COLLECTOR_NAME = "cookie"
 
 
 def is_long_text_failed_text(text) -> bool:
@@ -260,6 +276,18 @@ def remove_stale_posts_file(data_dir: str, username: str) -> bool:
     return True
 
 
+class ScrapeAborted(Exception):
+    """
+    사용자 목록 수집을 중단했을 때 TweetScraper._abort_scraping 이 올리는 예외. str() 은 ERROR 로그와 같은 문구입니다.
+    kind: 중단 종류 (tweet_collect_report 의 ABORT_*), detail: 문구에서 맨 앞의 [머리말] 을 뺀 사유
+    """
+
+    def __init__(self, msg: str, kind: str = ABORT_UNEXPECTED, detail: str = None):
+        super().__init__(msg)
+        self.kind = kind
+        self.detail = msg if detail is None else detail
+
+
 class TweetScraper:
 
     def __init__(self, data_dir: str = None):
@@ -285,6 +313,8 @@ class TweetScraper:
         self.start_date = self.end_date - dt.timedelta(days=2)
         # 쿠키 로그인 확인 실패 시 저장한 화면 소스 파일 경로 (저장하지 않았으면 None)
         self.login_error_page_path = None
+        # scrape_target_users 가 채우는 수집 보고 (수집을 시작하지 않았으면 None). 중단돼도 그때까지의 내용이 남는다
+        self.scrape_report = None
 
     def _get_data_dir(self) -> str:
         """작업 폴더. data_dir 를 받지 않았으면 (객체를 만들 때가 아니라) 부르는 시점의 {프로젝트}/data 입니다."""
@@ -1140,6 +1170,7 @@ class TweetScraper:
         - 대상이 2명 이상인데 수집된 게시글 합계가 0건이면 로그인 상태를 재확인한 뒤 예외를 올려 실패로 처리합니다.
           (전원 실패와 동시에 해당하면 전원 실패로 처리합니다)
         - 게시글 0건은 수집 실패로 보지 않습니다.
+        - 성공·실패한 사용자와 게시글 합계, 중단 사유를 self.scrape_report(CollectReport)에 채웁니다. 예외로 중단해도 남습니다.
         :param list target_usernames: 수집 대상 트위터 사용자 아이디 목록
         :param str base_ymd: GCS 업로드 기준 일자 (yyyymmdd)
         :param bool posts_json_upload: posts.json 파일 GCS 업로드 여부
@@ -1149,24 +1180,30 @@ class TweetScraper:
         failed_users = []
         total_posts = 0
         consecutive_failures = 0
+        report = CollectReport(collector=REPORT_COLLECTOR_NAME, targets=list(target_usernames))
+        self.scrape_report = report
 
         for user in target_usernames:
             try:
                 post_count = self.scrape_user_post(user)
             except Exception as e:
                 failed_users.append(user)
+                report.failed.append(AccountFailure(user, describe_exception(e)))
                 consecutive_failures += 1
                 logger.error(f"[{user}] 님의 게시글 수집 중 오류가 발생해 건너뜁니다. "
                              f"(연속 실패 {consecutive_failures}/{MAX_CONSECUTIVE_SCRAPE_FAILURES}): {e}", exc_info=True)
 
                 if consecutive_failures >= MAX_CONSECUTIVE_SCRAPE_FAILURES:
                     self._log_scrape_summary(target_usernames, succeeded_users, failed_users, total_posts)
-                    self._abort_scraping("[수집 연속 실패]", f"연속 {consecutive_failures}명의 게시글 수집이 실패했습니다")
+                    self._abort_scraping("[수집 연속 실패]", f"연속 {consecutive_failures}명의 게시글 수집이 실패했습니다",
+                                         ABORT_CONSECUTIVE)
                 continue
 
             consecutive_failures = 0
             succeeded_users.append(user)
+            report.succeeded.append(user)
             total_posts += post_count
+            report.total_posts = total_posts
             if posts_json_upload:
                 self.upload_posts_json_to_gcs(user, base_ymd)
 
@@ -1174,9 +1211,11 @@ class TweetScraper:
 
         # 전원 실패를 먼저 판정하고, 해당하지 않을 때만 게시글 합계 0건을 판정 (_abort_scraping 은 한 번만 호출)
         if target_usernames and not succeeded_users:
-            self._abort_scraping("[수집 전원 실패]", f"대상 {len(target_usernames)}명 전원의 게시글 수집이 실패했습니다")
+            self._abort_scraping("[수집 전원 실패]", f"대상 {len(target_usernames)}명 전원의 게시글 수집이 실패했습니다",
+                                 ABORT_ALL_FAILED)
         elif len(target_usernames) >= 2 and total_posts == 0:
-            self._abort_scraping("[수집 게시글 0건]", f"대상 {len(target_usernames)}명에서 수집된 게시글이 0건입니다")
+            self._abort_scraping("[수집 게시글 0건]", f"대상 {len(target_usernames)}명에서 수집된 게시글이 0건입니다",
+                                 ABORT_ZERO_POSTS)
 
         return total_posts
 
@@ -1206,12 +1245,14 @@ class TweetScraper:
         else:
             logger.info(long_post_msg)
 
-    def _abort_scraping(self, tag: str, reason: str):
+    def _abort_scraping(self, tag: str, reason: str, kind: str = ABORT_UNEXPECTED):
         """
         로그인 상태를 재확인해 원인에 맞는 ERROR 로그를 남긴 뒤 예외를 올려 수집을 중단합니다.
         (ENFORCE_LOGIN_CHECK 값과 무관하게 중단하며, 재확인 자체가 실패해도 중단합니다)
         :param str tag: 로그인은 정상일 때 쓸 로그 머리말 (예: [수집 연속 실패])
         :param str reason: 중단 사유
+        :param str kind: 중단 종류 (ABORT_*). 재확인에서 로그인이 풀려 있으면 이 값 대신 ABORT_LOGGED_OUT 을 씁니다
+        :raise ScrapeAborted: 항상. self.scrape_report 가 있으면 중단 종류와 사유를 채운 뒤 올립니다
         """
         try:
             logged_in = self.is_logged_in()
@@ -1220,16 +1261,21 @@ class TweetScraper:
             logged_in = None
 
         if logged_in is False:
-            msg = (f"[쿠키 로그인 실패] {reason}. 로그인 상태를 재확인한 결과 로그인이 풀려 있어 수집을 중단합니다. "
-                   "쿠키가 만료됐을 수 있습니다. tweet_cookies.json 을 갱신해 주세요.")
+            tag = "[쿠키 로그인 실패]"
+            kind = ABORT_LOGGED_OUT
+            detail = (f"{reason}. 로그인 상태를 재확인한 결과 로그인이 풀려 있어 수집을 중단합니다. "
+                      "쿠키가 만료됐을 수 있습니다. tweet_cookies.json 을 갱신해 주세요.")
         elif logged_in:
-            msg = (f"{tag} {reason}. 로그인 상태는 정상이지만 수집을 중단합니다. "
-                   "X 화면 구조 변경이나 네트워크 문제를 확인해 주세요.")
+            detail = (f"{reason}. 로그인 상태는 정상이지만 수집을 중단합니다. "
+                      "X 화면 구조 변경이나 네트워크 문제를 확인해 주세요.")
         else:
-            msg = f"{tag} {reason}. 로그인 상태를 재확인하지 못했지만 수집을 중단합니다."
+            detail = f"{reason}. 로그인 상태를 재확인하지 못했지만 수집을 중단합니다."
 
+        msg = f"{tag} {detail}"
         logger.error(msg)
-        raise Exception(msg)
+        if self.scrape_report is not None:
+            self.scrape_report.abort = CollectAbort(kind, detail)
+        raise ScrapeAborted(msg, kind, detail)
 
 
 def main(base_ymd: str,
@@ -1237,7 +1283,7 @@ def main(base_ymd: str,
          tweet_username: str = None,
          tweet_usernames: list = TARGET_USERNAMES,
          data_dir: str = None,
-         ):
+         ) -> CollectReport:
     """
     tweet post 수집의 메인 실행 함수.
     :param str base_ymd: post 수집 기준 일자 (yyyymmdd)
@@ -1245,9 +1291,15 @@ def main(base_ymd: str,
     :param str tweet_username: 조회하고 싶은 트위터 사용자 아이디
     :param list tweet_usernames: 조회하고 싶은 트위터 사용자 아이디 목록, tweet_username 값이 있으면 해당 값이 우선순위로 처리
     :param str data_dir: 수집 파일을 쓸 폴더, None 이면 {프로젝트}/data
+    :return: 수집 보고 (대상·성공·실패한 사용자, 게시글 합계). 일부 사용자만 실패해도 정상 종료입니다
+    :raise CollectAborted: 수집을 중단했을 때. SystemExit 의 하위 클래스(code 1)라 스크립트로 실행하면 종료 코드 1 로 끝나고,
+                           중단 종류·사유와 그때까지의 결과는 예외의 report 에 있습니다
     """
     tweet_scraper = None
-    
+    # 수집을 시작하기 전에 중단하거나 단일 사용자 모드일 때 쓰는 보고 (목록 모드는 tweet_scraper.scrape_report)
+    report = CollectReport(collector=REPORT_COLLECTOR_NAME,
+                           targets=[tweet_username] if tweet_username else list(tweet_usernames or []))
+
     logger.info("==== input param ====")
     logger.info(f"base_ymd => {base_ymd}")
     logger.info(f"posts_json_upload => {posts_json_upload}")
@@ -1266,6 +1318,7 @@ def main(base_ymd: str,
         
         if start_date > end_date:
             logger.error("start_date > end_date ... ! plz check up end_date!!")
+            report.abort = CollectAbort(ABORT_UNEXPECTED, "수집 구간 시작이 끝보다 늦습니다")
             raise Exception
 
         # --- 설정 파일 로드 ---
@@ -1277,45 +1330,72 @@ def main(base_ymd: str,
             verification_info = config['VERIFICATION_INFO']
         except FileNotFoundError:
             logger.error(f"오류: 설정 파일({CONFIG_FILE})을 찾을 수 없습니다.")
-            sys.exit(1)  # 프로그램 종료
+            report.abort = CollectAbort(ABORT_CONFIG, "설정 파일(config.json)을 찾을 수 없습니다")
+            raise CollectAborted(report)  # 프로그램 종료
         except KeyError:
             logger.error(f"오류: {CONFIG_FILE}에 'TWEET_USERNAME' 또는 'TWEET_PASSWORD' 또는 'VERIFICATION_INFO' 키가 없습니다.")
-            sys.exit(1)  # 프로그램 종료
+            report.abort = CollectAbort(ABORT_CONFIG, "설정 파일(config.json)에 필요한 키가 없습니다")
+            raise CollectAborted(report)  # 프로그램 종료
 
         # scraper 설정
         tweet_scraper = TweetScraper(data_dir=data_dir)
         tweet_scraper.set_target_date_range(start_date, end_date)
         tweet_scraper.set_webdriver()
 
-        login_ok = tweet_scraper.login_with_cookies()
-        # 로그인 확인 실패 시 저장한 화면 소스가 있으면 GCS 에도 올림 (업로드 실패는 경고만 남김)
-        if posts_json_upload:
-            tweet_scraper.upload_login_error_page_to_gcs(base_ymd)
+        try:
+            login_ok = tweet_scraper.login_with_cookies()
+            # 로그인 확인 실패 시 저장한 화면 소스가 있으면 GCS 에도 올림 (업로드 실패는 경고만 남김)
+            if posts_json_upload:
+                tweet_scraper.upload_login_error_page_to_gcs(base_ymd)
+        except Exception as e:
+            # 로그인 단계의 예외 문구에는 쿠키 값이 섞일 수 있어 보고에는 클래스 이름만 적는다
+            report.abort = CollectAbort(ABORT_UNEXPECTED, f"로그인 단계에서 예외가 발생했습니다 ({type(e).__name__})")
+            raise
         if not login_ok:
+            report.abort = CollectAbort(ABORT_LOGIN, "쿠키 로그인에 실패해 수집을 시작하지 못했습니다")
             raise Exception("로그인에 실패하여 스크립트를 중단합니다.")
 
         # --- 지정된 사용자가 없으면 모든 사용자에 대해 스크래핑 실행 ---
         if tweet_username:
             # 단일 사용자 모드: 수집 중 예외가 나면 바로 실패 처리 (0건은 실패로 보지 않음)
             user = tweet_username
-            tweet_scraper.scrape_user_post(user)
+            try:
+                post_count = tweet_scraper.scrape_user_post(user)
+            except Exception as e:
+                error = describe_exception(e)
+                report.failed.append(AccountFailure(user, error))
+                report.abort = CollectAbort(ABORT_SINGLE_USER, f"[{user}] 님의 게시글 수집이 실패했습니다 ({error})")
+                raise
+            report.succeeded.append(user)
+            report.total_posts = post_count if isinstance(post_count, int) else 0
             if posts_json_upload:
                     tweet_scraper.upload_posts_json_to_gcs(user, base_ymd)
 
         else:
             # 사용자 목록 모드: 실패한 사용자는 건너뛰고, 연속 실패·전체 0건이면 예외로 중단
             tweet_scraper.scrape_target_users(tweet_usernames, base_ymd, posts_json_upload)
+            report = tweet_scraper.scrape_report
 
         # 모든 작업이 끝나면 브라우저 종료
         if tweet_scraper.driver: tweet_scraper.driver.quit()
         logger.info("\n모든 작업이 완료되어 스크립트를 종료합니다.")
 
-    except Exception:
+    except Exception as e:
         # 브라우저 종료
         if tweet_scraper:
             if tweet_scraper.driver: tweet_scraper.driver.quit()
         logger.error("스크립트 실행 중 처리되지 않은 예외 발생", exc_info=True)
-        sys.exit(1)
+
+        # 목록 모드에서 수집을 시작했으면 그때까지의 성공·실패 사용자가 든 보고를 쓴다
+        if tweet_scraper and tweet_scraper.scrape_report is not None:
+            report = tweet_scraper.scrape_report
+        if isinstance(e, ScrapeAborted):
+            report.abort = CollectAbort(e.kind, e.detail)
+        elif report.abort is None:
+            report.abort = CollectAbort(ABORT_UNEXPECTED, describe_exception(e, ABORT_REASON_LIMIT))
+        raise CollectAborted(report)
+
+    return report
 
 # --- 메인 실행 부분 ---
 if __name__ == "__main__":

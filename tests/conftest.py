@@ -68,6 +68,10 @@ OUTSIDE_TEST = "(수집 단계 또는 테스트 밖)"
 # 임시 폴더 대신 그 폴더(실제 data/ 일 수 있음)를 쓰려 하므로, 테스트 프로세스에서는 없는 것으로 둔다.
 os.environ.pop("BATCH_WORK_DIR", None)
 
+# 테스트를 돌리는 셸에 MATTERMOST_WEBHOOK_URL 이 있으면 정기 트윗 배치를 부르는 테스트가 수집 실패 알림을 켜서 실제 채널에 시험 글을 보내거나
+# 운영 GCS 의 상태 파일을 쓰려 하므로, 테스트 프로세스에서는 없는 것으로 둔다. 알림을 확인하는 테스트는 monkeypatch 로 가짜 주소를 넣는다.
+os.environ.pop("MATTERMOST_WEBHOOK_URL", None)
+
 # 개발 VM 에서 테스트를 돌리면 ZDNet·ETNews 크롤러의 요청 대기(news_crawler_common.request_delay_enabled 의 자동 판정)가 켜져
 # 요청마다 실제로 3~5초를 쉬게 되므로, 테스트 프로세스에서는 꺼 둔다. 대기를 확인하는 테스트는 monkeypatch 로 값을 바꾼다.
 os.environ["NEWS_CRAWLER_REQUEST_DELAY"] = "off"

@@ -722,6 +722,54 @@ OUT=data/tweet_source_fetch/profile_semi_journal_jp_2026
   curl -X POST "$SERVICE_URL/execute-batch" -H "Authorization: Bearer $(gcloud auth print-identity-token)" -H "Content-Type: application/json" --max-time 1800 -d '{"batch_type": "tweet_rerun", "params": {"base_ymd": "20261219"}}'
   ```
 
+### 수집 실패 알림 (`MATTERMOST_WEBHOOK_URL`)
+정기 트윗 배치(`tweet`, `tweet_2nd`)가 끝날 때, 수집하지 못한 계정이 있거나 배치가 실패했으면 Mattermost 채널에 글을 올립니다. 환경 변수로 켜며 기본은 꺼짐입니다. 코드: `src/services/batch_alert.py`(알림), `src/services/tweet_collect_report.py`(수집기가 돌려주는 수집 보고), 개발 계획서: `doc/plans/DEV_PLAN_F3-2_TWEET_COLLECT_FAIL_ALERT_20261230.md`
+
+| 알림 | 보내는 때 (같은 배치 종류의 지난 실행과 비교) |
+|---|---|
+| 일부 실패 | 배치는 끝까지 돌았지만(응답 200) 수집에 실패한 계정이 1명 이상일 때마다. 지난 실행에서도 실패한 계정에는 `(2회 연속)` 처럼 적습니다 |
+| 배치 실패 | 배치가 500 으로 끝났을 때(수집 중단, 쿠키 파일 오류, 요약 단계의 실패 등). 같은 종류의 실패(중단 종류나 예외 이름이 같음)가 이어지면 처음 한 번만 보냅니다 |
+| 복구 | 배치 실패 뒤 처음으로 200 으로 끝났을 때. 실패가 몇 번 이어졌는지와 처음 시각을 적습니다 |
+
+- **알리지 않는 것**: 쿠키 만료 임박, `[번역 버튼 없음]`, 긴 글 시간 초과(`ft timeout`), `news` 와 수동 배치 3종(`tweet_rerun`·`tweet_single_user`·`tweet_daily_dup`), 인스턴스 종료처럼 프로세스가 끊겨 배치가 끝까지 돌지 못한 경우. 폴백 수집기의 "구간 일부만 받은 계정"은 그것만으로는 알리지 않고, 다른 이유로 알림이 나갈 때 한 줄로 덧붙입니다.
+- **알림 예시** (시각은 배치 시작 시각, KST):
+  ```
+  #### ⚠️ 트윗 수집 일부 실패: tweet (2026-12-29 19:40 KST)
+  - 대상 16명 중 실패 1명 (성공 15명, 게시글 18건)
+    - `wallstengine`: `TimeoutException`
+  - 다음 배치가 최근 18시간을 다시 수집합니다.
+  - 실행: `tweet` · 수집기 `cookie` · 로그 검색어 `수집 결과:`
+  ```
+- **실패한 계정을 손으로 메우기**: `tweet` 은 다음 배치가 최근 18시간을 다시 수집하므로 한 번 빠진 것은 대개 그대로 두어도 됩니다. 하루 두 번 도는 `tweet_2nd` 처럼 글이 빠질 수 있으면 `tweet_single_user` 로 그 계정을 다시 수집한 뒤 `tweet_rerun` 으로 번역/요약합니다. 요청 본문은 아래와 같고, 호출 방법은 위 **수동 호출**을 봅니다.
+  ```json
+  {"batch_type": "tweet_single_user", "params": {"base_ymd": "20261229", "tweet_username": "wallstengine"}}
+  {"batch_type": "tweet_rerun", "params": {"base_ymd": "20261229"}}
+  ```
+  - `base_ymd` 는 UTC 일자입니다. 알림의 시각은 KST 이므로 09시 전에 시작한 배치면 전날 일자를 씁니다.
+  - 둘 다 바로 200 을 돌려주고 백그라운드로 도므로, 로그에서 수집이 끝난 것(쿠키 경로는 `모든 작업이 완료되어 스크립트를 종료합니다.`)을 확인한 뒤 `tweet_rerun` 을 부릅니다.
+  - `tweet_single_user` 도 부른 때부터 18시간 전까지의 글만 수집합니다.
+
+| `MATTERMOST_WEBHOOK_URL` | 동작 |
+|---|---|
+| 없음·빈 값 | 꺼짐(기본값): 전송도, 상태 파일 읽기·쓰기도, 로그도 없습니다. 공백뿐인 값도 같습니다 |
+| Mattermost 수신 웹훅 주소 | 켜짐. 배치가 끝날 때마다 읽습니다 |
+
+- **웹훅 주소는 비밀 값입니다**: 주소를 아는 사람은 누구나 채널에 글을 올릴 수 있으므로 Secret Manager 에 두고 Cloud Run 환경 변수로 연결합니다. `config.json` 이나 문서에 적지 않으며, 코드는 주소를 로그·응답·알림 글·상태 파일에 옮기지 않습니다.
+- **켜기·끄기** (사용자 승인 뒤. 배치 시간대 KST 00:40·07:40·11:40·13:40·18:00·19:40·21:40 를 피해서 바꿉니다. 환경 변수를 바꾸면 Cloud Run 새 리비전이 생겨 도는 배치가 끊길 수 있습니다):
+  ```bash
+  gcloud run services update tech-news-summarize --region=asia-northeast3 --update-secrets=MATTERMOST_WEBHOOK_URL=<비밀 이름>:latest   # 켜기
+  gcloud run services update tech-news-summarize --region=asia-northeast3 --remove-secrets=MATTERMOST_WEBHOOK_URL                     # 끄기
+  ```
+  서비스의 런타임 계정에 그 비밀을 읽을 권한(`roles/secretmanager.secretAccessor`)이 있어야 합니다. 꺼도 상태 파일은 남으므로, 다시 켜면 아직 7일이 지나지 않은 보관분이 나갑니다.
+- **보관**: Mattermost 서버는 평일 08 ~ 19시(KST)에만 켜져 있습니다. 보내지 못한 알림은 `gs://gcs-private-pjt-data/batch_state/tech_news_summary_mcp.json`(하류가 읽는 `news_data/` 밖)에 두었다가 다음 정기 트윗 배치가 끝날 때 오래된 것부터 보냅니다. 7일이 지났거나 50개를 넘는 것은 오래된 것부터 버립니다(WARNING).
+  - 서버가 켜진 시간에 끝나는 배치는 평일 11:40·13:40 에 시작하는 둘입니다. 그래서 평일 새벽·아침의 실패는 그날 11:47 무렵에, 평일 저녁의 실패는 다음 평일(금요일 저녁과 주말이면 월요일) 11:47 무렵에 도착합니다.
+  - 상태 파일이 처음 만들어질 때 "트윗 수집 실패 알림이 켜졌습니다" 글이 한 번 옵니다. 상태 파일을 지우면 다시 한 번 옵니다.
+- **배치에 주는 영향**: 알림은 작업 폴더를 지운 뒤 응답을 돌려주기 전에 처리합니다. 알림 처리가 실패해도 WARNING 만 남고 배치의 결과와 응답은 바뀌지 않습니다. 시간 한도는 글 하나의 전송 10초, 전달 20초, 전체 60초이며, 한도가 지나면 다음 단계를 시작하지 않습니다(시작한 단계는 끝까지 가므로 최악의 경우 약 90초). 이 시간은 `elapsed_sec` 에 들어갑니다.
+- **로그** (켜져 있을 때만): 배치마다 `[수집 알림] batch_type=… outcome=… notices=… sent=… pending=… state=…`(INFO) 한 줄이 남습니다. `outcome` 은 `ok`·`partial`·`failed`, `pending` 은 보내지 못하고 남은 수입니다. 서버가 꺼진 시간에 보낼 것이 있으면 `[수집 알림] 전송 실패 (URLError), 남은 알림 N건`(WARNING)도 배치마다 한 줄 남는데, 보관했다가 보내므로 조치할 일은 아닙니다.
+- **500 응답의 `error`** (알림을 켜지 않아도 적용): 수집이 중단되면 응답의 `error` 와 `[배치 실패]` 로그에 예전의 `SystemExit: 1` 대신 `CollectAborted: <중단 사유>` 가 나옵니다. 요약기(`tweet_summarizer.py`)는 어떤 오류든 `sys.exit(1)` 로 끝내므로, 요약 단계의 실패는 응답·로그·알림의 사유가 모두 `SystemExit: 1` 입니다. 원인은 로그의 traceback 에서 봅니다.
+- **실패 알림의 "응답 500" 줄**: 수집 단계의 실패(수집 중단, 쿠키 파일 오류)는 `이 배치의 요약은 저장되지 않았습니다.`, 수집 뒤 단계의 실패는 `수집 뒤 단계(번역/요약 등)에서 실패했습니다. 앞서 처리한 계정의 요약은 저장됐을 수 있습니다.` 로 구분해 적습니다. 요약기가 계정 한 명을 처리할 때마다 당일 누적 파일을 GCS 에 저장하므로, 수집 뒤 단계에서 실패하면 앞서 처리한 계정의 요약은 이미 저장돼 있을 수 있습니다. 수집 보고도 중단 종류도 없는 실패(작업 폴더를 만들지 못한 경우 등)는 `응답 500.` 만 적습니다.
+- **테스트**: `.venv/bin/python -m pytest tests/test_batch_alert.py tests/test_tweet_collect_report.py tests/test_main.py tests/test_execute_batch_endpoint.py -q` (Mattermost·GCS 에 실제로 접속하지 않습니다. 셸에 `MATTERMOST_WEBHOOK_URL` 이 있어도 `tests/conftest.py` 가 지웁니다)
+
 ## GCP Cloud Run Service + Cloud Scheduler 활용
 - Cloud Run Service (with Cloud Scheduler trigger):
     - 목적: HTTP 요청 처리.
@@ -769,6 +817,7 @@ tech_news_summary_mcp/
 ├── src
 │   ├── main.py                    # fastapi 서버 메인 코드
 │   └── services
+│       ├── batch_alert.py             # 정기 트윗 배치의 수집 실패 알림 (Mattermost 수신 웹훅)
 │       ├── gcs_download_json.py       # GCS -> 로컬 다운로드
 │       ├── gcs_upload_json.py         # 로컬 -> GCS 업로드
 │       ├── gemini_config.py           # Gemini API 설정(config.json) 공통 로더
@@ -779,6 +828,7 @@ tech_news_summary_mcp/
 │       ├── news_summarizer.py         # 뉴스 요약 (Gemini)
 │       ├── send_mail.py               # 뉴스 요약 메일 발송
 │       ├── send_mail_tweet.py         # Tweet 요약 메일 발송
+│       ├── tweet_collect_report.py    # Tweet 수집 보고 자료형 (대상·성공·실패 계정, 중단 사유)
 │       ├── tweet_daily_dup_check.py   # 일자별 Tweet 중복 체크/정리
 │       ├── tweet_history_import.py    # (수동 실행용) 다른 장비의 과거 수집 결과를 작업 폴더에 합치기
 │       ├── tweet_image_text.py        # Tweet 첨부 사진의 내용을 글로 옮기기 (Gemini, 일일 배치의 image_texts)
