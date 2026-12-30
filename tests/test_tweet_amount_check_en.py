@@ -427,6 +427,83 @@ def test_korean_amounts_are_read_with_original_amount(monkeypatch, source):
     assert values == ["400억 달러", "300억 달러", ""]
 
 
+# ------------------------------------------------------------------ 지표 이름의 Dollar
+
+@pytest.mark.parametrize("metric", [
+    # 저장된 글에 있는 꼴
+    "Dollar-Based Net Retention", "Dollar-Based Net Retention Rate", "Dollar-Based Net Expansion Rate", "Dollar-Based NRR (Total)",
+    "LTM Subscription & Telecom Dollar-Based Retention Rate", "Net Dollar Retention", "Net Dollar Retention (>$10K ARR)",
+    "Enterprise Net Dollar Expansion Rate", "Annual Dollar Retention", "net dollar-based retention rate", "dollar-based gross and net retention rates",
+    # 줄이지 않은 이름, 총유지율, 줄표를 다르게 쓴 것
+    "Dollar-Based Net Revenue Retention", "Dollar-Based GRR", "Gross Dollar Retention", "Dollar Based Net Retention",
+    "Dollar\u2011Based Net Retention", "NET-DOLLAR RETENTION", "Net-Dollar-Retention", "Dollar-Based Net-Retention",
+])
+def test_dollar_in_metric_name_does_not_hide_wrong_amounts(metric):
+    """지표 이름의 Dollar 는 읽지 못한 금액 표기가 아니다. 지표 이름이 있는 글에서도 틀린 달러 금액을 찾는다"""
+    assert wrong("1,272만 달러, 13억 5천만 달러, 114%", f"Revenue: $135M\n {metric}: 114%\n Share Repurchases: $127.2M") == [
+        "1,272만 달러", "13억 5천만 달러"]
+    assert wrong("1억 2,720만 달러, 1억 3,500만 달러, 114%", f"Revenue: $135M\n {metric}: 114%\n Share Repurchases: $127.2M") == []
+
+
+@pytest.mark.parametrize("value, source, amount, original", [
+    # 2026-10-29 와 11-04 에 실제로 저장된 값
+    ("자사주 매입: 1,272만 달러", "Other Q3 Metrics:\n Dollar-Based Net Expansion Rate: 114%\n Non-GAAP Net Income: $266.9M (Est. $233M) \n\n"
+     "Capital Return:\n Share Repurchases: $127.2M", "1,272만 달러", "$127.2M"),
+    ("1억 5,800만 달러 ~ 1억 6,300만 달러 (예상치 1,350만 달러)", " Non-GAAP Oper Income: $158M-$163M (Est. $135M) \n\nOther Q3 Metrics:\n"
+     " Net Dollar Retention Rate: 131%\n >$10K ARR Customers: 16,566", "1,350만 달러", "$135M"),
+])
+def test_stored_wrong_amounts_with_metric_name(value, source, amount, original):
+    findings = en.find_wrong_amounts(value, source)
+    assert len(findings) == 1
+    assert findings[0].startswith(f"'{amount}' (") and findings[0].endswith(f"원문의 {original} 과 자릿수가 다른 금액")
+
+
+@pytest.mark.parametrize("unread", [
+    # 수를 숫자로 쓰지 않은 달러
+    "millions of dollars", "a few dollars", "a single dollar", "a multi-billion dollar deal", "half a million dollars", "a few bucks", "98 cents each",
+    # 지표 이름의 낱말이 금액 뒤에 온 것
+    "a multi-million dollar retention bonus", "a multi-billion dollar expansion", "millions of dollars retention", "tens of millions of net dollars",
+    "a multi-million dollar-based expansion", "a fifty million dollar-based expansion program", "a billion-dollar-based expansion",
+    "fifty thousand dollar-based retention", "five hundred dollar-based retention", "a fifty million US dollar-based expansion",
+    "a fifty million U.S. dollar-based expansion",
+    # 유지율·확장률 지표가 아닌 것
+    "dollar-based customers", "dollar-based fund expansion", "Dollar Tree", "the dollar index", "dollar content per rack",
+    "internet dollar expansion", "cabinet dollar retention", "engross dollar retention", "biannual dollar retention",
+    # 지표 이름과 읽지 못한 금액이 함께 있는 것
+    "Net Dollar Retention: 110%, millions of dollars", "Dollar-Based NRR: 97%, about a dollar",
+])
+def test_dollar_outside_metric_name_is_still_unread(unread):
+    assert wrong("400억 달러, 16억 대만달러", f"$400 billion, {unread}, NT$160 billion") == ["16억 대만달러"]
+
+
+@pytest.mark.parametrize("source, expected", [
+    # 줄이 바뀌거나 % 가 붙은 수는 처음부터 금액이 아니었다
+    ("ARR: 501M\nDollar-Based Net Retention: 110%", ""), ("110% Dollar-Based Net Retention", ""), ("501M Net Dollar Retention", ""),
+    # 지표 이름 바로 앞의 수
+    ("ARR: 501M Dollar-Based Net Retention: 110%", ""), ("2,500 Dollar-Based NRR", ""), ("501M US Dollar-Based Net Expansion Rate", ""),
+    ("5K-10K Dollar-Based Net Retention", ""),
+    # 금액은 $ 까지만 읽는다
+    ("Net New ARR: $31M Dollar-Based Net Retention: 108%", "$31M = 3,100만 달러"),
+    # 지표 이름이 아닌 것은 수에 붙은 통화 낱말이다
+    ("a 5 billion dollar expansion", "5 billion dollar = 50억 달러"), ("5 million dollar retention bonus", "5 million dollar = 500만 달러"),
+    ("5 million dollar-based fund", "5 million dollar = 500만 달러"), ("a 5 million dollar-based expansion", "5 million dollar = 500만 달러"),
+    ("5.02 billion dollar-based expansion", "5.02 billion dollar = 50억 2,000만 달러"),
+    ("50 thousand US dollar-based retention", "50 thousand US dollar = 5만 달러"),
+])
+def test_dollar_in_metric_name_is_not_a_unit_of_number(source, expected):
+    """지표 이름의 Dollar 를 옆의 수에 붙은 통화 낱말로 읽지 않는다"""
+    assert guide(source) == expected
+
+
+@pytest.mark.parametrize("value, source", [
+    ("매출 5억 달러, 5,000만 달러 규모", "Revenue $500 million; a fifty million dollar-based expansion program"),
+    ("수주 잔고 500억 달러, 50억 달러 규모", "$50 billion backlog; 5.02 billion dollar-based expansion"),
+])
+def test_right_amounts_before_dollar_based(value, source):
+    """million·billion 바로 뒤의 dollar-based 는 지표 이름이 아니라 그 금액의 달러다"""
+    assert en.find_wrong_amounts(value, source) == []
+
+
 # ------------------------------------------------------------------ 순수 모듈, 시간
 
 def test_module_imports_only_stdlib_and_pure_modules():
@@ -458,6 +535,7 @@ def test_module_imports_only_stdlib_and_pure_modules():
     "half a million " * 3_333, "." * 50_000, "$1..." * 10_000, "million " * 6_250, "a " * 25_000,
     "$1" + " " * 50_000 + "billion", "$1/" * 12_500 + "$1M", "5 thousand million " * 2_631,
     "1 new " * 8_333, "1 " + "a" * 50_000, "1 " + "a-" * 25_000, "million new new " * 3_333, "1M tok " * 7_142,
+    "1 dollar-based net " * 2_631, "1 dollar-based" + " net" * 12_500, "net dollar " * 4_545,
 ], ids=lambda source: source[:12])
 def test_long_source_is_fast(source):
     """되짚기가 늘지 않는지. 다른 프로세스의 부하에 흔들리지 않게 CPU 시간으로 잰다"""

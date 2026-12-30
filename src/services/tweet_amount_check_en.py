@@ -44,9 +44,17 @@ _SIGNS = {
     "KRW": r"KRW ?₩?|₩",
     _OTHER: rf"(?-i:[A-Z]{{1,3}}\$)|HK ?\$|CN ?¥|[€£₹]|(?:{_OTHER_CODES}) ?[$¥€£₹]?",
 }
+# 유지율·확장률 지표의 이름에 쓴 Dollar 는 금액이 아니다: Dollar-Based Net Retention, Net Dollar Expansion Rate. "multi-billion dollar expansion" 처럼
+# 금액 뒤에 온 말과 헷갈리지 않게 based 가 없으면 앞에 net·gross·annual 이 있을 때만, based 가 있으면 앞에 낱말로 쓴 단위가 없을 때만
+# (fifty million dollar-based expansion) 지표 이름으로 본다. 글자 단위 뒤는 "ARR: 501M Dollar-Based Net Retention: 110%" 처럼 지표 이름이다
+_AFTER_UNIT = "|".join(rf"(?<={unit}[ \-‐]{country})" for unit in ("llion", "thousand", "hundred") for country in ("", "US ", r"U\.S\. "))
+_METRIC_DOLLAR = (rf"(?!{_AFTER_UNIT})dollar[ \-‐]based(?:[ \-‐](?:net|gross|and|revenue))*+[ \-‐](?:retention|expansion|[NG]RR)|(?:"
+                  + "|".join(rf"(?<=(?<![A-Za-z]){word}[ \-‐])" for word in ("net", "gross", "annual"))
+                  + r")dollar[ \-‐](?:retention|expansion)")
+_DOLLARS = rf"(?!{_METRIC_DOLLAR})dollars?"
 # 수(와 단위) 뒤에 붙는 통화 표기. "in 2026 USD 5 billion" 의 USD 는 뒤의 수에 붙은 것이고, "won't"·"won a contract" 는 동사다
 _WORDS = {
-    "USD": r"(?:(?:US|U\.S\.) ?)?dollars?|USD(?! ?[\d$])",
+    "USD": rf"(?:(?:US|U\.S\.) ?)?{_DOLLARS}|USD(?! ?[\d$])",
     "TWD": r"(?:NT|(?:New )?Taiwan) ?dollars?|(?:NTD|TWD)(?! ?[\d$])",
     "JPY": r"yen|JPY(?! ?[\d¥])",
     "KRW": r"won(?!['’]| (?:an?|the|its|their|his|her|our|my)\b)|KRW(?! ?[\d₩])",
@@ -109,9 +117,9 @@ _TOKENS_PATTERN = re.compile(r"[ \-]?tok(?:en)?s?(?![A-Za-z])", re.I)
 # 단위에 이어진 또 하나의 단위: $5 thousand million
 _SECOND_UNIT_PATTERN = re.compile(r"[ \-]?(?P<unit>trillion|billion|million|thousand)s?(?![A-Za-z])", re.I)
 
-# 읽지 못한 표기: 숫자 없이 쓴 통화 이름, 읽고 남은 통화 기호, 숫자 뒤의 한글·한자 단위(통화와 무관)
+# 읽지 못한 표기: 숫자 없이 쓴 통화 이름(지표 이름의 Dollar 는 뺀다), 읽고 남은 통화 기호, 숫자 뒤의 한글·한자 단위(통화와 무관)
 _UNREAD_PATTERN = re.compile(
-    r"(?<![A-Za-z])(?:(?P<TWD>(?:NT|(?:New )?Taiwan) ?dollars?)|(?P<USD>dollars?|bucks?|cents?)|(?P<JPY>yen)"
+    rf"(?<![A-Za-z])(?:(?P<TWD>(?:NT|(?:New )?Taiwan) ?dollars?)|(?P<USD>{_DOLLARS}|bucks?|cents?)|(?P<JPY>yen)"
     r"|(?P<KRW>(?:(?:hundred|thousand|million|billion|trillion)s?(?: of)?|Korean) won))(?![A-Za-z])", re.I)
 _UNREAD_SIGN_PATTERN = re.compile(r"([$¥₩]) ?\.?\d|\d[KMBT]?([$¥₩])(?![A-Za-z])", re.I)
 _UNREAD_SIGNS = {"$": "USD", "¥": "JPY", "₩": "KRW"}
