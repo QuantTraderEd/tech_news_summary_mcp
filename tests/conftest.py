@@ -639,6 +639,16 @@ def _tweet_quality_gate_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _tweet_en_amount_check_unset(monkeypatch):
+    """
+    게이트의 영어 원문 금액 검사(TWEET_EN_AMOUNT_CHECK)는 운영 기본값(변수 없음 = on)으로 둔다. 테스트를 돌리는 셸에 이 값이 있으면
+    게이트를 켜는 테스트에 그 값이 들어가기 때문이다. (끄면 금액 검사가 조용히 빠지고, 모르는 값이면 WARNING 이 더해진다)
+    이 검사를 시험하는 테스트만 이 환경 변수를 따로 정한다.
+    """
+    monkeypatch.delenv("TWEET_EN_AMOUNT_CHECK", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _tweet_image_text_off(monkeypatch):
     """
     일일 요약의 사진 읽기(tweet_image_text.build_image_reader)를 기본으로 끈다. 운영 기본값은 on 이다.

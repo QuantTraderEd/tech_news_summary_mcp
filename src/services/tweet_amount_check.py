@@ -11,6 +11,8 @@ Gemini 가 일본어 글을 옮길 때 통화를 바꾸거나(70兆円 -> 70조 
 원칙은 용어 교정(tweet_term_fix)과 같이 "확실하지 않으면 바꾸지 않는다" 이다. 읽을 수 없는 표기는 틀렸다고 보지도 않는다.
   - 번역의 "수십억 엔", "10억여 엔" 은 읽지 않는다. 원문의 数十億円·十数億円 은 범위(10억~100억, 10억~20억)로 읽어 그 안이면 맞는 것으로 본다
   - 통화 없이 쓴 원문의 수(3兆5000億→18兆8400億)는 어느 통화와도 맞는 것으로 본다
+  - 원문의 로마자 단위는 수에 바로 붙은 대문자 K·M·B·T 와 통화가 이어질 때만 읽는다 (30M米ドル, 1.5B円). 그 밖의 로마자(30bnドル, 30m円)가
+    수와 통화 사이에 있으면 읽지 못한 표기로 본다. 4Kテレビ 처럼 통화가 없는 것은 금액이 아니다
   - 나라 이름 없는 元 은 위안·대만달러·홍콩달러 중 무엇인지 알 수 없다. 셋 다 맞는 것으로 보고, 고치거나 안내하는 근거로는 쓰지 않는다
   - "4원계", "제1원리", "100만 엔진", "원가 절감" 처럼 통화가 아닌 말은 읽지 않는다 (_ENDING_PATTERN, _WON_WORD_PATTERN)
 """
@@ -72,8 +74,24 @@ _KO_AMOUNT_PATTERN = re.compile(rf"{_START}{_RANGE} ?(?:{_names(_KO_CURRENCIES)}
 # 원문의 어림수: 数億円, 数十億ドル, 十数億円, 10数億円. 百数十億円 은 읽지 않는다
 _JA_VAGUE_PATTERN = re.compile(
     rf"(?<![百千])(?P<tens>十|\d+)?数(?P<unit>[千百十]?[兆億万]?) ?(?:{_names(_JA_CURRENCIES)})")
-# 읽지 못한 금액: 一兆円, 百数十億円, 3000億1兆円 처럼 숫자·단위 뒤에 통화가 있는데 위의 두 모양이 아닌 것
-_JA_UNREAD_PATTERN = re.compile(rf"[\d一二三四五六七八九{_UNITS}数何] ?(?:{_names(_JA_CURRENCIES)})")
+# 로마자 단위가 붙은 금액: 30M米ドル, 1.5B円, 30M〜50Mドル, 30〜50Mドル. 한자 단위로 바꿔 값을 읽는다 (30M -> 30百万).
+# 확실하지 않은 것은 읽지 않는다: 제품 이름(H200Kドル), 다른 단위에 이어진 수(1兆500B円, 30bn〜50Mドル), 통화 기호가 붙은 수
+# ($30Mドル), 시세(1K円安). 이것들은 _JA_UNREAD_PATTERN 에 걸린다
+_LETTER_UNITS = str.maketrans({"K": "千", "M": "百万", "B": "十億", "T": "兆"})
+_LETTER_START = rf"(?<![A-Za-z\d.数何{_UNITS}])(?<!\d,)"
+_NOT_CURRENCY = r"(?! ?(?:円[形筒盤板周柱状錐環弧卓]|元年|ドルビー))"      # 300mm円形, 5G元年, 4K ドルビービジョン
+_JA_LETTER_PATTERN = re.compile(
+    rf"{_LETTER_START}(?<![$€£¥₩])(?<![$€£¥₩] )(?<![A-Za-z][-~〜∼–—])"
+    rf"(?:(?P<low>{_NUMBER}[KMBT]?)(?: ?[~〜∼–—] ?|-|から))?(?P<high>{_NUMBER}[KMBT])"
+    rf" ?{_NOT_CURRENCY}(?:{_names(_JA_CURRENCIES)})(?![安高])")
+# 뒤의 금액에만 통화를 쓴 수: 30M→50Mドル, 10M、30M、50M円, 30M〜1億ドル. 앞의 수는 통화 없이 쓴 수로 본다
+_LETTER_LINK = r" ?(?:[-~〜∼–—→⇒、,/・&と]|から) ?"
+_JA_LETTER_BARE_PATTERN = re.compile(
+    rf"{_LETTER_START}({_NUMBER}[KMBT])(?=(?:{_LETTER_LINK}{_NUMBER}[KMBT]){{0,4}}{_LETTER_LINK}"
+    rf"(?:{_NUMBER}[KMBT]|{_QUANTITY}) ?{_NOT_CURRENCY}(?:{_names(_JA_CURRENCIES)}))")
+# 읽지 못한 금액: 一兆円, 百数十億円, 3000億1兆円, 30bnドル, 数Mドル 처럼 숫자·단위(와 로마자) 뒤에 통화가 있는데 위의 모양이 아닌 것
+_JA_UNREAD_PATTERN = re.compile(
+    rf"[\d一二三四五六七八九{_UNITS}数何] ?(?:[A-Za-z]{{1,8}}? ?{_NOT_CURRENCY})??(?:{_names(_JA_CURRENCIES)})")
 _SIGN_PATTERN = re.compile(r"([$€£¥₩]) ?\d")
 _SIGN_CURRENCIES = {"$": ("USD", "TWD", "HKD"), "€": ("EUR",), "£": ("GBP",), "¥": ("JPY", "CNY"), "₩": ("KRW",)}
 _BARE_PATTERN = re.compile(rf"{_START}{_QUANTITY}")
@@ -168,7 +186,8 @@ def _read_amounts(text: str, positions: list, pattern: re.Pattern) -> tuple:
     """:return: (금액 목록 [_Amount], 읽은 곳을 공백으로 바꾼 글)"""
     amounts, rest = [], list(text)
     for match in pattern.finditer(text):
-        values = _parse_range(match.group("low"), match.group("high"))
+        # 로마자 단위는 _JA_LETTER_PATTERN 에만 있다. 다른 패턴의 수는 translate 해도 그대로다
+        values = _parse_range(*(number and number.translate(_LETTER_UNITS) for number in match.group("low", "high")))
         # 한 자리 원·元 은 통화가 아니라 개수일 수 있다 (4元系, 3원 촉매)
         if not values or (match.lastgroup in ("KRW", "YUAN") and values[-1] < 10):
             continue
@@ -180,8 +199,14 @@ def _read_amounts(text: str, positions: list, pattern: re.Pattern) -> tuple:
 
 def _read_source(source: str) -> _Source:
     text, positions = _normalize(source)
-    amounts, rest = _read_amounts(text, positions, _JA_AMOUNT_PATTERN)
+    letter_amounts, rest = _read_amounts(text, positions, _JA_LETTER_PATTERN)
+    amounts, rest = _read_amounts(rest, positions, _JA_AMOUNT_PATTERN)
+    amounts = sorted(letter_amounts + amounts, key=lambda amount: amount.span)
     ranges = [(value, value, amount.currency) for amount in amounts for value in amount.values]
+    for match in _JA_LETTER_BARE_PATTERN.finditer(text):
+        if rest[match.start()] != " ":      # 위에서 금액으로 읽은 범위의 앞 수가 아닐 때
+            value = _parse_quantity(match.group(1).translate(_LETTER_UNITS))
+            ranges.append((value, value, None))
     for match in _JA_VAGUE_PATTERN.finditer(rest):
         tens = int((match.group("tens") or "0").replace("十", "10"))
         unit = _parse_quantity("1" + match.group("unit"))
