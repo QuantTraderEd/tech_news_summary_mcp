@@ -155,15 +155,20 @@ CLASS_REREAD = "뒤 배치가 다시 읽음"
 CLASS_READ_BEFORE = "앞 배치만 읽음(정상 글을 덮었을 수 있음)"
 CLASS_NEVER_READ = "이 배치에서만 봄(읽지 못함)"
 CLASSIFICATIONS = (CLASS_REREAD, CLASS_READ_BEFORE, CLASS_NEVER_READ)
-CLASS_KEPT = "앞 배치가 읽음(저장된 글은 그대로)"       # 새 형식은 읽지 못한 글을 저장하지 않으므로 앞 배치의 글을 덮지 않는다
+# 아래 둘은 새 형식에서만 나온다. 새 형식은 읽지 못한 글을 저장하지 않으므로 앞 배치가 저장한 글을 덮지 않는다
+CLASS_KEPT = "앞 배치가 읽음(저장된 글은 그대로)"
+CLASS_OVERWRITTEN = "앞 배치가 읽음(그 뒤 ft timeout 으로 덮였을 수 있음)"    # 읽은 뒤에 옛 형식의 시간 초과가 끼어 있다 (배포 경계)
+NEW_FORMAT_CLASSIFICATIONS = (CLASS_KEPT, CLASS_OVERWRITTEN)
 
 # 긴 글 시도의 결말
-OUTCOME_READ = "한 번에 읽음"                        # 시간 초과가 아닌 시도 전부 (find_element 실패는 가리지 않는다)
+OUTCOME_READ = "한 번에 읽음"                        # 시간 초과도 읽기 오류도 아닌 시도 전부 ('[원문 보기 실패]' 는 받지 않아 가리지 못한다)
 OUTCOME_RETRY = "재시도로 읽음"
 OUTCOME_FAILED = "본문 실패(저장하지 않음)"
 OUTCOME_FT_SAVED = "ft timeout 으로 저장"            # 옛 형식의 시간 초과
 OUTCOME_UNKNOWN = "결말 로그 없음"                   # 재시도 중 시간 초과가 아닌 오류가 났거나 줄이 빠짐
-OUTCOMES = (OUTCOME_READ, OUTCOME_RETRY, OUTCOME_FAILED, OUTCOME_FT_SAVED, OUTCOME_UNKNOWN)
+OUTCOME_READ_ERROR = "읽기 오류(저장하지 않음)"       # 시간 초과 없이 find_element 실패로 끝남. 수집기는 다음 스크롤에서 같은 글을 다시 연다
+TIMEOUT_OUTCOMES = (OUTCOME_RETRY, OUTCOME_FAILED, OUTCOME_FT_SAVED, OUTCOME_UNKNOWN)
+OUTCOMES = (OUTCOME_READ, *TIMEOUT_OUTCOMES, OUTCOME_READ_ERROR)
 
 TARGET_LONG_POST = "긴 글"                           # 화면 상태를 남긴 대상
 TARGET_PROFILE = "프로필"
@@ -522,7 +527,7 @@ def describe_period(days: list, caches: dict) -> dict:
 # 분석 1: 로그 줄 -> 배치·시도 (입출력 없음)
 # ============================================================
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Event:
     when: dt.datetime
     instance: str
@@ -553,7 +558,7 @@ class Attempt:
     revision: str | None
     wait: float | None = None       # (첫 시도의) 시간 초과 경고까지의 초. None 이면 시간 초과가 아님
     max_tries: int | None = None    # 이 글을 열 수 있던 횟수 ('시도 1/2' 의 2). 옛 형식이거나 시간 초과가 아니면 None
-    ending: str | None = None       # 로그 줄로 확인한 결말 (OUTCOME_RETRY, OUTCOME_FAILED, OUTCOME_FT_SAVED)
+    ending: str | None = None       # 로그 줄로 확인한 결말 (OUTCOME_RETRY, OUTCOME_FAILED, OUTCOME_FT_SAVED, OUTCOME_READ_ERROR)
 
     @property
     def timed_out(self) -> bool:
@@ -566,6 +571,7 @@ class Attempt:
 
     @property
     def was_read(self) -> bool:
+        """본문을 읽어 저장했다고 볼 수 있는지"""
         return self.outcome in (OUTCOME_READ, OUTCOME_RETRY)
 
 
@@ -608,9 +614,10 @@ def build_batches(events: list) -> tuple:
     """
     인스턴스별로 배치를 다시 만들고 긴 글 시도를 붙입니다.
     'Worker received task' 가 그 인스턴스의 다음 배치 종류를, '웹 드라이버를 설정합니다' 가 배치 시작을 정합니다.
-    :return: (Batch 목록, 계정 단위 실패 목록 [(Event, Batch 또는 None)], 새 형식의 줄 [RetryLine], 배치에 못 붙인 줄 수)
+    :return: (Batch 목록, 계정 단위 실패 목록 [(Event, Batch 또는 None)], 새 형식의 줄 [RetryLine], 배치에 못 붙인 줄 수,
+              checkup Event -> 그 줄이 가리키는 시도. 그런 시도가 없는 checkup 은 들어 있지 않음)
     """
-    batches, account_failures, retry_lines, unassigned = [], [], [], 0
+    batches, account_failures, retry_lines, unassigned, checkup_attempts = [], [], [], 0, {}
     current, next_type = {}, {}
     for event in events:
         if event.kind == KIND_TASK:
@@ -621,10 +628,16 @@ def build_batches(events: list) -> tuple:
             current[event.instance] = batch
             batches.append(batch)
             continue
+        batch = current.get(event.instance)
+        if event.kind == KIND_CHECKUP and batch:
+            # 같은 계정을 여는 동안 그 글을 마지막으로 연 시도. 다른 계정의 타임라인에 리포스트로 다시 나온 글일 수 있어 계정까지 본다
+            attempt = next((item for item in reversed(batch.attempts)
+                            if item.url == event.values[0] and item.account_order == len(batch.accounts)), None)
+            if attempt:
+                checkup_attempts[event] = attempt
         if event.kind not in BATCH_LINE_KINDS:
             continue
 
-        batch = current.get(event.instance)
         if event.kind == KIND_ACCOUNT_FAILED:
             account_failures.append((event, batch))
         elif event.kind in RETRY_LINE_KINDS:
@@ -645,23 +658,23 @@ def build_batches(events: list) -> tuple:
             ))
         elif event.kind == KIND_RESULT and batch.collected_at is None:
             batch.collected_at = event.when
-    return batches, account_failures, retry_lines, unassigned
+    return batches, account_failures, retry_lines, unassigned, checkup_attempts
 
 
 def pair_timeouts(events: list) -> tuple:
     """
     시간 초과 줄과 바로 이어지는(같은 인스턴스의 뒤 3줄 안) checkup 줄을 짝지어 어느 글인지 찾습니다.
-    :return: ([(시간 초과 Event, url 또는 None)], 시간 초과에 이어지지 않는 checkup 의 url 목록 = find_element 실패)
+    :return: ([(시간 초과 Event, url 또는 None)], 시간 초과에 이어지지 않는 checkup Event 목록 = find_element 실패)
     """
     streams = defaultdict(list)
     for event in events:
         streams[event.instance].append(event)
-    timeouts, find_element_urls = [], []
+    timeouts, find_element_events = [], []
     for stream in streams.values():
         used = set()
         for index, event in enumerate(stream):
             if event.kind == KIND_CHECKUP and index not in used:
-                find_element_urls.append(event.values[0])
+                find_element_events.append(event)
             if event.kind != KIND_TIMEOUT:
                 continue
             url = None
@@ -674,7 +687,7 @@ def pair_timeouts(events: list) -> tuple:
                     break
             timeouts.append((event, url))
     timeouts.sort(key=lambda pair: pair[0].when)
-    return timeouts, find_element_urls
+    return timeouts, find_element_events
 
 
 def attach_timeouts(timeouts: list, batches: list) -> list:
@@ -728,6 +741,17 @@ def attach_retry_lines(retry_lines: list) -> tuple:
         elif event.kind != KIND_LONG_TIMEOUT:
             attempt.ending = OUTCOME_RETRY if event.kind == KIND_LONG_RETRY_OK else OUTCOME_FAILED
     return unattached, lost_lines
+
+
+def mark_read_errors(find_element_events: list, checkup_attempts: dict) -> None:
+    """
+    긴 글을 열다 find_element 실패로 끝난 시도에 읽기 오류를 적습니다 (저장되지 않은 글을 읽은 것으로 보지 않게).
+    시간 초과나 다른 결말이 있는 시도는 그대로 둡니다. 재시도 중에 난 읽기 오류는 '결말 로그 없음'으로 남습니다.
+    """
+    for event in find_element_events:
+        attempt = checkup_attempts.get(event)
+        if attempt and not attempt.timed_out and attempt.ending is None:
+            attempt.ending = OUTCOME_READ_ERROR
 
 
 # ============================================================
@@ -916,14 +940,19 @@ def _account_failure_rows(account_failures: list) -> list:
 
 
 def _classify(attempt: Attempt, before: list, after: list) -> str | None:
-    """시간 초과된 시도의 분류. 같은 배치에서 재시도로 읽었으면 가릴 것이 없으므로 None"""
+    """시간 초과된 시도의 분류 (그 시점에 저장돼 있을 본문을 따른다). 같은 배치에서 재시도로 읽었으면 가릴 것이 없으므로 None"""
     if attempt.was_read:
         return None
     if any(other.was_read for other in after):
         return CLASS_REREAD
-    if any(other.was_read for other in before):
-        return CLASS_READ_BEFORE if attempt.outcome == OUTCOME_FT_SAVED else CLASS_KEPT
-    return CLASS_NEVER_READ
+    last_read = max((other.when for other in before if other.was_read), default=None)
+    if last_read is None:
+        return CLASS_NEVER_READ
+    if attempt.outcome == OUTCOME_FT_SAVED:
+        return CLASS_READ_BEFORE
+    if any(other.outcome == OUTCOME_FT_SAVED and other.when > last_read for other in before):
+        return CLASS_OVERWRITTEN
+    return CLASS_KEPT
 
 
 def _timeout_rows(attempts: list) -> list:
@@ -958,9 +987,11 @@ def _not_reread_urls(attempts: list, retry_lines: list) -> list:
     복구 대상 후보: 본문을 읽지 못했고 그 뒤 배치도 다시 읽지 못한 글의 URL (시각순, 중복 없음).
     읽지 못한 글이 저장되지 않는 새 형식에서는, 앞 배치가 읽은 글이면 그때 저장한 본문이 남아 있으므로 넣지 않습니다.
     '[긴 글 본문 실패]' 줄은 시도에 붙이지 못했거나 새 탭을 열지 않은 글이어도 모두 봅니다.
+    시간 초과 없이 읽기 오류로만 끝난 시도는 읽은 것으로도 후보로도 보지 않습니다 (요약의 find_element 집계가 셈).
     """
     read_at = _group((attempt for attempt in attempts if attempt.was_read), lambda attempt: attempt.url)
-    unread = [(attempt.when, attempt.url, attempt.outcome == OUTCOME_FT_SAVED) for attempt in attempts if not attempt.was_read]
+    unread = [(attempt.when, attempt.url, attempt.outcome == OUTCOME_FT_SAVED) for attempt in attempts
+              if not attempt.was_read and attempt.outcome != OUTCOME_READ_ERROR]
     unread += [(line.event.when, line.event.values[0], False) for line in retry_lines if line.event.kind == KIND_LONG_FAILED]
     urls = []
     for when, url, overwritten in sorted(unread, key=lambda item: item[0]):
@@ -1084,11 +1115,12 @@ def analyze(rows: list, period: dict | None = None) -> dict:
     :param dict period: 리포트에 그대로 넣을 요청 기간·자료 상태 (describe_period)
     """
     events, skipped = parse_events(rows)
-    batches, account_failures, retry_lines, unassigned = build_batches(events)
-    timeouts, find_element_urls = pair_timeouts(events)
+    batches, account_failures, retry_lines, unassigned, checkup_attempts = build_batches(events)
+    timeouts, find_element_events = pair_timeouts(events)
     unattached = attach_timeouts(timeouts, batches)
     unattached_new, lost_lines = attach_retry_lines(retry_lines)
     unattached = sorted(unattached + unattached_new, key=lambda pair: pair[0].when)
+    mark_read_errors(find_element_events, checkup_attempts)
     not_opened = [line for line in retry_lines if line.event.kind == KIND_LONG_FAILED and line.event.values[1]]
 
     all_attempts = [attempt for batch in batches for attempt in batch.attempts]
@@ -1099,7 +1131,7 @@ def analyze(rows: list, period: dict | None = None) -> dict:
     waits = [row["wait_seconds"] for row in timeout_rows]
     per_batch = Counter(sum(attempt.timed_out for attempt in batch.attempts) for batch in regular)
     classes = Counter(row["classification"] for row in timeout_rows)
-    class_names = [*CLASSIFICATIONS, *([CLASS_KEPT] if classes[CLASS_KEPT] else [])]    # CLASS_KEPT 는 새 형식에서만 나온다
+    class_names = [*CLASSIFICATIONS, *(name for name in NEW_FORMAT_CLASSIFICATIONS if classes[name])]
     outcomes = Counter(attempt.outcome for attempt in all_attempts)
     screens = _screen_rows(retry_lines)
 
@@ -1114,8 +1146,8 @@ def analyze(rows: list, period: dict | None = None) -> dict:
             "timeout_urls": len(timeouts_by_url),
             "repeated_timeout_urls": sum(count >= 2 for count in timeouts_by_url.values()),
             "unattached_timeouts": len(unattached),
-            "find_element_lines": len(find_element_urls),
-            "find_element_urls": len(set(find_element_urls)),
+            "find_element_lines": len(find_element_events),
+            "find_element_urls": len({event.values[0] for event in find_element_events}),
             "unassigned_lines": unassigned,
             "skipped_lines": skipped,
             "outcomes": {name: outcomes[name] for name in OUTCOMES},
@@ -1176,6 +1208,7 @@ def _short_time(iso: str) -> str:
 
 def _text_summary(report: dict) -> list:
     period, summary, log_range = report["period"], report["summary"], report["log_range"]
+    read_errors = summary["outcomes"][OUTCOME_READ_ERROR]
     lines = ["[1] 요약"]
     if period:
         lines.append(f"  요청 기간(UTC 일자): {period['since']} ~ {period['until']} ({period['days']}일), 자료 있음 {period['days_with_data']}일")
@@ -1194,7 +1227,8 @@ def _text_summary(report: dict) -> list:
         f"시간 초과 {summary['timeouts']}건 ({_rate(summary)})",
         f"  시간 초과 URL {summary['timeout_urls']}개, 두 번 이상 시간 초과된 URL {summary['repeated_timeout_urls']}개",
         f"  find_element 실패(시간 초과가 아닌 'plz checkup post') {summary['find_element_lines']}줄, "
-        f"URL {summary['find_element_urls']}개",
+        f"URL {summary['find_element_urls']}개"
+        + (f", 그중 긴 글을 열다 난 것 {read_errors}회" if read_errors else ""),
         f"  배치에 못 붙인 줄 {summary['unassigned_lines']}개, 시도에 못 붙인 시간 초과 {summary['unattached_timeouts']}건, "
         f"규칙에 맞지 않아 건너뛴 줄 {summary['skipped_lines']}개",
     ]
@@ -1209,7 +1243,7 @@ def _text_retry(report: dict) -> list:
     long_post, profile = summary["long_post_retry"], summary["profile_retry"]
     read_pct = "-" if long_post["read_pct"] is None else f"{long_post['read_pct']:.2f}%"
     lines = [
-        "  시간 초과의 결말: " + ", ".join(f"{name} {summary['outcomes'][name]}건" for name in OUTCOMES[1:]),
+        "  시간 초과의 결말: " + ", ".join(f"{name} {summary['outcomes'][name]}건" for name in TIMEOUT_OUTCOMES),
         f"  긴 글 재시도 {long_post['retried']}건 가운데 {long_post['read']}건을 읽음 ({read_pct}), "
         f"본문 실패 {long_post['failed']}건(한도로 열지 않음 {long_post['not_opened']}건 포함)",
         f"  프로필 화면 시간 초과 {profile['timeouts']}건(첫 시도 기준): 재시도로 열림 {profile['opened']}건, 끝내 실패 {profile['failed']}건",
