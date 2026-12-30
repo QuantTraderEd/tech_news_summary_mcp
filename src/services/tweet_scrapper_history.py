@@ -21,10 +21,13 @@
      있으면 --on-exists 에 따라 그대로 두거나(skip) 기존 항목은 그대로 둔 채 없는 url 만 뒤에 추가합니다(merge).
 
 상태 (다시 실행하면 ok·empty 는 건너뛰고 incomplete·error 만 다시 수집)
-  ok         : 그 일자 게시글을 1건 이상 읽음
+  ok         : 그 일자 게시글을 1건 이상 읽음 (읽지 못한 글이 있어도 ok. 읽기 오류 횟수는 로그에 남음)
   empty      : 게시글 없음 (결과 없음 화면, 또는 읽기 오류 없이 그 일자 게시글이 0건)
   incomplete : 스크롤 한도에 닿음. 로컬에 저장하지도 GCS 에 올리지도 않음
   error      : 오류 (화면 요소 없음, 로그인 화면으로 이동, 읽기 오류로 0건, 예외)
+  긴 글("더 보기" 글)의 본문을 끝내 읽지 못하면 그 글을 저장하지 않고 다시 읽지 않는 읽기 오류로 셉니다. 그래서 그런 글뿐인
+  날은 empty 가 아니라 error 입니다. (예전에는 본문이 'ft timeout' 인 글로 저장되고 ok 였음)
+  긴 글의 재시도 한도와 본문 실패 한도(tweet_scrapper_post 의 LONG_POST_*_LIMIT)는 유저·일자마다 새로 셉니다.
 GCS 처리 결과
   none     : 반영하지 않음 (미리보기, 반영 실패). ok 인 건은 --execute 실행 때 다시 수집하지 않고
              로컬 파일로 반영만 함 (로컬 파일이 없으면 다시 수집)
@@ -550,7 +553,10 @@ class ScrollResult:
     posts: list = field(default_factory=list)
     # 읽기 오류 횟수: url 을 읽지 못한 게시글 요소(다음 화면에 다시 나오면 다시 셈)
     #               + 마지막으로 읽은 결과가 POST_STATUS_ERROR 인 url (url 마다 1번. 다시 읽어 성공한 url 은 세지 않음)
+    #               + 긴 글 본문을 끝내 읽지 못한 url (long_text_failed)
     read_errors: int = 0
+    # 긴 글 본문을 끝내 읽지 못한 게시글 수 (POST_STATUS_LONG_TEXT_FAILED, url 마다 1번. read_errors 에 포함)
+    long_text_failed: int = 0
     reached_limit: bool = False  # 스크롤 한도에 닿음
     scrolls: int = 0             # 스크롤한 횟수
     out_of_range: int = 0        # 작성 시각이 수집 구간 밖인 게시글 수 (POST_STATUS_OUT_OF_RANGE, url 마다 1번)
@@ -575,8 +581,10 @@ def scroll_and_collect(find_articles, extract_post, scroll_down, read_post_url, 
       - 그 밖에는 extract_post 로 읽어 POST_STATUS_OK 는 posts 에, 구간 밖은 out_of_range 에 셉니다.
       - 이미 본 url 은 다시 읽지 않습니다. 다만 extract_post 가 POST_STATUS_ERROR 를 준 url 은 다음에 화면에 보일 때
         다시 읽습니다. (url 마다 모두 max_read_attempts 번까지) 다시 읽는 url 은 새 게시글로 세지 않습니다.
-    - read_errors 는 url 을 읽지 못한 요소 수와, 마지막으로 읽은 결과가 POST_STATUS_ERROR 인 url 수의 합입니다.
-      다시 읽어 POST_STATUS_OK·구간 밖이 된 url 은 읽기 오류로 세지 않습니다.
+      - extract_post 가 POST_STATUS_LONG_TEXT_FAILED(긴 글 본문을 끝내 읽지 못함)를 준 url 은 다시 읽지 않습니다.
+        (extract_post 가 이미 새 탭을 다시 열어 본 글이고, 처리한 url 로 기록해 다시 읽어도 중복으로 돌아옴)
+    - read_errors 는 url 을 읽지 못한 요소 수, 마지막으로 읽은 결과가 POST_STATUS_ERROR 인 url 수, 긴 글 본문을 끝내 읽지 못한
+      url 수(long_text_failed)의 합입니다. 다시 읽어 POST_STATUS_OK·구간 밖이 된 url 은 읽기 오류로 세지 않습니다.
     - 새 게시글이 하나도 없는 화면이 stop_after_no_new 번 연속이면 끝까지 읽은 것으로 보고 끝냅니다.
       (검색 결과는 최신순이라 다음 일자의 구간 밖 게시글이 먼저 나오므로 구간 안 게시글 수로 판정하지 않는다)
     - max_scrolls 번 스크롤한 뒤 읽은 화면에서도 끝나지 않으면 reached_limit=True 로 끝냅니다. (incomplete)
@@ -599,9 +607,11 @@ def scroll_and_collect(find_articles, extract_post, scroll_down, read_post_url, 
 
     result = ScrollResult()
     seen_urls = set()       # 화면에서 본 게시글 url (상태와 관계없이). 새 게시글 판정에 씀
-    processed_urls = set()  # POST_STATUS_OK 로 읽은 url (extract_post 의 중복 검사용)
+    processed_urls = set()  # POST_STATUS_OK 로 읽은 url (extract_post 의 중복 검사용. 긴 글 본문 실패 url 은 extract_post 가 넣음)
     read_attempts = {}      # url -> extract_post 로 읽은 횟수
     error_urls = set()      # 마지막으로 읽은 결과가 POST_STATUS_ERROR 인 url
+    # 긴 글 본문을 끝내 읽지 못한 url. error_urls 에 넣으면 다시 읽어 중복(POST_STATUS_DUPLICATE)이 되면서 오류 기록이 지워지므로 따로 둔다
+    long_text_failed_urls = set()
     unreadable = 0          # url 을 읽지 못한 게시글 요소 수
     no_new_streak = 0
     articles = first_articles if first_articles is not None else find_articles()
@@ -641,8 +651,11 @@ def scroll_and_collect(find_articles, extract_post, scroll_down, read_post_url, 
                 seen_urls.add(post_data["url"])
             elif status == tsp.POST_STATUS_OUT_OF_RANGE:
                 result.out_of_range += 1
+            elif status == tsp.POST_STATUS_LONG_TEXT_FAILED:
+                long_text_failed_urls.add(post_url)
 
-        result.read_errors = unreadable + len(error_urls)
+        result.long_text_failed = len(long_text_failed_urls)
+        result.read_errors = unreadable + len(error_urls) + result.long_text_failed
         no_new_streak = 0 if new_count else no_new_streak + 1
         if no_new_streak >= stop_after_no_new:
             return result
@@ -1083,12 +1096,16 @@ class SearchCollector:
         - 로그인 화면으로 이동했으면 error (화면을 연 직후와 다 읽은 뒤 확인)
         - 그 밖의 판정은 scroll_and_collect, judge_collect_status 를 따릅니다.
         - 읽지 않고 건너뛴 다른 유저 게시글의 url 은 INFO 로그로 한 번 남깁니다.
+        - 긴 글 집계와 한도는 시작할 때 되돌려 유저·일자마다 새로 셉니다. (TweetScraper.reset_long_post_counts)
+          끝내 읽지 못한 긴 글은 읽기 오류로 세고, 있으면 그 건수를 결과 로그와 error 사유에 함께 남깁니다.
         Selenium 예외 중 extract_post_data·read_article_url 이 처리하지 않는 것은 그대로 올립니다.
         (run_history 가 error 로 기록)
         """
         tag = f"[{user} {ymd}]"
         start, end = day_range(ymd)
         self.scraper.set_target_date_range(start, end)
+        # 객체 하나로 여러 유저·일자를 수집하므로, 앞 일자에서 쓴 긴 글 한도가 이어지지 않게 한다
+        self.scraper.reset_long_post_counts()
 
         search_url = build_search_url(user, ymd, include_replies)
         logger.info(f"{tag} 검색 화면을 엽니다: {search_url}")
@@ -1140,14 +1157,17 @@ class SearchCollector:
 
         status = judge_collect_status(len(scroll_result.posts), scroll_result.read_errors,
                                       scroll_result.reached_limit)
+        read_error_text = f"읽기 오류 {scroll_result.read_errors}회"
+        if scroll_result.long_text_failed:
+            read_error_text += f", 그중 긴 글 본문 실패 {scroll_result.long_text_failed}건"
         detail = None
         if status == STATUS_INCOMPLETE:
             detail = (f"스크롤 한도({self.max_scrolls}회)에 닿음 (읽은 게시글 {len(scroll_result.posts)}건)")
         elif status == STATUS_ERROR:
-            detail = f"게시글을 읽지 못함 (읽기 오류 {scroll_result.read_errors}회)"
+            detail = f"게시글을 읽지 못함 ({read_error_text})"
         logger.info(f"{tag} 스크롤 {scroll_result.scrolls}회, 게시글 {len(scroll_result.posts)}건, "
                     f"구간 밖 {scroll_result.out_of_range}건, 다른 유저 {scroll_result.other_users}건, "
-                    f"읽기 오류 {scroll_result.read_errors}회 -> {status}")
+                    f"{read_error_text} -> {status}")
         return CollectResult(status, posts=scroll_result.posts, detail=detail,
                              scrolls=scroll_result.scrolls, read_errors=scroll_result.read_errors,
                              out_of_range=scroll_result.out_of_range, other_users=scroll_result.other_users)

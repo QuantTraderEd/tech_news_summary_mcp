@@ -168,12 +168,39 @@ POST_STATUS_DUPLICATE = "duplicate"        # 이미 처리한 url
 POST_STATUS_OUT_OF_RANGE = "out_of_range"  # 작성 시각이 수집 구간 밖
 POST_STATUS_ERROR = "error"                # 화면 요소를 찾지 못함, 또는 원문 읽기 지정 계정의 글이 번역 상태로 남음
 POST_STATUS_NO_TEXT = "no_text"            # 본문(tweetText)이 없는 게시글 (이미지·동영상만 있는 글, X Article 등). 건너뜀
+POST_STATUS_LONG_TEXT_FAILED = "long_text_failed"  # 긴 글의 본문을 끝내 읽지 못함 (저장하지 않음)
+# --- 긴 글(Show more / 더 보기) 읽기 ---
+# 상세 화면의 본문이 시간 안에 나타나지 않으면 새 탭으로 다시 엽니다. 화면이 늦게 뜨는 것이 아니라 끝내 뜨지 않는 경우이고
+# 바로 다음에 연 화면은 읽히므로(2026-12 운영 로그), 대기 시간을 늘리지 않고 다시 여는 방법을 씁니다.
+# 아래 한도의 "실행"은 일일 수집에서는 실행 1회입니다. 과거 일자 수집기(tweet_scrapper_history)는 객체 하나로 여러 유저·일자를
+# 수집하므로 유저·일자마다 새로 셉니다. (reset_long_post_counts)
+LONG_POST_MAX_TRIES = 2       # 긴 글 1건을 여는 최대 횟수 (첫 시도 + 재시도 1회)
+LONG_POST_RETRY_LIMIT = 10    # 실행당 재시도 횟수 한도. 다 쓰면 남은 긴 글은 한 번만 엽니다.
+LONG_POST_FAILURE_LIMIT = 5   # 실행당 본문 실패 건수 한도. 닿으면 남은 긴 글은 새 탭을 열지 않습니다.
+# 예전 버전이 긴 글을 읽지 못했을 때 본문으로 저장하던 실패 표지. 수집기는 더는 이 값을 만들지 않습니다.
+# 저장된 글과 예전 수집 파일에 남은 값을 알아보는 데만 씁니다. (is_long_text_failed_text)
+LONG_TEXT_FAILED_TEXT = "ft timeout"
+# --- 프로필 화면 열기 ---
+# 프로필 화면(primaryColumn)이 시간 안에 나타나지 않으면 같은 주소를 다시 엽니다. (긴 글 시간 초과와 같은 시간대에 나는 문제)
+PROFILE_MAX_TRIES = 2         # 계정 1명의 프로필을 여는 최대 횟수 (첫 시도 + 재시도 1회)
+PROFILE_RETRY_LIMIT = 5       # 실행당 프로필 재시도 횟수 한도. 다 쓰면 남은 계정은 한 번만 엽니다. (늘어나는 시간을 약 80초로 묶음)
+# 화면 상태 진단(describe_screen)에 남기는 제목·화면 글자의 최대 길이
+SCREEN_TEXT_MAX_CHARS = 80
 # 설정 파일 이름
 CONFIG_FILE = f"{pjt_home_path}/config.json"
 # 로그인 쿠키 파일 이름 (GCS 에서 내려받아 사용)
 COOKIE_FILE = f"{pjt_home_path}/tweet_cookies.json"
 # 수집 보고(CollectReport)에 적는 수집기 이름
 REPORT_COLLECTOR_NAME = "cookie"
+
+
+def is_long_text_failed_text(text) -> bool:
+    """
+    본문이 예전 버전의 긴 글 실패 표지(LONG_TEXT_FAILED_TEXT)인지 확인합니다.
+    앞뒤 공백과 대소문자만 무시하고 전체가 같을 때만 True 입니다. (검색 서비스 tech_news_search 의 판정과 같음)
+    문자열이 아니면 False 입니다.
+    """
+    return isinstance(text, str) and text.strip().lower() == LONG_TEXT_FAILED_TEXT
 
 
 def is_login_page_url(url: str) -> bool:
@@ -271,6 +298,17 @@ class TweetScraper:
         self.driver = None
         self.wait = None
         self.actions = None
+        # 이 객체로 수집하는 동안(실행 1회)의 긴 글 집계. 재시도·실패 한도 판정과 '긴 글 결과:' 로그에 씁니다.
+        self.long_post_count = 0             # 처리한 긴 글 수 (읽음 + 본문 실패)
+        self.long_post_timeout_count = 0     # 시간 초과 횟수 (시도마다 셈)
+        self.long_post_retry_count = 0       # 재시도 횟수
+        self.long_post_retry_ok_count = 0    # 재시도로 읽은 긴 글 수
+        self.long_post_failed_count = 0      # 본문 실패 건수 (한도로 열지 않은 글 포함)
+        self.long_post_not_opened_count = 0  # 본문 실패 한도 때문에 열지 않은 긴 글 수
+        # 프로필 화면 집계 (실행 1회). 재시도 횟수는 한도 판정에 씁니다. (_open_profile_page)
+        self.profile_timeout_count = 0       # 시간 초과 횟수 (시도마다 셈)
+        self.profile_retry_count = 0         # 재시도 횟수
+        self.profile_retry_ok_count = 0      # 재시도로 열린 계정 수
         self.end_date = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24)
         self.start_date = self.end_date - dt.timedelta(days=2)
         # 쿠키 로그인 확인 실패 시 저장한 화면 소스 파일 경로 (저장하지 않았으면 None)
@@ -760,12 +798,135 @@ class TweetScraper:
                        f"화면 언어나 버튼 문구가 바뀌었다면 자동 번역문이 저장됐을 수 있습니다. "
                        f"(본문 lang={lang_text}) url: {post_url}")
 
+    def describe_screen(self) -> str:
+        """
+        지금 보고 있는 창의 화면 상태를 로그용 한 줄로 만듭니다. (화면이 시간 안에 뜨지 않았을 때의 원인 진단용)
+        예: title='...' url=... article=0 tweetText=0 primaryColumn=N text='...'
+        - 항목 하나를 읽다 예외가 나면 그 항목만 '?' 로 두고, 예외를 밖으로 내보내지 않습니다.
+        - 로그인한 화면이라 계정 정보가 들어 있으므로 화면 소스(page_source)와 쿠키는 읽지 않습니다.
+        """
+        def one_line(text) -> str:
+            return "'" + " ".join(str(text).split())[:SCREEN_TEXT_MAX_CHARS] + "'"
+
+        def count(xpath) -> int:
+            return len(self.driver.find_elements(By.XPATH, xpath))
+
+        items = (
+            ("title", lambda: one_line(self.driver.title)),
+            ("url", lambda: self.driver.current_url),
+            ("article", lambda: count("//article[@data-testid='tweet']")),
+            ("tweetText", lambda: count("//div[@data-testid='tweetText']")),
+            ("primaryColumn", lambda: "Y" if count("//div[@data-testid='primaryColumn']") else "N"),
+            ("text", lambda: one_line(self.driver.find_element(By.TAG_NAME, 'body').text)),
+        )
+        parts = []
+        for name, read in items:
+            try:
+                value = read()
+            except Exception:
+                value = "?"
+            parts.append(f"{name}={value}")
+        return " ".join(parts)
+
+    def reset_long_post_counts(self):
+        """
+        긴 글 집계(long_post_*)를 모두 0 으로 되돌립니다. 재시도 한도와 본문 실패 한도도 처음부터 다시 셉니다.
+        객체 하나로 여러 유저·일자를 수집하는 과거 일자 수집기(tweet_scrapper_history)가 유저·일자마다 부릅니다.
+        일일 수집은 실행 전체를 한 번에 세므로 부르지 않습니다. (집계 속성의 뜻은 __init__ 참고. 속성을 더하면 여기에도 더함)
+        """
+        self.long_post_count = 0
+        self.long_post_timeout_count = 0
+        self.long_post_retry_count = 0
+        self.long_post_retry_ok_count = 0
+        self.long_post_failed_count = 0
+        self.long_post_not_opened_count = 0
+
+    def _fail_long_post(self, post_url: str, timestamp: str, note: str = "") -> tuple:
+        """
+        긴 글 1건을 본문 실패로 확정합니다. 건수가 LONG_POST_FAILURE_LIMIT 에 닿는 순간에만 ERROR 로그를 남깁니다.
+        :param str note: '[긴 글 본문 실패]' 로그 끝에 붙일 말
+        :return: (POST_STATUS_LONG_TEXT_FAILED, None)
+        """
+        self.long_post_count += 1
+        self.long_post_failed_count += 1
+        logger.warning(f"[긴 글 본문 실패] {post_url} | {timestamp}{note}")
+        if self.long_post_failed_count == LONG_POST_FAILURE_LIMIT:
+            logger.error(f"[긴 글 본문 실패 한도] 긴 글 본문 실패가 {LONG_POST_FAILURE_LIMIT}건에 이르러 "
+                         "남은 긴 글은 새 탭을 열지 않습니다. X 화면 구조가 바뀌었는지 확인해 주세요.")
+        return POST_STATUS_LONG_TEXT_FAILED, None
+
+    def _read_long_post_text(self, post_url: str, timestamp: str, show_original: bool) -> tuple:
+        """
+        긴 글을 새 탭(상세 화면)으로 열어 전체 본문을 읽습니다.
+        - 본문이 시간 안에 나타나지 않으면(TimeoutException) 화면 상태를 '[긴 글 시간 초과]' WARNING 으로 남기고, 탭을 닫은 뒤
+          새 탭으로 같은 글을 다시 엽니다. 모두 LONG_POST_MAX_TRIES 번까지이고, 실행의 재시도 횟수가 LONG_POST_RETRY_LIMIT 에
+          닿은 뒤에는 한 번만 엽니다.
+        - 끝내 읽지 못하면 '[긴 글 본문 실패]' WARNING 을 남깁니다. 실행의 본문 실패 건수가 LONG_POST_FAILURE_LIMIT 에 닿은
+          뒤에는 새 탭을 열지 않고 바로 본문 실패로 처리합니다.
+        - 시간 초과가 아닌 예외는 재시도하지 않고 그대로 올립니다.
+        - 새 탭은 어떤 경우에도 닫고 원래 창으로 돌아옵니다.
+        :param post_url: 게시글 url
+        :param timestamp: 로그에 남길 작성 시각
+        :param show_original: 원문 읽기 지정 계정의 글인지 (is_show_original_target)
+        :return: (POST_STATUS_OK, 본문), (POST_STATUS_LONG_TEXT_FAILED, None),
+                 상세 화면에 번역 상태가 남았으면 (POST_STATUS_ERROR, None)
+        """
+        if self.long_post_failed_count >= LONG_POST_FAILURE_LIMIT:
+            self.long_post_not_opened_count += 1
+            return self._fail_long_post(post_url, timestamp, note=" | 한도 초과로 열지 않음")
+
+        logger.info(f" -> 긴 글을 발견했습니다. 전체 텍스트를 가져옵니다: {post_url}")
+        max_tries = LONG_POST_MAX_TRIES if self.long_post_retry_count < LONG_POST_RETRY_LIMIT else 1
+        original_window = self.driver.current_window_handle
+        for attempt in range(1, max_tries + 1):
+            if attempt > 1:
+                self.long_post_retry_count += 1
+                if self.long_post_retry_count == LONG_POST_RETRY_LIMIT:
+                    logger.warning(f"[긴 글 재시도 한도] 긴 글 재시도를 {LONG_POST_RETRY_LIMIT}번 써서 "
+                                   "남은 긴 글은 한 번만 시도합니다.")
+            try:
+                self.driver.switch_to.new_window('tab')
+                self.driver.get(post_url)
+                full_text_xpath = "//article[@data-testid='tweet' and @tabindex='-1']//div[@data-testid='tweetText']"
+                full_text_element = self.wait.until(EC.presence_of_element_located((By.XPATH, full_text_xpath)))
+                if show_original:
+                    # 새로 연 상세 화면은 다시 번역 상태이므로, 번역 관련 버튼이 그려지기를 기다렸다가 원문으로 바꾼 뒤 읽는다
+                    detail_article = self.driver.find_element(By.XPATH, DETAIL_ARTICLE_XPATH)
+                    self._wait_for_translation_buttons(detail_article, SHOW_ORIGINAL_DETAIL_SETTLE_SECONDS)
+                    if not self.show_original_text(detail_article, post_url):
+                        # 상세 화면에서 번역 상태가 남았으면 번역문을 저장하지 않는다
+                        return POST_STATUS_ERROR, None
+                    full_text_element = detail_article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
+                    # 긴 글은 새 탭의 본문을 저장하므로 번역 버튼 확인도 이 화면에서 한다 (타임라인에서는 하지 않음)
+                    self._warn_if_no_translation_button(detail_article, full_text_element, post_url)
+                post_text = full_text_element.text
+                time.sleep(2)
+            except TimeoutException:
+                self.long_post_timeout_count += 1
+                # 화면 상태는 탭을 닫기 전에 읽는다
+                logger.warning(f"[긴 글 시간 초과] 시도 {attempt}/{max_tries} {post_url} | {timestamp} | "
+                               f"{self.describe_screen()}")
+                continue
+            finally:
+                self.driver.close()
+                self.driver.switch_to.window(original_window)
+
+            self.long_post_count += 1
+            if attempt > 1:
+                self.long_post_retry_ok_count += 1
+                logger.info(f"[긴 글 재시도 성공] {post_url}")
+            return POST_STATUS_OK, post_text
+
+        return self._fail_long_post(post_url, timestamp)
+
     def extract_post_data(self, article, processed_post_urls: set = None) -> tuple:
         """
         게시글(article) 1건을 읽어 (상태, post_data) 를 반환합니다.
         - 게시글 url 이 processed_post_urls 에 있으면 POST_STATUS_DUPLICATE 를 반환합니다.
           processed_post_urls 가 None 이면 중복 검사를 하지 않습니다.
           이 메서드는 processed_post_urls 를 수정하지 않습니다. (url 추가는 호출하는 쪽에서 함)
+          예외: 긴 글의 본문을 끝내 읽지 못했으면(POST_STATUS_LONG_TEXT_FAILED) 그 url 을 넣습니다. 다음 스크롤에서 같은 글을
+          다시 만나도 새 탭을 열지 않고 POST_STATUS_DUPLICATE 가 됩니다.
         - 작성 시각이 self.start_date ~ self.end_date (양 끝 포함) 밖이면 POST_STATUS_OUT_OF_RANGE 를 반환합니다.
         - 게시글 url 의 작성 계정이 SHOW_ORIGINAL_USERNAMES 에 있으면(is_show_original_target), 구간 판정 뒤 본문을 읽기
           전에 show_original_text 로 "Show original" 버튼을 눌러 원문 표시로 바꿉니다. 긴 글 판정도 그 뒤에 합니다.
@@ -773,11 +934,12 @@ class TweetScraper:
           눌러도 번역 상태가 남으면 '[원문 보기 실패]' ERROR 로그를 남기고 POST_STATUS_ERROR 를 반환합니다. (번역문 저장 방지)
           저장할 본문을 읽은 화면(짧은 글은 타임라인, 긴 글은 새 탭의 상세 화면)에 번역 버튼이 하나도 없으면
           '[번역 버튼 없음]' WARNING 로그를 글마다 한 번 남기고 그대로 저장합니다. (_warn_if_no_translation_button)
-          긴 글의 상세 화면 본문 대기가 타임아웃이면('ft timeout' 저장) 읽은 화면이 없으므로 이 경고를 남기지 않습니다.
+          긴 글의 상세 화면 본문 대기가 타임아웃이면(저장하지 않음) 읽은 화면이 없으므로 이 경고를 남기지 않습니다.
           그 밖의 계정의 글은 버튼을 찾거나 누르지 않습니다.
         - 구간 안이지만 본문(tweetText)이 없으면(이미지·동영상만 있는 글, X Article 등) WARNING 로그를 남기고 POST_STATUS_NO_TEXT 를 반환합니다. (건너뜀, 오류 아님)
-        - 긴 글(Show more / 더 보기)은 새 탭에서 전체 본문을 읽습니다. 타임아웃이면 본문을 'ft timeout' 으로 저장합니다.
-          새 탭은 어떤 경우에도 닫고 원래 창으로 돌아옵니다.
+        - 긴 글(Show more / 더 보기)은 새 탭에서 전체 본문을 읽습니다. 타임아웃이면 새 탭으로 한 번 더 엽니다.
+          끝내 읽지 못하면 POST_STATUS_LONG_TEXT_FAILED 를 반환합니다. (실패 문구도 타임라인의 앞부분 본문도 저장하지 않음)
+          새 탭은 어떤 경우에도 닫고 원래 창으로 돌아옵니다. (_read_long_post_text)
         - 화면 요소를 찾지 못하면(NoSuchElementException, StaleElementReferenceException)
           WARNING 로그를 남기고 POST_STATUS_ERROR 를 반환합니다.
         :param article: 게시글 article 요소
@@ -835,40 +997,12 @@ class TweetScraper:
                 self._warn_if_no_translation_button(article, text_element, post_url)
 
             if is_long_post:
-                logger.info(f" -> 긴 글을 발견했습니다. 전체 텍스트를 가져옵니다: {post_url}")
-                original_window = self.driver.current_window_handle
-                show_original_failed = False
-                try:
-                    self.driver.switch_to.new_window('tab')
-                    self.driver.get(post_url)
-                    full_text_xpath = "//article[@data-testid='tweet' and @tabindex='-1']//div[@data-testid='tweetText']"
-                    full_text_element = self.wait.until(EC.presence_of_element_located((By.XPATH, full_text_xpath)))
-                    if show_original:
-                        # 새로 연 상세 화면은 다시 번역 상태이므로, 번역 관련 버튼이 그려지기를 기다렸다가 원문으로 바꾼 뒤 읽는다
-                        detail_article = self.driver.find_element(By.XPATH, DETAIL_ARTICLE_XPATH)
-                        self._wait_for_translation_buttons(detail_article, SHOW_ORIGINAL_DETAIL_SETTLE_SECONDS)
-                        if self.show_original_text(detail_article, post_url):
-                            full_text_element = detail_article.find_element(By.XPATH, ".//div[@data-testid='tweetText']")
-                            # 긴 글은 새 탭의 본문을 저장하므로 번역 버튼 확인도 이 화면에서 한다 (타임라인에서는 하지 않음)
-                            self._warn_if_no_translation_button(detail_article, full_text_element, post_url)
-                        else:
-                            show_original_failed = True
-                    if not show_original_failed:
-                        post_text = full_text_element.text
-                        time.sleep(2)
-                except TimeoutException:
-                    # msg = traceback.format_exc()
-                    msg = 'chk traceback....'
-                    logger.warning(f'full_text_element is timeout!! ==>\n{msg}')
-                    logger.warning(f"plz checkup post: {post_url} | {timestamp}")
-                    post_text = 'ft timeout'
-                finally:
-                    self.driver.close()
-                    self.driver.switch_to.window(original_window)
-
-                # 상세 화면에서 번역 상태가 남았으면 번역문을 저장하지 않는다 (새 탭을 닫은 뒤 반환)
-                if show_original_failed:
-                    return POST_STATUS_ERROR, None
+                long_status, post_text = self._read_long_post_text(post_url, timestamp, show_original)
+                if long_status == POST_STATUS_LONG_TEXT_FAILED and processed_post_urls is not None:
+                    # 타임라인은 스크롤마다 같은 글을 다시 보여 주므로, 끝내 읽지 못한 글을 다시 열지 않게 처리한 글로 기록한다
+                    processed_post_urls.add(post_url)
+                if long_status != POST_STATUS_OK:
+                    return long_status, None
 
             # 수집한 정보를 딕셔너리로 묶어 반환
             post_data = {
@@ -888,10 +1022,43 @@ class TweetScraper:
                 logger.warning(f"plz checkup post: {post_url} | {timestamp}")
             return POST_STATUS_ERROR, None
 
+    def _open_profile_page(self, target_username: str):
+        """
+        프로필 주소를 열고 화면(primaryColumn)이 나타날 때까지 기다립니다.
+        - 화면이 시간 안에 나타나지 않으면(TimeoutException) 화면 상태를 '[프로필 시간 초과]' WARNING 으로 남기고 같은 창에서
+          같은 주소를 다시 엽니다. 모두 PROFILE_MAX_TRIES 번까지이고, 실행의 재시도 횟수가 PROFILE_RETRY_LIMIT 에 닿은 뒤에는
+          한 번만 엽니다.
+        - 마지막 시도도 시간 초과이면 TimeoutException 을 그대로 올립니다. (호출하는 쪽이 그 계정의 실패로 셈)
+        - 주소를 여는 호출(driver.get)의 예외와 시간 초과가 아닌 예외는 재시도하지 않고 그대로 올립니다.
+        """
+        profile_url = f"https://x.com/{target_username}"
+        max_tries = PROFILE_MAX_TRIES if self.profile_retry_count < PROFILE_RETRY_LIMIT else 1
+        for attempt in range(1, max_tries + 1):
+            if attempt > 1:
+                self.profile_retry_count += 1
+                if self.profile_retry_count == PROFILE_RETRY_LIMIT:
+                    logger.warning(f"[프로필 재시도 한도] 프로필 재시도를 {PROFILE_RETRY_LIMIT}번 써서 "
+                                   "남은 계정은 한 번만 엽니다.")
+            self.driver.get(profile_url)
+            try:
+                self.wait.until(EC.presence_of_element_located((By.XPATH, "//div[@data-testid='primaryColumn']")))
+            except TimeoutException:
+                self.profile_timeout_count += 1
+                logger.warning(f"[프로필 시간 초과] 시도 {attempt}/{max_tries} {target_username} | {self.describe_screen()}")
+                if attempt == max_tries:
+                    raise
+                continue
+
+            if attempt > 1:
+                self.profile_retry_ok_count += 1
+                logger.info(f"[프로필 재시도 성공] {target_username}")
+            return
+
     def scrape_user_post(self, target_username: str) -> int:
         """
         특정 사용자의 프로필 페이지로 이동하여 게시글을 수집하고 파일로 저장합니다.
         시작할 때 그 사용자의 예전 수집 파일을 지우므로, 글이 0건이거나 도중에 예외가 나면 파일이 남지 않습니다.
+        프로필 화면이 시간 안에 나타나지 않으면 한 번 더 열고, 그래도 나타나지 않으면 TimeoutException 을 올립니다. (_open_profile_page)
         :return: 수집한 게시글 수 (0 이상)
         """
         remove_stale_posts_file(self._get_data_dir(), target_username)
@@ -899,10 +1066,7 @@ class TweetScraper:
         # --- 프로필 페이지로 이동 ---
         logger.info("-" * 40)
         logger.info(f"[{target_username}] 님의 프로필 페이지를 엽니다...")
-        profile_url = f"https://x.com/{target_username}"
-        self.driver.get(profile_url)
-
-        self.wait.until(EC.presence_of_element_located((By.XPATH, "//div[@data-testid='primaryColumn']")))
+        self._open_profile_page(target_username)
         logger.info(f"[{target_username}] 님의 프로필 페이지 로딩 완료!")
 
         # --- 프로필 정보 추출 및 출력 ---
@@ -936,6 +1100,7 @@ class TweetScraper:
             skip_article_cnt = 0
             for article in articles:
                 # 게시글 1건 읽기 (중복·구간 밖·요소 오류는 extract_post_data 가 판정하고 로그를 남김)
+                # 긴 글 본문 실패(POST_STATUS_LONG_TEXT_FAILED)도 목록에 넣지 않으며, url 은 extract_post_data 가 처리한 url 로 기록함
                 status, post_data = self.extract_post_data(article, processed_post_urls)
                 if status == POST_STATUS_OUT_OF_RANGE:
                     skip_article_cnt += 1
@@ -1057,6 +1222,7 @@ class TweetScraper:
     def _log_scrape_summary(self, target_usernames: list, succeeded_users: list, failed_users: list, total_posts: int):
         """
         사용자 목록 수집 결과(성공/실패 사용자 수, 실패한 사용자, 게시글 합계)를 한 줄로 로그에 남깁니다.
+        이어서 긴 글 집계를 '긴 글 결과:' 줄로 남깁니다. 본문 실패가 있으면 WARNING 이며, 계정의 성공·실패 집계와는 무관합니다.
         """
         not_attempted = len(target_usernames) - len(succeeded_users) - len(failed_users)
         msg = (f"수집 결과: 대상 {len(target_usernames)}명, 성공 {len(succeeded_users)}명, "
@@ -1069,6 +1235,15 @@ class TweetScraper:
             logger.warning(msg)
         else:
             logger.info(msg)
+
+        long_post_msg = (f"긴 글 결과: 긴 글 {self.long_post_count}건, 시간 초과 {self.long_post_timeout_count}번, "
+                         f"재시도로 읽음 {self.long_post_retry_ok_count}건, 본문 실패 {self.long_post_failed_count}건")
+        if self.long_post_not_opened_count > 0:
+            long_post_msg += f"(한도로 열지 않음 {self.long_post_not_opened_count}건 포함)"
+        if self.long_post_failed_count > 0:
+            logger.warning(long_post_msg)
+        else:
+            logger.info(long_post_msg)
 
     def _abort_scraping(self, tag: str, reason: str, kind: str = ABORT_UNEXPECTED):
         """

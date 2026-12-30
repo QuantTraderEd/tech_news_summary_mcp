@@ -77,10 +77,12 @@ class TweetScrapOnePost:
 
     def scrap_one_post(self, post_url: str):
         """
-        특정 URL 게시글을 수집하고 파일로 저장합니다.
+        특정 URL 게시글을 수집합니다.
+        본문이 시간 안에 나타나지 않으면(TimeoutException) '[본문 시간 초과]' WARNING 을 남기고 None 을 반환합니다. (재시도하지 않음)
+        새 탭은 어떤 경우에도 닫고 원래 창으로 돌아옵니다.
+        :return: 게시글 dict (url, id, created_at, text). 본문을 읽지 못했으면 None
         """
         post_id = post_url.split('/')[-1]
-        timestamp = "to-do"
         original_window = self.driver.current_window_handle
         try:
             self.driver.switch_to.new_window('tab')
@@ -97,11 +99,8 @@ class TweetScrapOnePost:
             time.sleep(2)
 
         except TimeoutException:
-            # msg = traceback.format_exc()
-            msg = 'chk traceback....'
-            logger.warning(f'full_text_element is timeout!! ==>\n{msg}')
-            logger.warning(f"plz checkup post: {post_url} | {timestamp}")
-            post_text = 'ft timeout'
+            logger.warning(f"[본문 시간 초과] 저장하지 않습니다: {post_url}")
+            return None
         finally:
             self.driver.close()
             self.driver.switch_to.window(original_window)
@@ -135,6 +134,9 @@ def main():
     post_data_list = list()
     for post_url in post_url_list:
         post_data = tweet_scraper.scrap_one_post(post_url)
+        if post_data is None:
+            # 본문을 읽지 못한 글은 결과 파일에 넣지 않는다
+            continue
         logger.info(post_data)
         post_data_list.append(post_data)
 
