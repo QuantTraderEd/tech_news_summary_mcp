@@ -434,17 +434,28 @@ def remove_duplicate_posts(posts_list: list) -> list:
             unique_posts.append(item)
     return unique_posts
 
+def _has_readable_text(post: dict) -> bool:
+    """게시물의 본문이 정상인지: 비어 있지 않은 문자열이고 긴 글 실패 표지('ft timeout')가 아님"""
+    text = post.get('text')
+    return isinstance(text, str) and bool(text.strip()) and not tweet_scrapper_post.is_long_text_failed_text(text)
+
 def build_reuse_posts(today_posts_agg: list, prev_posts_agg: list) -> dict:
     """
     당일·전일 누적 게시물로 이미 요약한 게시물의 재사용 맵(url -> 게시물)을 만듭니다.
     같은 url 이 양쪽에 있으면 당일 것이, 한 목록 안에 여러 번 있으면 앞쪽 것이 우선입니다.
+    다만 본문이 긴 글 실패 표지인 게시물은 같은 url 의 정상 게시물보다 뒤로 갑니다. (process_posts 가 정상 게시물을 찾을 수 있게)
     url 이 없는 항목은 넣지 않습니다.
     """
     reuse_posts = {}
     for posts_agg in (today_posts_agg, prev_posts_agg):
         for post in posts_agg:
             post_url = post.get('url')
-            if post_url and post_url not in reuse_posts:
+            if not post_url:
+                continue
+            if post_url not in reuse_posts:
+                reuse_posts[post_url] = post
+            elif (tweet_scrapper_post.is_long_text_failed_text(reuse_posts[post_url].get('text'))
+                  and _has_readable_text(post)):
                 reuse_posts[post_url] = post
     return reuse_posts
 
@@ -777,6 +788,10 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
         250자 이상이면 title / summary 는 위 규칙대로 재사용하거나 생성한다.
       - 처리한 게시물은 reuse_posts 에 반영해, 같은 실행에서 같은 url 이 다시 나오면 재사용되게 한다.
 
+    본문이 긴 글 실패 표지('ft timeout')인 게시물은 같은 url 의 정상 게시물을 대신하지 못합니다. (수집기는 이제 이 값을 만들지
+    않지만 예전 수집 파일에 남아 있다) reuse_posts 의 같은 url 게시물이 정상이면 표지 게시물을 버리고 그 게시물을 그대로 넣으며
+    (Gemini API 호출 없음), 없거나 그것도 읽지 못한 게시물이면 표지 게시물을 다른 글처럼 처리한다. (15자 미만이라 그대로 들어간다)
+
     첨부 사진의 글(image_texts)은 reuse_posts 의 같은 url 게시물에서 이어받기만 하고, 사진을 내려받거나 읽지 않습니다. (읽는 것은 main)
       - 사진의 글은 본문에 달려 있지 않으므로 원문이 다르거나 비어 있어도 이어받는다. 지금 image_urls 에 있는 사진의 것만 복사한다.
       - 사진 읽기를 꺼도(TWEET_IMAGE_TEXT=off) 이어받는다. 이미 읽은 값이 누적 파일에서 사라지지 않게 하려는 것이다.
@@ -791,7 +806,8 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
                           (gemini_calls: Gemini API 호출 횟수. quality_gate 의 재요청은 세지 않는다,
                            reused_posts: 필요한 필드를 모두 재사용한 게시물 수,
                            partially_reused_posts: 일부 필드만 재사용하고 나머지는 다시 요약한 게시물 수,
-                           korean_posts: 한국어 원문이라 번역을 생략한 게시물 수)
+                           korean_posts: 한국어 원문이라 번역을 생략한 게시물 수,
+                           kept_stored_posts: 본문이 긴 글 실패 표지라 저장된 정상 게시물을 대신 넣은 수)
     :param client: 선택적 Gemini 클라이언트 주입 객체. None 이면 실제 Gemini 호출 시점에 get_gemini_client() 로 지연 초기화합니다.
     :param dict extra_instructions: 필드 이름 -> 그 필드의 프롬프트 맨 끝(원문 뒤의 언어 지시 다음 줄)에 덧붙일 지시. 과거 트윗 요약
                                     보완 배치(summarize·resummarize)만 쓴다. None 이면(일일 배치) 프롬프트는 그대로다
@@ -831,7 +847,17 @@ def process_posts(input_filename: str, summarized_posts: list, reuse_posts: dict
             tweet_image_text.carry_over_image_texts(post, reuse_posts.get(post.get('url')))
             summarized_posts.append(post)
             continue
-        
+
+        # 본문을 읽지 못한 글(실패 표지)은 저장된 정상 글을 대신하지 못한다. 저장된 글이 정상이면 그 글을 그대로 결과에 넣는다.
+        if tweet_scrapper_post.is_long_text_failed_text(original_text):
+            stored_post = reuse_posts.get(post.get('url')) if post.get('url') else None
+            if stored_post is not None and _has_readable_text(stored_post):
+                logger.info(f"  - 본문을 읽지 못한 글이라 저장된 정상 글을 유지합니다: {post['url']}")
+                # main 이 결과의 글에 사진의 글과 [중복] 태그를 붙이므로, 맵과 결과가 같은 객체를 쓰지 않게 사본을 넣는다.
+                summarized_posts.append(dict(stored_post))
+                stats['kept_stored_posts'] += 1
+                continue
+
         text_len = len(original_text)
 
         # 원문이 한국어이면 번역을 요청하지 않는다. (15자 미만은 어차피 처리하지 않으므로 판별하지 않는다)
@@ -1110,7 +1136,7 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
                 logger.info(f"summarized_prev_posts_agg cnt => {len(prev_agg_snapshot.posts)} "
                             f"(generation {prev_agg_snapshot.generation})")
 
-        # 이미 요약한 게시물 재사용 맵 (url -> 게시물, 같은 url 이면 당일 것이 우선)
+        # 이미 요약한 게시물 재사용 맵 (url -> 게시물, 같은 url 이면 당일 것이 우선. 본문이 실패 표지인 것은 정상 글보다 뒤)
         # 저장이 충돌해 당일 누적을 다시 읽어도 이 맵은 다시 만들지 않는다.
         reuse_posts = build_reuse_posts(agg_snapshot.posts, prev_agg_snapshot.posts)
         logger.info(f"reuse_posts cnt => {len(reuse_posts)}")
@@ -1138,6 +1164,8 @@ def main(base_ymd: str, gcs_mode: bool = True, tweet_usernames: list = None, cli
         logger.info(f"Tweet 요약 집계 - 재사용 게시물: {summary_stats['reused_posts']}건")
         logger.info(f"Tweet 요약 집계 - 일부 필드만 재사용: {summary_stats['partially_reused_posts']}건")
         logger.info(f"Tweet 요약 집계 - 한국어 원문(번역 생략): {summary_stats['korean_posts']}건")
+        if summary_stats['kept_stored_posts'] > 0:
+            logger.info(f"Tweet 요약 집계 - 저장된 글 유지: {summary_stats['kept_stored_posts']}건")
         if quality_gate is not None:
             quality_gate.log_summary()
 

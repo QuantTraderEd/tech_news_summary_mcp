@@ -2351,6 +2351,216 @@ def test_build_reuse_posts_priority_and_missing_urls():
     assert tweet_summarizer.build_reuse_posts([], []) == {}
 
 
+# --- 본문을 읽지 못한 글(예전 수집기의 실패 표지 'ft timeout')과 저장된 정상 글 (I3-5) ---
+
+FAILED_TEXT = "ft timeout"
+KEPT_STAT = 'kept_stored_posts'
+KEPT_SUMMARY_LOG = "Tweet 요약 집계 - 저장된 글 유지"
+
+
+def _failed_post(tag, text=FAILED_TEXT):
+    """예전 수집기가 본문을 읽지 못하고 저장한 글"""
+    return _make_post(tag, text, image_urls=[IMG_A])
+
+
+def _stored_post(tag, title="저장된 제목"):
+    """누적 파일의 정상 글. 요약기가 만드는 것과 키 순서가 다르고, 사진의 글과 요약기가 모르는 키도 들어 있다."""
+    text = _long_text(tag)
+    return {"summary": "* 저장된 요약", "id": tag, "text": text, "url": f"https://x.com/u/status/{tag}",
+            "image_urls": [IMG_A], "created_at": "2025-06-27T23:00:00.000Z", "title": title,
+            "translated_text": "저장된 번역", "likes": 3,
+            "image_texts": [{"url": IMG_A, "description": "사진 설명", "text": "사진 글"}]}
+
+
+def _kept_log(post):
+    return f"  - 본문을 읽지 못한 글이라 저장된 정상 글을 유지합니다: {post['url']}"
+
+
+def _same_json(actual, expected):
+    """값과 키 순서가 모두 같은지"""
+    return json.dumps(actual, ensure_ascii=False) == json.dumps(expected, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("today, prev", [
+    (lambda: [_make_post('x', "tiny"), _stored_post('1a')], lambda: []),
+    (lambda: [_make_post('x', "tiny")], lambda: [_stored_post('1a')]),
+    (lambda: [_make_post('x', "tiny"), _failed_post('1a')], lambda: [_stored_post('1a')]),
+    (lambda: [_make_post('x', "tiny"), _stored_post('1a')], lambda: [_failed_post('1a')]),
+    (lambda: [_make_post('x', "tiny"), _stored_post('1a')], lambda: [_stored_post('1a', title="전일 제목")]),
+], ids=["today", "prev", "today_failed_prev_ok", "today_ok_prev_failed", "both_ok"])
+def test_failed_text_post_does_not_replace_stored_post(resume_env, caplog, today, prev):
+    """본문을 읽지 못한 글이 들어와도 누적 파일의 그 url 은 저장된 정상 글(번역·제목·요약·사진의 글) 그대로다. Gemini 는 부르지 않는다."""
+    env = resume_env
+    env.gcs.put(BASE_YMD, AGG_FILE, today())
+    env.gcs.put(PREV_YMD, AGG_FILE, prev())
+    env.write_user('u1', [_failed_post('1a')])
+    caplog.set_level("INFO")
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert env.gemini.calls == []
+    assert _same_json(env.gcs.get(BASE_YMD, AGG_FILE), [_stored_post('1a'), _make_post('x', "tiny")])
+    # 메일용 파일에는 다른 글과 같은 규칙으로 [중복] 태그가 붙는다 (전일 누적에 url 이 있을 때만)
+    title = "[중복] 저장된 제목" if prev() else "저장된 제목"
+    assert _same_json(env.local_json('summarized_posts.json'), [_stored_post('1a', title=title)])
+    records = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert records.count(("INFO", _kept_log(_failed_post('1a')))) == 1
+    assert [record for record in records if KEPT_SUMMARY_LOG in record[1]] == [("INFO", f"{KEPT_SUMMARY_LOG}: 1건")]
+
+
+@pytest.mark.parametrize("text", ["ft timeout", "FT Timeout", "  ft timeout\n"])
+def test_process_posts_failed_text_keeps_stored_post_as_is(pp_env, caplog, text):
+    """대소문자와 앞뒤 공백이 달라도 실패 표지로 본다. 결과는 키 순서까지 저장된 글과 같고 재사용 맵도 그대로다."""
+    gemini, run = pp_env
+    stored = _stored_post('1a')
+    reuse = {stored['url']: stored}
+    caplog.set_level("INFO")
+
+    out, stats = run([_failed_post('1a', text)], reuse)
+
+    assert gemini.calls == []
+    assert _same_json(out, [_stored_post('1a')])
+    assert reuse[stored['url']] is stored and _same_json(stored, _stored_post('1a'))
+    assert stats == Counter({KEPT_STAT: 1})
+    assert _kept_log(stored) in [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize("stored", [
+    None,
+    _make_post('1a', "ft timeout", translated_text="번역"),
+    _make_post('1a', " FT Timeout "),
+    _make_post('1a', "", title="제목"),
+    _make_post('1a', "  \n", title="제목"),
+    _make_post('1a', None, title="제목"),
+    {"url": "https://x.com/u/status/1a", "title": "제목"},
+], ids=["none", "failed", "failed_variant", "empty", "blank", "null", "no_text_key"])
+def test_process_posts_failed_text_without_readable_stored_post_is_unchanged(pp_env, caplog, stored):
+    """저장된 글이 없거나 저장된 글의 본문도 쓸 수 없으면 본문을 읽지 못한 글이 그대로 결과에 들어간다."""
+    gemini, run = pp_env
+    reuse = {stored['url']: stored} if stored else {}
+    caplog.set_level("INFO")
+
+    out, stats = run([_failed_post('1a')], reuse)
+
+    assert gemini.calls == []
+    assert _same_json(out, [_failed_post('1a')])
+    assert reuse == {_failed_post('1a')['url']: _failed_post('1a')}
+    assert KEPT_STAT not in stats
+    messages = [r.getMessage() for r in caplog.records]
+    assert "  - 내용 길이(10) < 15. 처리를 건너뜁니다." in messages
+    assert not any("저장된 정상 글을 유지합니다" in message for message in messages)
+
+
+def test_process_posts_failed_text_without_url_is_unchanged(pp_env):
+    """url 이 없는 글은 저장된 글을 찾지 않는다. (맵에 잘못된 키가 있어도 끌려오지 않는다)"""
+    gemini, run = pp_env
+    posts = [{"id": "n1", "text": FAILED_TEXT}, {"id": "n2", "url": "", "text": FAILED_TEXT}]
+
+    out, stats = run(posts, {None: _stored_post('x'), "": _stored_post('y')})
+
+    assert gemini.calls == []
+    assert out == posts and KEPT_STAT not in stats
+
+
+@pytest.mark.parametrize("text, kinds", [
+    ("The request hit an ft timeout yesterday", ['translated_text']),
+    ("ft timeout " * 30, ['translated_text', 'title', 'summary']),
+    ("ft timeout.", []),
+], ids=["mid", "long", "tiny"])
+def test_process_posts_text_containing_failed_text_is_processed_as_usual(pp_env, text, kinds):
+    """실패 표지가 본문의 일부일 뿐인 글은 저장된 글이 있어도 전과 같이 처리한다."""
+    gemini, run = pp_env
+    post = _make_post('1a', text)
+
+    out, stats = run([post], {post['url']: _stored_post('1a')})
+
+    assert gemini.calls == [(kind, text) for kind in kinds]
+    assert out == [dict(post, **{kind: _gen(kind, text) for kind in kinds})]
+    assert KEPT_STAT not in stats
+
+
+def test_failed_text_post_repeated_in_one_run_keeps_stored_post_each_time(resume_env, caplog):
+    """같은 url 의 읽지 못한 글이 한 실행에 두 번 나오면 두 번 모두 저장된 글을 쓴다. [중복] 태그는 한 번씩만 붙는다."""
+    env = resume_env
+    env.gcs.put(PREV_YMD, AGG_FILE, [_stored_post('1a')])
+    env.write_user('u1', [_failed_post('1a')])
+    env.write_user('u2', [_failed_post('1a')])
+    caplog.set_level("INFO")
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1', 'u2'])
+
+    assert env.gemini.calls == []
+    assert _same_json(env.gcs.get(BASE_YMD, AGG_FILE), [_stored_post('1a')])
+    assert _same_json(env.local_json('summarized_posts.json'), [_stored_post('1a', title="[중복] 저장된 제목")] * 2)
+    assert f"{KEPT_SUMMARY_LOG}: 2건" in [r.getMessage() for r in caplog.records]
+
+
+def test_process_posts_failed_text_after_normal_post_in_same_run(pp_env):
+    """같은 실행에서 먼저 처리한 정상 글도 뒤에 나온 읽지 못한 글이 대신하지 못하고, 그 뒤의 정상 글은 재사용된다."""
+    gemini, run = pp_env
+    normal = _make_post('1a', _long_text('1a'), image_urls=[])
+
+    out, stats = run([normal, _failed_post('1a'), dict(normal)], {})
+
+    assert len(gemini.calls) == 3   # 첫 글에서만 호출
+    assert _same_json(out, [_expected_long(normal)] * 3)
+    assert stats[KEPT_STAT] == 1 and stats['reused_posts'] == 1
+
+
+def test_no_failed_text_post_leaves_result_and_logs_unchanged(resume_env, caplog):
+    """본문을 읽지 못한 글이 없으면(누적 파일에만 있어도) 집계 줄과 안내 로그가 늘지 않는다."""
+    env = resume_env
+    env.gcs.put(BASE_YMD, AGG_FILE, [_failed_post('1a'), _summarized_long('1b')])
+    posts = [_make_post('1a', _long_text('1a'), image_urls=[]), _make_post('1b', _long_text('1b')), _make_post('1c', "tiny")]
+    env.write_user('u1', posts)
+    caplog.set_level("INFO")
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert [kind for kind, _ in env.gemini.calls] == ['translated_text', 'title', 'summary']   # 1a 만 새로 요약
+    assert env.gcs.get(BASE_YMD, AGG_FILE) == [_expected_long(posts[0]), _expected_long(posts[1]), posts[2]]
+    messages = [r.getMessage() for r in caplog.records]
+    assert len([message for message in messages if "Tweet 요약 집계" in message]) == 5
+    assert not any("저장된 정상 글을 유지합니다" in message or KEPT_SUMMARY_LOG in message for message in messages)
+
+
+def test_build_reuse_posts_puts_failed_text_behind_readable_post():
+    """읽지 못한 글은 같은 url 의 정상 글보다 뒤로 간다. 둘 다 정상이거나 정상 글이 없으면 당일·앞쪽 우선 그대로다."""
+    def post(url, text, v):
+        return {"url": url, "text": text, "v": v}
+
+    today = [post("failed-ok", FAILED_TEXT, "today"), post("ok-failed", "본문", "today"), post("ok-ok", "본문", "today"),
+             post("failed-failed", FAILED_TEXT, "today"), post("failed-empty", FAILED_TEXT, "today"),
+             post("empty-ok", "", "today"), post("same-list", " FT Timeout ", "today-1"), post("same-list", "본문", "today-2"),
+             post("same-list", "본문", "today-3"), post("failed-only", FAILED_TEXT, "today")]
+    prev = [post("failed-ok", "본문", "prev"), post("failed-ok", "본문", "prev-2"), post("ok-failed", FAILED_TEXT, "prev"),
+            post("ok-ok", "다른 본문", "prev"), post("failed-failed", FAILED_TEXT, "prev"), post("failed-empty", "", "prev"),
+            post("empty-ok", "본문", "prev"), post("same-list", "본문", "prev")]
+
+    reuse = tweet_summarizer.build_reuse_posts(today, prev)
+
+    assert {url: kept["v"] for url, kept in reuse.items()} == {
+        "failed-ok": "prev", "ok-failed": "today", "ok-ok": "today", "failed-failed": "today", "failed-empty": "today",
+        "empty-ok": "today", "same-list": "today-2", "failed-only": "today"}
+
+
+def test_post_read_again_reuses_prev_summary_behind_failed_today_post(resume_env):
+    """당일 누적에 읽지 못한 글이 남아 있어도, 다시 읽은 글의 원문이 전일의 정상 글과 같으면 그 요약을 재사용한다."""
+    env = resume_env
+    stored = _stored_post('1a')
+    env.gcs.put(BASE_YMD, AGG_FILE, [_failed_post('1a')])
+    env.gcs.put(PREV_YMD, AGG_FILE, [stored])
+    env.write_user('u1', [_make_post('1a', stored['text'], image_urls=[IMG_A])])
+
+    tweet_summarizer.main(BASE_YMD, gcs_mode=True, tweet_usernames=['u1'])
+
+    assert env.gemini.calls == []
+    saved = env.gcs.get(BASE_YMD, AGG_FILE)
+    assert len(saved) == 1
+    assert {key: saved[0][key] for key in ('text', 'translated_text', 'title', 'summary', 'image_texts')} == {
+        key: stored[key] for key in ('text', 'translated_text', 'title', 'summary', 'image_texts')}
+
+
 @pytest.mark.parametrize("candidate, field, expected", [
     (None, 'title', None),
     ({}, 'title', None),
