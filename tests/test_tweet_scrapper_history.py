@@ -463,7 +463,8 @@ def article_url(article):
 
 class ExtractFake:
     """TweetScraper.extract_post_data 대용. 호출한 url 을 calls 에 남긴다.
-    outcomes: url -> 그 url 을 읽을 때마다 쓸 종류 목록(ok/oor/err). 다 쓰면 요소의 kind 를 쓴다."""
+    outcomes: url -> 그 url 을 읽을 때마다 쓸 종류 목록(ok/oor/err/longfail). 다 쓰면 요소의 kind 를 쓴다.
+    longfail(긴 글 본문 실패)은 실제 extract_post_data 처럼 url 을 처리 집합에 넣어, 다시 읽으면 duplicate 가 된다."""
 
     def __init__(self, outcomes=None):
         self.outcomes = {url: list(kinds) for url, kinds in (outcomes or {}).items()}
@@ -482,6 +483,9 @@ class ExtractFake:
             return tsp.POST_STATUS_OUT_OF_RANGE, None
         if kind == "notext":
             return tsp.POST_STATUS_NO_TEXT, None
+        if kind == "longfail":
+            processed.add(url)
+            return tsp.POST_STATUS_LONG_TEXT_FAILED, None
         return tsp.POST_STATUS_OK, dict(article["post"])
 
 
@@ -909,6 +913,46 @@ def test_scroll_retry_success_removes_the_read_error():
     assert ids(result) == ["1"] and result.read_errors == 1     # 읽지 못한 요소 1개만 남는다
 
 
+# --- 긴 글 본문 실패 (다시 읽지 않는 읽기 오류) ---
+
+
+def test_scroll_long_text_failed_url_is_a_read_error_and_not_read_again():
+    """끝내 읽지 못한 긴 글은 다음 화면에 다시 보여도 다시 읽지 않고, 읽기 오류로 한 번만 센다. 새 게시글로는 센다."""
+    pages = [[make_article(1, "longfail")], [make_article(1, "longfail")], [make_article(1, "longfail"), make_article(2)],
+             [make_article(1, "longfail")], []]
+    result, scroll_count, extract = run_scroll(pages)
+    assert ids(result) == ["2"]
+    assert extract.calls == [url_of(1), url_of(2)]
+    assert result.read_errors == 1 and result.long_text_failed == 1
+    assert scroll_count == 4 and result.reached_limit is False
+
+
+def test_scroll_error_url_that_becomes_long_text_failed_is_one_read_error():
+    """읽기 오류였다가 다시 읽어 긴 글 본문 실패가 된 url 은 두 번 세지 않고, 그 뒤로는 다시 읽지 않는다."""
+    pages = [[make_article(1)], [make_article(1)], [make_article(2)], [make_article(1)], []]
+    result, _, extract = run_scroll(pages, outcomes={url_of(1): ["err", "longfail"]})
+    assert ids(result) == ["2"]
+    assert extract.calls == [url_of(1), url_of(1), url_of(2)]
+    assert result.read_errors == 1 and result.long_text_failed == 1
+
+
+def test_scroll_read_errors_adds_up_all_kinds():
+    """읽기 오류 = 읽지 못한 요소 + 끝까지 ERROR 인 url + 긴 글 본문 실패 url"""
+    pages = [[unreadable_article(), make_article(1, "err"), make_article(2, "longfail"), make_article(3, "longfail"),
+              make_article(4)], [], []]
+    result, _, _ = run_scroll(pages)
+    assert ids(result) == ["4"]
+    assert result.read_errors == 4 and result.long_text_failed == 2
+
+
+def test_scroll_without_long_text_failure_has_zero_long_text_failed():
+    pages = [[unreadable_article(), make_article(1, "err"), make_article(2, "oor"), make_article(3, "notext"),
+              make_article(4), make_article(5, user="someone_else")], [], []]
+    result, _, _ = run_scroll(pages)
+    assert result.read_errors == 2 and result.long_text_failed == 0
+    assert hist.ScrollResult().long_text_failed == 0
+
+
 # --- 한도 ---
 
 
@@ -1102,6 +1146,149 @@ def test_collect_day_zero_posts_after_successful_retry_of_out_of_range_is_empty(
     scraper = make_scraper([[make_article(1)], [make_article(1)], [], []], outcomes={url_of(1): ["err", "oor"]})
     result = make_collector(scraper).collect_day("u", "20261201")
     assert result.status == hist.STATUS_EMPTY and result.read_errors == 0 and result.out_of_range == 1
+
+
+# --- 긴 글 본문 실패가 있는 날의 판정, 긴 글 한도의 범위 ---
+
+
+def collect_logs(caplog, prefix):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
+
+
+@pytest.mark.parametrize("pages, status, detail, line", [
+    ([[make_article(1), make_article(2, "oor")]], "ok", None,
+     "[u 20261201] 스크롤 2회, 게시글 1건, 구간 밖 1건, 다른 유저 0건, 읽기 오류 0회 -> ok"),
+    ([[make_article(1), make_article(2, "err")]], "ok", None,
+     "[u 20261201] 스크롤 2회, 게시글 1건, 구간 밖 0건, 다른 유저 0건, 읽기 오류 1회 -> ok"),
+    ([[make_article(1, "err"), unreadable_article()]], "error", "게시글을 읽지 못함 (읽기 오류 2회)",
+     "[u 20261201] 스크롤 2회, 게시글 0건, 구간 밖 0건, 다른 유저 0건, 읽기 오류 2회 -> error"),
+    ([[make_article(1, "notext")]], "empty", None,
+     "[u 20261201] 스크롤 2회, 게시글 0건, 구간 밖 0건, 다른 유저 0건, 읽기 오류 0회 -> empty"),
+])
+def test_collect_day_log_and_detail_without_long_text_failure(caplog, pages, status, detail, line):
+    """긴 글 본문 실패가 없으면 그날의 로그 줄과 사유의 문구가 전과 같다."""
+    with caplog.at_level("INFO"):
+        result = make_collector(make_scraper(pages)).collect_day("u", "20261201")
+    assert (result.status, result.detail) == (status, detail)
+    assert collect_logs(caplog, "[u 20261201] 스크롤") == [line]
+
+
+@pytest.mark.parametrize("pages, status, detail, line", [
+    ([[make_article(1, "longfail")]], "error", "게시글을 읽지 못함 (읽기 오류 1회, 그중 긴 글 본문 실패 1건)",
+     "[u 20261201] 스크롤 2회, 게시글 0건, 구간 밖 0건, 다른 유저 0건, 읽기 오류 1회, 그중 긴 글 본문 실패 1건 -> error"),
+    ([[make_article(1, "longfail"), make_article(2), make_article(3, "err"), make_article(4, "longfail")]], "ok", None,
+     "[u 20261201] 스크롤 2회, 게시글 1건, 구간 밖 0건, 다른 유저 0건, 읽기 오류 3회, 그중 긴 글 본문 실패 2건 -> ok"),
+])
+def test_collect_day_log_and_detail_with_long_text_failure(caplog, pages, status, detail, line):
+    with caplog.at_level("INFO"):
+        result = make_collector(make_scraper(pages)).collect_day("u", "20261201")
+    assert (result.status, result.detail) == (status, detail)
+    assert collect_logs(caplog, "[u 20261201] 스크롤") == [line]
+
+
+def real_scraper_with_tabs(pages, bodies):
+    """실제 TweetScraper + 긴 글 새 탭 대역.
+    :param bodies: 게시글 id -> 그 글을 새 탭으로 열 때마다 쓸 결과 (문자열이면 본문, None 이면 시간 초과)
+    :return: (scraper, 새 탭에서 연 게시글 id 목록)"""
+    scraper = real_scraper()
+    set_pages(scraper, pages)
+    search_find_elements = scraper.driver.find_elements.side_effect
+    state = {"tab": False, "id": None}
+    opened = []
+
+    def get(url):
+        if state["tab"]:
+            state["id"] = url.rsplit("/", 1)[-1]
+            opened.append(state["id"])
+
+    def until(condition):
+        if not state["tab"]:
+            return MagicMock()
+        body = bodies[int(state["id"])].pop(0)
+        if body is None:
+            raise TimeoutException("timeout")
+        element = MagicMock()
+        element.text = body
+        return element
+    scraper.driver.switch_to.new_window.side_effect = lambda kind: state.update(tab=True)
+    scraper.driver.close.side_effect = lambda: state.update(tab=False)
+    scraper.driver.get.side_effect = get
+    # 새 탭에는 게시글 요소가 없다 (시간 초과 때의 화면 상태 조회가 검색 화면의 목록을 소모하지 않게 함)
+    scraper.driver.find_elements.side_effect = (
+        lambda by, xpath: [] if state["tab"] else search_find_elements(by, xpath))
+    scraper.wait.until.side_effect = until
+    return scraper, opened
+
+
+def long_real_article(ident, ymd):
+    return real_article("u", ident, f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}T10:00:00.000Z", long_post=True)
+
+
+def test_collect_day_only_failing_long_post_is_error_and_collected_again():
+    """그날의 유일한 글이 긴 글이고 끝내 읽지 못하면 empty 가 아니라 error 라, 다음 실행에서 다시 수집한다."""
+    article = long_real_article(1, "20261101")
+    scraper, opened = real_scraper_with_tabs([[article], [article], [article]], {1: [None, None]})
+
+    result = make_collector(scraper, read_post_url=None).collect_day("u", "20261101")
+
+    assert result.status == hist.STATUS_ERROR and result.posts == [] and result.read_errors == 1
+    assert opened == ["1", "1"]              # 다음 화면에 다시 보여도 더 열지 않는다
+    entry = hist.make_state_entry(result.status, 0, hist.GCS_NONE, FIXED_NOW_STR, detail=result.detail)
+    assert hist.decide_action(entry, False, hist.ON_EXISTS_SKIP, False) == hist.ACTION_COLLECT
+
+
+def test_collect_day_failing_long_post_with_other_posts_is_ok():
+    """긴 글 일부가 실패해도 다른 글을 읽었으면 ok 이고, 읽은 글만 담긴다. 실패 건수는 읽기 오류에 든다."""
+    ymd = "20261101"
+    page = [long_real_article(1, ymd), real_article("u", 2, "2026-11-01T09:00:00.000Z"), long_real_article(3, ymd)]
+    scraper, opened = real_scraper_with_tabs([page, page, page], {1: [None, None], 3: [None, "full text 3"]})
+
+    with patch("src.services.tweet_scrapper_post.time.sleep"):
+        result = make_collector(scraper, read_post_url=None).collect_day("u", ymd)
+
+    assert result.status == hist.STATUS_OK and result.read_errors == 1
+    assert [(p["id"], p["text"]) for p in result.posts] == [("2", "t2"), ("3", "full text 3")]
+    assert opened == ["1", "1", "3", "3"]
+
+
+def test_collect_day_counts_long_post_limits_per_user_day(caplog):
+    """앞 일자가 재시도 한도와 실패 한도에 모두 닿았어도, 다음 유저·일자는 처음부터 다시 센다. 같은 날 안에서는 한도가 걸린다."""
+    retry_limit, failure_limit = tsp.LONG_POST_RETRY_LIMIT, tsp.LONG_POST_FAILURE_LIMIT
+    retried = list(range(1, retry_limit + 1))                                 # 재시도 한도까지 재시도로 읽는다
+    failing = list(range(101, 101 + failure_limit))                           # 그 뒤 실패 한도까지 실패한다
+    day1 = [long_real_article(n, "20261101") for n in retried + failing + [200]]
+    day2 = [long_real_article(301, "20261102"), long_real_article(302, "20261102")]
+    bodies = {n: [None, f"full {n}"] for n in retried}
+    bodies.update({n: [None] for n in failing})
+    bodies.update({301: [None, "full 301"], 302: [None, None]})
+    scraper, opened = real_scraper_with_tabs([day1, [], [], day2, [], []], bodies)
+    collector = make_collector(scraper, read_post_url=None)
+
+    with patch("src.services.tweet_scrapper_post.time.sleep"), caplog.at_level("INFO"):
+        first = collector.collect_day("u", "20261101")
+        opened_day1 = list(opened)
+        limit_logs = [m for m in (r.getMessage() for r in caplog.records) if " 한도] " in m]
+        caplog.clear()
+        opened.clear()
+        second = collector.collect_day("u", "20261102")
+
+    assert first.status == hist.STATUS_OK and len(first.posts) == retry_limit
+    assert first.read_errors == failure_limit + 1
+    assert opened_day1[2 * retry_limit:] == [str(n) for n in failing]         # 200번은 열지 않는다
+    assert [m.split("] ")[0] for m in limit_logs] == ["[긴 글 재시도 한도", "[긴 글 본문 실패 한도"]
+
+    assert opened == ["301", "301", "302", "302"]
+    assert second.status == hist.STATUS_OK and ids(second) == ["301"] and second.read_errors == 1
+    assert not any(" 한도] " in r.getMessage() for r in caplog.records)
+
+
+def test_collect_day_resets_long_post_counts_before_opening_search():
+    """집계는 그날의 검색 화면을 열기 전에 한 번 되돌린다."""
+    scraper = make_scraper([[make_article(1)]])
+    make_collector(scraper).collect_day("u", "20261201")
+    names = [c[0] for c in scraper.mock_calls]
+    assert names.count("reset_long_post_counts") == 1
+    assert names.index("reset_long_post_counts") < names.index("driver.get")
 
 
 def test_judge_collect_status_rules_are_unchanged():
